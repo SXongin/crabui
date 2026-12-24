@@ -1,0 +1,10 @@
+CrabUI
+Copyright (c) 2026 SXongin
+
+CrabUI is an independent, unofficial Rust implementation of the OpenUI Lang
+specification. It is not affiliated with or endorsed by Thesys Inc. or the
+OpenUI project.
+
+OpenUI (https://github.com/thesysdev/openui) is licensed under the MIT License,
+Copyright (c) 2011-2024 Thesys Inc. Conformance fixtures and any code derived
+from OpenUI retain that copyright and license notice.

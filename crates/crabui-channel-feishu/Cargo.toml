@@ -1,0 +1,15 @@
+[package]
+name = "crabui-channel-feishu"
+description = "Feishu (Lark) Card JSON 2.0 channel compiler for CrabUI / OpenUI Lang."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["openui", "generative-ui", "ui"]
+publish = true
+
+[dependencies]

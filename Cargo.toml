@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/crabui",
+    "crates/crabui-channel-feishu",
+    "crates/crabui-a2ui",
+    "crates/crabui-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/SXongin/crabui"
+homepage = "https://github.com/SXongin/crabui"
+authors = ["SXongin"]
+
+[workspace.dependencies]
