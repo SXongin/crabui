@@ -25,5 +25,11 @@ Design boundaries:
 - **Single binary friendly.** Suitable for embedding in Rust hosts such as
   [cola](https://github.com/SXongin/cola).
 
+## Documentation
+
+- [docs/design.md](docs/design.md) — architecture, crate boundaries, decisions, roadmap
+- [docs/feishu.md](docs/feishu.md) — Feishu Card JSON 2.0 mapping, callbacks, limits, streaming
+- [AGENTS.md](AGENTS.md) — repo rules and conventions for coding agents
+
 CrabUI is **unofficial** and not affiliated with Thesys Inc. or the OpenUI
 project. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
