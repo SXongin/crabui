@@ -132,7 +132,114 @@ pub fn validate_value(value: &Value, rules: &Value, limits: &Limits) -> Validati
     if is_empty(value) {
         return ValidationResult::Pass;
     }
+    if enabled_flag(object, ValidationRule::Email) && !is_email(value) {
+        return ValidationResult::Fail(ValidationRule::Email);
+    }
+    if enabled_flag(object, ValidationRule::Url) && !is_url(value) {
+        return ValidationResult::Fail(ValidationRule::Url);
+    }
     ValidationResult::Pass
+}
+
+fn is_ecma_whitespace(character: char) -> bool {
+    character.is_whitespace() || character == '\u{FEFF}'
+}
+
+fn is_email(value: &Value) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if local.chars().any(is_ecma_whitespace) || domain.chars().any(is_ecma_whitespace) {
+        return false;
+    }
+    let Some(dot) = domain.find('.') else {
+        return false;
+    };
+    dot > 0 && dot + 1 < domain.len()
+}
+
+fn is_url(value: &Value) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|character| is_ecma_whitespace(character) || character.is_control())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = text.split_once(':') else {
+        return false;
+    };
+    if !is_url_scheme(scheme) {
+        return false;
+    }
+    let Some(after_slashes) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let authority_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    let authority = &after_slashes[..authority_end];
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        if close == 0 {
+            return false;
+        }
+        let address = &after_open[..close];
+        if !address
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == ':' || character == '.')
+        {
+            return false;
+        }
+        let remainder = &after_open[close + 1..];
+        return remainder.is_empty() || is_url_port(remainder);
+    }
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (host_port, None),
+    };
+    if host.is_empty() || host.contains(['[', ']', ':', '@']) {
+        return false;
+    }
+    port.is_none_or(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_url_scheme(scheme: &str) -> bool {
+    let mut characters = scheme.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
+}
+
+fn is_url_port(suffix: &str) -> bool {
+    let Some(port) = suffix.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn enabled_flag(rules: &crate::value::Object, rule: ValidationRule) -> bool {
