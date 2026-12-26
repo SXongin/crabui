@@ -28,7 +28,7 @@ pub struct Message {
     pub context: Option<String>,
     /// Decoded attribute pairs of the winning `content` marker in source order.
     pub attributes: Vec<(String, String)>,
-    /// Whether an `end` marker followed the winning content.
+    /// Whether an `end` marker followed the winning `content` marker.
     pub ended: bool,
 }
 
@@ -55,9 +55,11 @@ impl<'a> Section<'a> {
 /// message, which starts a new line there. Kinds are lowercase letters ending
 /// at `?` or line end. The last `content` section wins; `context` and `end`
 /// markers before it belong to an earlier attempt and are ignored; unknown
-/// kinds are stripped with their bodies. Text before the first marker is used
-/// as content only when no `content` marker exists, and text after an `end`
-/// line stays with the section it interrupted.
+/// kinds are stripped with their bodies. `ended` is `true` only when an `end`
+/// marker follows the winning `content` marker, so messages without a
+/// `content` marker (including `]]>openui:end` alone) never set `ended`. Text
+/// before the first marker is used as content only when no `content` marker
+/// exists, and text after an `end` line stays with the section it interrupted.
 ///
 /// Attribute queries decode as `application/x-www-form-urlencoded` (`+` is a
 /// space, `%XX` is a byte, malformed escapes stay literal, and invalid UTF-8
@@ -107,10 +109,10 @@ pub fn parse_message(input: &str) -> Message {
         previous_line_was_marker = false;
     }
 
-    let winning_index = sections
+    let winning_content_index = sections
         .iter()
-        .rposition(|section| section.kind == Some(CONTENT_KIND))
-        .unwrap_or(0);
+        .rposition(|section| section.kind == Some(CONTENT_KIND));
+    let winning_index = winning_content_index.unwrap_or(0);
     let Some(winning) = sections.get(winning_index) else {
         return Message::default();
     };
@@ -127,9 +129,9 @@ pub fn parse_message(input: &str) -> Message {
         .rev()
         .find(|(index, section)| *index > winning_index && section.kind == Some(CONTEXT_KIND))
         .map(|(_, section)| section.lines.join("\n"));
-    let ended = match end_section {
-        Some(index) => index >= winning_index,
-        None => false,
+    let ended = match (winning_content_index, end_section) {
+        (Some(content_index), Some(end_index)) => end_index >= content_index,
+        _ => false,
     };
 
     Message {
