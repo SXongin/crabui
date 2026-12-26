@@ -1,7 +1,7 @@
 //! Public-API tests for `crabui::diagnostics`.
 
 use crabui::diagnostics::{Diagnostic, DiagnosticSeverity, DiagnosticSource, Span, codes};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn diagnostic_serializes_minimal_wire_object_with_exact_key_order() {
@@ -128,6 +128,83 @@ fn diagnostic_query_tool_name_and_warning_severity_serialize_in_spec_order() {
     assert_eq!(
         serde_json::to_string(&DiagnosticSeverity::Warning).expect("serialize severity"),
         r#""warning""#
+    );
+}
+
+#[test]
+fn warning_severity_is_ignored_for_every_non_no_root_code() {
+    let fatal_codes = [
+        codes::UNKNOWN_COMPONENT,
+        codes::MISSING_REQUIRED,
+        codes::NULL_REQUIRED,
+        codes::TYPE_MISMATCH,
+        codes::EXCESS_ARGS,
+        codes::INLINE_RESERVED,
+        codes::UNKNOWN_FUNCTION,
+        codes::PARSE_FAILED,
+        codes::PARSE_EXCEPTION,
+        codes::RUNTIME_ERROR,
+        codes::RENDER_ERROR,
+        codes::TOOL_NOT_FOUND,
+        codes::TOOL_ERROR,
+        codes::MCP_ERROR,
+        codes::LIMIT_EXCEEDED,
+        codes::VALIDATION_FAILED,
+        "channel-specific",
+    ];
+
+    for code in fatal_codes {
+        let diagnostic =
+            Diagnostic::new(DiagnosticSource::Runtime, code, "a fatal failure").with_warning();
+        assert_eq!(diagnostic.severity(), None, "code {code}");
+        let value = serde_json::to_value(&diagnostic).expect("serialize diagnostic");
+        let object = value.as_object().expect("wire error object");
+        assert!(!object.contains_key("severity"), "code {code}");
+        assert_eq!(
+            object.get("severity"),
+            None,
+            "warning must never be emitted for code {code}"
+        );
+    }
+
+    let generic_severity = Diagnostic::new(
+        DiagnosticSource::Runtime,
+        codes::TYPE_MISMATCH,
+        "a fatal failure",
+    )
+    .with_severity(DiagnosticSeverity::Warning);
+    assert_eq!(generic_severity.severity(), None);
+    assert_eq!(
+        serde_json::to_value(&generic_severity)
+            .expect("serialize diagnostic")
+            .get("severity"),
+        None
+    );
+}
+
+#[test]
+fn only_explicitly_warned_no_root_reports_warning_severity() {
+    let fatal_no_root = Diagnostic::new(
+        DiagnosticSource::Runtime,
+        codes::NO_ROOT,
+        "no root statement found",
+    );
+    assert_eq!(fatal_no_root.severity(), None);
+    assert_eq!(
+        serde_json::to_string(&fatal_no_root).expect("serialize fatal no-root"),
+        r#"{"source":"runtime","code":"no-root","message":"no root statement found"}"#
+    );
+
+    let non_fatal_no_root = fatal_no_root.with_warning();
+    assert_eq!(
+        non_fatal_no_root.severity(),
+        Some(DiagnosticSeverity::Warning)
+    );
+    let value: Value =
+        serde_json::to_value(&non_fatal_no_root).expect("serialize non-fatal no-root");
+    assert_eq!(
+        value.get("severity"),
+        Some(&Value::String("warning".to_owned()))
     );
 }
 

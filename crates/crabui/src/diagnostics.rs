@@ -68,8 +68,8 @@ pub enum DiagnosticSource {
 
 /// Non-fatal severity carried by a [`Diagnostic`].
 ///
-/// The wire format emits `"severity":"warning"` only for non-fatal
-/// diagnostics, today only the `no-root` warning; fatal diagnostics leave the
+/// The wire format emits `"severity":"warning"` only for the non-fatal
+/// `no-root` diagnostic; fatal diagnostics and every other code leave the
 /// severity absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -199,14 +199,26 @@ impl Diagnostic {
         self
     }
 
-    /// Marks the diagnostic with the given severity.
+    /// Marks a `no-root` diagnostic with the given severity.
+    ///
+    /// `"severity":"warning"` is emitted only for the non-fatal `no-root`
+    /// diagnostic per language.md §8.3 and ADR 0007. Calling this on a
+    /// diagnostic with any other code leaves the severity unset so the wire
+    /// object omits it.
     #[must_use]
     pub fn with_severity(mut self, severity: DiagnosticSeverity) -> Self {
-        self.severity = Some(severity);
+        self.severity = if self.code == codes::NO_ROOT {
+            Some(severity)
+        } else {
+            None
+        };
         self
     }
 
-    /// Marks the diagnostic as a non-fatal warning.
+    /// Marks a `no-root` diagnostic as the non-fatal warning variant.
+    ///
+    /// This builder is a no-op for any other code: `"severity":"warning"` is
+    /// emitted only for non-fatal `no-root`, never for fatal diagnostics.
     #[must_use]
     pub fn with_warning(self) -> Self {
         self.with_severity(DiagnosticSeverity::Warning)

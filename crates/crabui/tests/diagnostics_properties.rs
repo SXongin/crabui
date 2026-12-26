@@ -1,8 +1,36 @@
 //! Property tests for `Diagnostic` serialization.
 
-use crabui::diagnostics::{Diagnostic, DiagnosticSource, Span};
+use crabui::diagnostics::{Diagnostic, DiagnosticSeverity, DiagnosticSource, Span, codes};
 use proptest::prelude::*;
 use serde_json::Value;
+
+const CATALOG_CODES: [&str; 17] = [
+    codes::UNKNOWN_COMPONENT,
+    codes::MISSING_REQUIRED,
+    codes::NULL_REQUIRED,
+    codes::TYPE_MISMATCH,
+    codes::EXCESS_ARGS,
+    codes::INLINE_RESERVED,
+    codes::UNKNOWN_FUNCTION,
+    codes::NO_ROOT,
+    codes::PARSE_FAILED,
+    codes::PARSE_EXCEPTION,
+    codes::RUNTIME_ERROR,
+    codes::RENDER_ERROR,
+    codes::TOOL_NOT_FOUND,
+    codes::TOOL_ERROR,
+    codes::MCP_ERROR,
+    codes::LIMIT_EXCEEDED,
+    codes::VALIDATION_FAILED,
+];
+
+fn code_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        any::<String>(),
+        prop::sample::select(CATALOG_CODES.as_slice()).prop_map(str::to_owned),
+        Just(codes::NO_ROOT.to_owned()),
+    ]
+}
 
 fn diagnostic_source_strategy() -> impl Strategy<Value = DiagnosticSource> {
     prop_oneof![
@@ -39,7 +67,7 @@ struct DiagnosticData {
 fn diagnostic_strategy() -> impl Strategy<Value = DiagnosticData> {
     (
         diagnostic_source_strategy(),
-        any::<String>(),
+        code_strategy(),
         any::<String>(),
         prop::option::of(any::<String>()),
         prop::option::of(any::<String>()),
@@ -104,6 +132,10 @@ fn build(data: &DiagnosticData) -> Diagnostic {
     diagnostic
 }
 
+fn expects_warning(data: &DiagnosticData) -> bool {
+    data.warning && data.code == codes::NO_ROOT
+}
+
 fn expected_keys(data: &DiagnosticData) -> Vec<&'static str> {
     let mut keys = vec!["source", "code"];
     if data.statement_id.is_some() {
@@ -122,7 +154,7 @@ fn expected_keys(data: &DiagnosticData) -> Vec<&'static str> {
     if data.tool_name.is_some() {
         keys.push("toolName");
     }
-    if data.warning {
+    if expects_warning(data) {
         keys.push("severity");
     }
     keys
@@ -142,7 +174,14 @@ proptest! {
         prop_assert_eq!(diagnostic.hint(), data.hint.as_deref());
         prop_assert_eq!(diagnostic.tool_name(), data.tool_name.as_deref());
         prop_assert_eq!(diagnostic.span(), data.span);
-        prop_assert_eq!(diagnostic.severity().is_some(), data.warning);
+        prop_assert_eq!(
+            diagnostic.severity(),
+            if expects_warning(&data) {
+                Some(DiagnosticSeverity::Warning)
+            } else {
+                None
+            }
+        );
 
         let first = serde_json::to_string(&diagnostic).expect("serialize diagnostic");
         let second = serde_json::to_string(&diagnostic).expect("serialize diagnostic again");
@@ -188,7 +227,11 @@ proptest! {
         );
         prop_assert_eq!(
             object.get("severity").and_then(Value::as_str),
-            if data.warning { Some("warning") } else { None }
+            if expects_warning(&data) {
+                Some("warning")
+            } else {
+                None
+            }
         );
     }
 }
