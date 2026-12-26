@@ -55,34 +55,6 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "errors/001-unknown-component-dropped": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/005-shape-missing-required-metric": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/006-null-required-dropped": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/007-type-mismatch-enum": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/008-type-mismatch-bare-list": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/009-excess-args-dropped": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/012-validate-array-elements": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "errors/013-validate-component-slot-data": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"

@@ -1,0 +1,168 @@
+//! Library-aware schema helpers for component validation and diagnostics.
+
+use crate::library::{ValidatedLibrary, ValidatedProp};
+use crate::value::Value as OpenValue;
+
+use super::evaluated::Node;
+
+pub(super) fn signature_hint(name: &str, props: &[ValidatedProp]) -> String {
+    let rendered: Vec<String> = props
+        .iter()
+        .map(|prop| {
+            if prop.required {
+                format!("{}*", prop.name)
+            } else {
+                prop.name.clone()
+            }
+        })
+        .collect();
+    format!(
+        "Signature: {name}({}). * marks required",
+        rendered.join(", ")
+    )
+}
+
+pub(super) fn available_components_hint(library: &ValidatedLibrary) -> String {
+    let names: Vec<&str> = library
+        .components()
+        .iter()
+        .map(|component| component.name.as_str())
+        .collect();
+    format!("Available components: {}", names.join(", "))
+}
+
+pub(super) fn prop_default(prop: &ValidatedProp) -> Option<Node> {
+    let default = prop.schema.as_object()?.get("default")?.clone();
+    OpenValue::try_from(default).ok().map(Node::Value)
+}
+
+pub(super) fn schema_matches(
+    library: &ValidatedLibrary,
+    schema: &serde_json::Value,
+    node: &Node,
+) -> bool {
+    let Some(object) = schema.as_object() else {
+        return true;
+    };
+
+    if let Some(serde_json::Value::Array(values)) = object.get("enum") {
+        if !values.iter().any(|value| node_matches_json(node, value)) {
+            return false;
+        }
+    }
+    if let Some(constant) = object.get("const") {
+        if !node_matches_json(node, constant) {
+            return false;
+        }
+    }
+    if let Some(serde_json::Value::Array(options)) = object.get("anyOf") {
+        if !options
+            .iter()
+            .any(|option| schema_matches(library, option, node))
+        {
+            return false;
+        }
+    }
+    if let Some(serde_json::Value::Array(options)) = object.get("oneOf") {
+        if !options
+            .iter()
+            .any(|option| schema_matches(library, option, node))
+        {
+            return false;
+        }
+    }
+    if let Some(serde_json::Value::String(reference)) = object.get("$ref") {
+        if !reference_matches(library, reference, node) {
+            return false;
+        }
+    }
+    if let Some(type_value) = object.get("type") {
+        if !type_matches(object, type_value, node) {
+            return false;
+        }
+    }
+    true
+}
+
+fn reference_matches(library: &ValidatedLibrary, reference: &str, node: &Node) -> bool {
+    let Some(name) = reference.strip_prefix("#/$defs/") else {
+        return true;
+    };
+    if library.component(name).is_some() {
+        return matches!(node, Node::Component(component) if component.component() == name);
+    }
+    if name == "ActionExpression" || library.action(name).is_some() {
+        return match node {
+            Node::Action(_) => true,
+            Node::Value(OpenValue::Object(_)) if name == "ActionExpression" => true,
+            _ => false,
+        };
+    }
+    true
+}
+
+fn type_matches(
+    schema_object: &serde_json::Map<String, serde_json::Value>,
+    type_value: &serde_json::Value,
+    node: &Node,
+) -> bool {
+    match type_value {
+        serde_json::Value::String(type_name) => type_name_matches(schema_object, type_name, node),
+        serde_json::Value::Array(types) => types.iter().any(|type_name| {
+            type_name
+                .as_str()
+                .is_some_and(|type_name| type_name_matches(schema_object, type_name, node))
+        }),
+        _ => true,
+    }
+}
+
+fn type_name_matches(
+    schema_object: &serde_json::Map<String, serde_json::Value>,
+    type_name: &str,
+    node: &Node,
+) -> bool {
+    match type_name {
+        "string" => matches!(node, Node::Value(OpenValue::String(_)) | Node::Binding(_)),
+        "number" | "integer" => matches!(node, Node::Value(OpenValue::Number(_))),
+        "boolean" => matches!(node, Node::Value(OpenValue::Bool(_))),
+        "null" => matches!(node, Node::Value(OpenValue::Null)),
+        "array" => {
+            let is_array = matches!(node, Node::Array(_) | Node::Value(OpenValue::Array(_)));
+            if !is_array {
+                return false;
+            }
+            true
+        }
+        "object" => {
+            let is_object = matches!(node, Node::Value(OpenValue::Object(_)) | Node::Object(_));
+            if !is_object {
+                return false;
+            }
+            if let Some(required) = schema_object.get("required").and_then(|v| v.as_array()) {
+                return required
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .all(|name| object_has_key(node, name));
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn object_has_key(node: &Node, key: &str) -> bool {
+    match node {
+        Node::Value(OpenValue::Object(object)) => object.contains_key(key),
+        Node::Object(entries) => entries.iter().any(|(entry_key, _)| entry_key == key),
+        _ => false,
+    }
+}
+
+fn node_matches_json(node: &Node, expected: &serde_json::Value) -> bool {
+    let Some(value) = node.to_plain_value() else {
+        return false;
+    };
+    let actual = serde_json::Value::from(&value);
+    actual == *expected
+}

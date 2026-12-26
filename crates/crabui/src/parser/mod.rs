@@ -13,6 +13,7 @@ mod lexer;
 mod ops;
 mod source;
 mod syntax;
+mod validate;
 
 use std::panic::{self, AssertUnwindSafe};
 
