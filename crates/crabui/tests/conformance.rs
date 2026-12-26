@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::compare_expected_result;
+use common::{XfailIssue, XfailManifest, compare_expected_result};
 use serde_json::{Value, json};
 
 fn expected_base() -> Value {
@@ -17,6 +17,133 @@ fn expected_base() -> Value {
         "orphans": [],
         "incomplete": false
     })
+}
+
+#[test]
+fn xfail_manifest_parser_accepts_required_fields_and_optional_issue() {
+    let manifest = XfailManifest::parse(
+        r##"{
+            "actions/001-several-actions": {
+                "reason": "runner unimplemented",
+                "milestone": "P1",
+                "issue": 37
+            },
+            "streaming/001-worked-example": {
+                "reason": "streaming runner unimplemented",
+                "milestone": "P1",
+                "issue": "#37"
+            },
+            "state/005-validation-rules": {
+                "reason": "validation runner unimplemented",
+                "milestone": "P1"
+            }
+        }"##,
+    )
+    .expect("valid manifest");
+
+    assert_eq!(manifest.len(), 3);
+    assert!(!manifest.is_empty());
+    assert_eq!(
+        manifest.ids().collect::<Vec<_>>(),
+        vec![
+            "actions/001-several-actions",
+            "state/005-validation-rules",
+            "streaming/001-worked-example"
+        ]
+    );
+
+    let actions = manifest
+        .get("actions/001-several-actions")
+        .expect("actions entry");
+    assert_eq!(actions.reason(), "runner unimplemented");
+    assert_eq!(actions.milestone(), "P1");
+    assert_eq!(actions.issue(), Some(&XfailIssue::Number(37)));
+
+    let streaming = manifest
+        .get("streaming/001-worked-example")
+        .expect("streaming entry");
+    assert_eq!(streaming.issue(), Some(&XfailIssue::Text("#37".to_owned())));
+
+    let validation = manifest
+        .get("state/005-validation-rules")
+        .expect("validation entry");
+    assert_eq!(validation.issue(), None);
+}
+
+#[test]
+fn xfail_manifest_parser_rejects_unknown_empty_and_malformed_entries() {
+    let invalid_cases = [
+        (
+            "unknown entry field",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":"P1","owner":"agent"}}"#,
+        ),
+        (
+            "missing reason",
+            r#"{"actions/001-several-actions":{"milestone":"P1"}}"#,
+        ),
+        (
+            "empty reason",
+            r#"{"actions/001-several-actions":{"reason":"","milestone":"P1"}}"#,
+        ),
+        (
+            "whitespace reason",
+            r#"{"actions/001-several-actions":{"reason":"   ","milestone":"P1"}}"#,
+        ),
+        (
+            "non-string reason",
+            r#"{"actions/001-several-actions":{"reason":1,"milestone":"P1"}}"#,
+        ),
+        (
+            "missing milestone",
+            r#"{"actions/001-several-actions":{"reason":"r"}}"#,
+        ),
+        (
+            "empty milestone",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":""}}"#,
+        ),
+        (
+            "whitespace milestone",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":"  "}}"#,
+        ),
+        (
+            "non-string milestone",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":1}}"#,
+        ),
+        (
+            "empty issue string",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":"P1","issue":"  "}}"#,
+        ),
+        (
+            "negative issue number",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":"P1","issue":-1}}"#,
+        ),
+        (
+            "fractional issue number",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":"P1","issue":1.5}}"#,
+        ),
+        (
+            "null issue",
+            r#"{"actions/001-several-actions":{"reason":"r","milestone":"P1","issue":null}}"#,
+        ),
+        (
+            "entry is not an object",
+            r#"{"actions/001-several-actions":"unimplemented"}"#,
+        ),
+        ("top-level array", "[]"),
+    ];
+
+    for (label, input) in invalid_cases {
+        assert!(
+            XfailManifest::parse(input).is_err(),
+            "{label} must be rejected: {input}"
+        );
+    }
+
+    let empty_id = r#"{"":{"reason":"r","milestone":"P1"}}"#;
+    assert!(
+        XfailManifest::parse(empty_id).is_err(),
+        "empty fixture id must be rejected"
+    );
 }
 
 #[test]
