@@ -678,3 +678,94 @@ fn preamble_examples_tool_examples_edit_inline_and_rules_render_in_order() {
         );
     }
 }
+
+fn golden_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+        .join(name)
+}
+
+fn read_golden(name: &str) -> String {
+    let path = golden_path(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read prompt golden {}: {error}", path.display()))
+}
+
+fn synthetic_prompt_options() -> PromptOptions {
+    let mut options = PromptOptions::default()
+        .tool_calls(true)
+        .bindings(true)
+        .builtin_functions(true)
+        .edit_mode(true)
+        .inline_mode(true)
+        .preamble("You are a studio assistant.")
+        .examples(["Example: show one card with a title and a button."])
+        .tool_examples(["Tool example: query fetch_orders before rendering a table."])
+        .additional_rules(["Keep cards compact and scannable."])
+        .tools([
+            ToolDescriptor::from("search"),
+            ToolDescriptor::new("fetch_orders")
+                .description("Fetches orders for the signed-in customer")
+                .input_schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "number"}
+                    },
+                    "required": ["query"]
+                }))
+                .output_schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "total": {"type": "number"},
+                        "rows": {"type": "array"}
+                    },
+                    "required": ["total", "rows"]
+                }))
+                .annotations(json!({"readOnlyHint": true})),
+        ]);
+    options.push_additional_rule("Use concise button labels.");
+    options
+}
+
+#[test]
+fn goldens_match_vendored_default_and_synthetic_option_prompts() {
+    let vendored = generate_system_prompt(&vendored_library(), &PromptOptions::default());
+    let synthetic = generate_system_prompt(&synthetic_library(), &synthetic_prompt_options());
+    assert_eq!(
+        vendored,
+        read_golden("vendored-library-default-prompt.txt"),
+        "vendored library default prompt changed"
+    );
+    assert_eq!(
+        synthetic,
+        read_golden("synthetic-library-options-prompt.txt"),
+        "synthetic library options prompt changed"
+    );
+}
+
+#[test]
+fn crate_root_reexports_prompt_api() {
+    let library = vendored_library();
+    let options = crabui::PromptOptions::default();
+    let prompt = crabui::generate_system_prompt(&library, &options);
+    assert_eq!(prompt, generate_system_prompt(&library, &options));
+}
+
+#[test]
+fn prompts_contain_no_locale_copy() {
+    let prompts = [
+        generate_system_prompt(&vendored_library(), &PromptOptions::default()),
+        generate_system_prompt(&synthetic_library(), &synthetic_prompt_options()),
+        generate_system_prompt(&signature_library(), &PromptOptions::default()),
+    ];
+    for prompt in prompts {
+        for character in prompt.chars() {
+            assert!(
+                character.is_ascii() || matches!(character, '—' | '→'),
+                "unexpected non-English locale character {character:?} in prompt\n{prompt}"
+            );
+        }
+    }
+}
