@@ -442,6 +442,11 @@ fn nesting_depth_limit_drops_only_the_offending_statement() {
     assert_eq!(limit_diagnostic.statement_id(), Some("deep"));
     assert_eq!(limit_diagnostic.source(), DiagnosticSource::Parser);
     assert_eq!(limit_diagnostic.severity(), None);
+    assert!(
+        limit_diagnostic.message().contains("limit of 2"),
+        "configured limit must be reported: {}",
+        limit_diagnostic.message()
+    );
     let root = as_component(limited.evaluated_tree().root().expect("root"));
     assert_eq!(root.component(), "Text");
 
@@ -570,6 +575,7 @@ fn long_prefix_operator_chains_are_depth_capped_without_aborting() {
         .expect("limit diagnostic");
     assert_eq!(diagnostic.statement_id(), Some("s"));
     assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert!(diagnostic.message().contains("limit of 64"));
     assert!(
         snapshot
             .diagnostics()
@@ -601,6 +607,7 @@ fn long_binary_operator_chains_are_depth_capped_without_aborting() {
         .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
         .expect("limit diagnostic");
     assert_eq!(diagnostic.statement_id(), Some("s"));
+    assert!(diagnostic.message().contains("limit of 64"));
     assert!(snapshot.evaluated_tree().root().is_some());
 }
 
@@ -624,11 +631,15 @@ fn long_statement_reference_chains_evaluate_without_stack_overflow() {
             .iter()
             .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
     );
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("limit diagnostic");
     assert!(
-        snapshot
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        diagnostic.message().contains("limit of 64"),
+        "configured reference nesting bound must be reported: {}",
+        diagnostic.message()
     );
 }
 
@@ -655,4 +666,117 @@ fn long_postfix_chains_are_depth_capped_without_aborting() {
         .expect("limit diagnostic");
     assert_eq!(diagnostic.statement_id(), Some("s"));
     assert!(snapshot.evaluated_tree().root().is_some());
+}
+
+#[test]
+fn zero_configured_nesting_limit_allows_depth_above_default_and_reports_stack_ceiling() {
+    let library = load_validated_library();
+    let depth = 100usize;
+    let nested = format!(
+        "root = Text(\"ok\")\ndeep = {}1{}
+",
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
+
+    let default_snapshot = parse(&nested, &library);
+    let default_diagnostic = default_snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("default nesting limit diagnostic");
+    assert!(default_diagnostic.message().contains("limit of 64"));
+    assert_eq!(
+        default_snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+
+    let disabled = parse_with(
+        &nested,
+        &library,
+        &Limits::default().with_max_nesting_depth(0),
+    );
+    assert_eq!(
+        disabled
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "deep"]
+    );
+    assert!(
+        disabled
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+
+    let extreme_depth = 150usize;
+    let extreme = format!(
+        "root = Text(\"ok\")\ndeep = {}1{}\n",
+        "[".repeat(extreme_depth),
+        "]".repeat(extreme_depth)
+    );
+    let capped = parse_with(
+        &extreme,
+        &library,
+        &Limits::default().with_max_nesting_depth(0),
+    );
+    let diagnostic = capped
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("stack-safety ceiling diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("deep"));
+    assert!(
+        diagnostic.message().contains("stack-safety ceiling of 128"),
+        "truthful ceiling must be reported: {}",
+        diagnostic.message()
+    );
+    assert!(!diagnostic.message().contains("limit of 0"));
+    assert_eq!(
+        capped
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    assert!(capped.evaluated_tree().root().is_some());
+}
+
+#[test]
+fn zero_configured_reference_limit_reports_stack_safety_ceiling() {
+    let library = load_validated_library();
+    let mut source = String::from("root = Stack([a1099])\n");
+    for index in 0..=1099 {
+        if index == 0 {
+            source.push_str("a0 = Text(\"x\")\n");
+        } else {
+            source.push_str(&format!("a{index} = Stack([a{}])\n", index - 1));
+        }
+    }
+    let snapshot = parse_with(
+        &source,
+        &library,
+        &Limits::default().with_max_nesting_depth(0),
+    );
+    assert_eq!(snapshot.statements().len(), 1_101);
+    assert!(snapshot.evaluated_tree().root().is_some());
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("stack-safety ceiling diagnostic");
+    assert!(
+        diagnostic.message().contains("stack-safety ceiling of 256"),
+        "truthful ceiling must be reported: {}",
+        diagnostic.message()
+    );
+    assert!(!diagnostic.message().contains("limit of 0"));
+    assert!(!diagnostic.message().contains("limit of 128"));
 }

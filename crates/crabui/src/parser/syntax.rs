@@ -3,7 +3,7 @@
 use crate::diagnostics::Span;
 
 use super::lexer::{Token, TokenKind, lex};
-use super::{HARD_DEPTH_CEILING, StatementKind, StatementSummary};
+use super::{StatementKind, StatementSummary, effective_depth_limit};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Literal {
@@ -191,11 +191,7 @@ struct Parser {
 
 impl Parser {
     fn depth_limit(&self) -> usize {
-        if self.max_depth == 0 {
-            HARD_DEPTH_CEILING
-        } else {
-            self.max_depth
-        }
+        effective_depth_limit(self.max_depth)
     }
 
     fn nesting_error(&self) -> ParseError {
@@ -264,7 +260,7 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, ParseError> {
-        let condition = self.parse_or()?;
+        let condition = self.parse_binary(1)?;
         if self.eat(&TokenKind::Question) {
             self.enter_depth()?;
             let then_branch = self.parse_ternary()?;
@@ -281,20 +277,19 @@ impl Parser {
         }
     }
 
-    fn parse_binary_chain(
-        &mut self,
-        next: fn(&mut Parser) -> Result<Expr, ParseError>,
-        operator: fn(&TokenKind) -> Option<BinaryOp>,
-    ) -> Result<Expr, ParseError> {
+    fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, ParseError> {
         let base_depth = self.depth;
         let mut chain = 0usize;
-        let mut left = next(self)?;
-        while let Some(op) = self.peek_kind().and_then(operator) {
+        let mut left = self.parse_unary()?;
+        while let Some((op, precedence)) = self.peek_kind().and_then(binary_operator) {
+            if precedence < min_precedence {
+                break;
+            }
             self.advance();
             chain += 1;
             self.depth = base_depth + chain;
             self.check_depth()?;
-            let right = next(self)?;
+            let right = self.parse_binary(precedence + 1)?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -303,30 +298,6 @@ impl Parser {
         }
         self.depth = base_depth;
         Ok(left)
-    }
-
-    fn parse_or(&mut self) -> Result<Expr, ParseError> {
-        self.parse_binary_chain(Self::parse_and, operator_or)
-    }
-
-    fn parse_and(&mut self) -> Result<Expr, ParseError> {
-        self.parse_binary_chain(Self::parse_equality, operator_and)
-    }
-
-    fn parse_equality(&mut self) -> Result<Expr, ParseError> {
-        self.parse_binary_chain(Self::parse_comparison, operator_equality)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
-        self.parse_binary_chain(Self::parse_additive, operator_comparison)
-    }
-
-    fn parse_additive(&mut self) -> Result<Expr, ParseError> {
-        self.parse_binary_chain(Self::parse_multiplicative, operator_additive)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expr, ParseError> {
-        self.parse_binary_chain(Self::parse_unary, operator_multiplicative)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
@@ -570,45 +541,21 @@ fn is_component_call_name(name: &str) -> bool {
         && !NON_COMPONENT_CALL_NAMES.contains(&name)
 }
 
-fn operator_or(kind: &TokenKind) -> Option<BinaryOp> {
-    matches!(kind, TokenKind::OrOr).then_some(BinaryOp::Or)
-}
-
-fn operator_and(kind: &TokenKind) -> Option<BinaryOp> {
-    matches!(kind, TokenKind::AndAnd).then_some(BinaryOp::And)
-}
-
-fn operator_equality(kind: &TokenKind) -> Option<BinaryOp> {
+fn binary_operator(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
     match kind {
-        TokenKind::EqEq => Some(BinaryOp::Equal),
-        TokenKind::NotEq => Some(BinaryOp::NotEqual),
-        _ => None,
-    }
-}
-
-fn operator_comparison(kind: &TokenKind) -> Option<BinaryOp> {
-    match kind {
-        TokenKind::Gt => Some(BinaryOp::Greater),
-        TokenKind::Lt => Some(BinaryOp::Less),
-        TokenKind::Ge => Some(BinaryOp::GreaterEqual),
-        TokenKind::Le => Some(BinaryOp::LessEqual),
-        _ => None,
-    }
-}
-
-fn operator_additive(kind: &TokenKind) -> Option<BinaryOp> {
-    match kind {
-        TokenKind::Plus => Some(BinaryOp::Add),
-        TokenKind::Minus => Some(BinaryOp::Subtract),
-        _ => None,
-    }
-}
-
-fn operator_multiplicative(kind: &TokenKind) -> Option<BinaryOp> {
-    match kind {
-        TokenKind::Star => Some(BinaryOp::Multiply),
-        TokenKind::Slash => Some(BinaryOp::Divide),
-        TokenKind::Percent => Some(BinaryOp::Remainder),
+        TokenKind::OrOr => Some((BinaryOp::Or, 1)),
+        TokenKind::AndAnd => Some((BinaryOp::And, 2)),
+        TokenKind::EqEq => Some((BinaryOp::Equal, 3)),
+        TokenKind::NotEq => Some((BinaryOp::NotEqual, 3)),
+        TokenKind::Gt => Some((BinaryOp::Greater, 4)),
+        TokenKind::Lt => Some((BinaryOp::Less, 4)),
+        TokenKind::Ge => Some((BinaryOp::GreaterEqual, 4)),
+        TokenKind::Le => Some((BinaryOp::LessEqual, 4)),
+        TokenKind::Plus => Some((BinaryOp::Add, 5)),
+        TokenKind::Minus => Some((BinaryOp::Subtract, 5)),
+        TokenKind::Star => Some((BinaryOp::Multiply, 6)),
+        TokenKind::Slash => Some((BinaryOp::Divide, 6)),
+        TokenKind::Percent => Some((BinaryOp::Remainder, 6)),
         _ => None,
     }
 }
