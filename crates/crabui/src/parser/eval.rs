@@ -70,6 +70,14 @@ pub(super) fn analyze(
             continue;
         }
         if ast.kind == StatementKind::State {
+            evaluator.ensure_state_default(&ast.name);
+        }
+    }
+    for (index, ast) in asts.iter().enumerate() {
+        if evaluator.last.get(ast.name.as_str()) != Some(&index) {
+            continue;
+        }
+        if ast.kind == StatementKind::State {
             let ctx = EvalContext::for_statement(&ast.name, index, None);
             let result = evaluator.eval_expr(&ast.expr, &ctx);
             if evaluator.step_exceeded {
@@ -347,6 +355,12 @@ impl Evaluator<'_> {
         }
     }
 
+    fn ensure_state_default(&mut self, name: &str) {
+        if !self.state.contains_key(name) {
+            self.state.insert(name.to_owned(), Value::Null);
+        }
+    }
+
     fn collect_static_unresolved(&mut self) {
         let mut references = Vec::new();
         for (index, ast) in self.asts.iter().enumerate() {
@@ -617,6 +631,9 @@ impl Evaluator<'_> {
             }
             Expr::Binding { name, value } => {
                 let _ = value;
+                if name.starts_with('$') {
+                    self.ensure_state_default(name);
+                }
                 EvalResult {
                     node: Node::Binding(Binding::new(name.clone())),
                     unresolved: false,
@@ -1666,14 +1683,17 @@ impl Evaluator<'_> {
                 None => None,
                 Some(argument) => {
                     if prop_schema.binding {
-                        binding_target(argument)
-                            .map(|binding| EvalResult {
+                        if let Some(binding) = binding_target(argument).map(ToOwned::to_owned) {
+                            self.ensure_state_default(&binding);
+                            Some(EvalResult {
                                 node: Node::Binding(Binding::new(binding)),
                                 unresolved: false,
                                 absent: false,
                                 unknown_component: false,
                             })
-                            .or_else(|| Some(self.eval_value_position(argument, &prop_ctx)))
+                        } else {
+                            Some(self.eval_value_position(argument, &prop_ctx))
+                        }
                     } else {
                         Some(self.eval_value_position(argument, &prop_ctx))
                     }
