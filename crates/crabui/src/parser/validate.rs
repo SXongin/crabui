@@ -9,7 +9,7 @@ pub(super) fn signature_hint(name: &str, props: &[ValidatedProp]) -> String {
     let rendered: Vec<String> = props
         .iter()
         .map(|prop| {
-            if prop.required {
+            if prop.declared_required {
                 format!("{}*", prop.name)
             } else {
                 prop.name.clone()
@@ -44,6 +44,10 @@ pub(super) fn schema_matches(
     let Some(object) = schema.as_object() else {
         return true;
     };
+
+    if is_component_only_slot(library, schema) {
+        return matches!(node, Node::Component(_));
+    }
 
     if let Some(serde_json::Value::Array(values)) = object.get("enum") {
         if !values.iter().any(|value| node_matches_json(node, value)) {
@@ -82,6 +86,27 @@ pub(super) fn schema_matches(
         }
     }
     true
+}
+
+fn is_component_only_slot(library: &ValidatedLibrary, schema: &serde_json::Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if let Some(serde_json::Value::String(reference)) = object.get("$ref") {
+        if let Some(name) = reference.strip_prefix("#/$defs/") {
+            return library.component(name).is_some();
+        }
+        return false;
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(serde_json::Value::Array(options)) = object.get(keyword) {
+            return !options.is_empty()
+                && options
+                    .iter()
+                    .all(|option| is_component_only_slot(library, option));
+        }
+    }
+    false
 }
 
 fn reference_matches(library: &ValidatedLibrary, reference: &str, node: &Node) -> bool {
