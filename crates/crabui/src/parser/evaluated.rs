@@ -163,7 +163,6 @@ pub struct ComponentInstance {
     path: InstancePath,
     component: String,
     props: Vec<EvaluatedProp>,
-    children: Vec<Node>,
 }
 
 impl ComponentInstance {
@@ -171,13 +170,11 @@ impl ComponentInstance {
         path: InstancePath,
         component: impl Into<String>,
         props: Vec<EvaluatedProp>,
-        children: Vec<Node>,
     ) -> Self {
         Self {
             path,
             component: component.into(),
             props,
-            children,
         }
     }
 
@@ -207,7 +204,14 @@ impl ComponentInstance {
     /// Evaluated children of this component, when its `children` prop is an
     /// array.
     pub fn children(&self) -> &[Node] {
-        &self.children
+        self.props
+            .iter()
+            .find(|prop| prop.name == "children")
+            .and_then(|prop| match &prop.value {
+                Node::Array(items) => Some(items.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
     }
 }
 
