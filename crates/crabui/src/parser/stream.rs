@@ -44,6 +44,7 @@ pub struct StreamParser {
     source: String,
     completed: Vec<CachedStatement>,
     completed_prefix: String,
+    latched: Option<StreamSnapshot>,
 }
 
 impl StreamParser {
@@ -60,6 +61,7 @@ impl StreamParser {
             source: String::new(),
             completed: Vec::new(),
             completed_prefix: String::new(),
+            latched: None,
         }
     }
 
@@ -70,12 +72,31 @@ impl StreamParser {
 
     /// Appends one chunk and returns the resulting snapshot.
     pub fn push(&mut self, chunk: &str) -> StreamSnapshot {
+        if let Some(snapshot) = &self.latched {
+            return snapshot.clone();
+        }
         self.source.push_str(chunk);
+        let max_source_bytes = self.limits.max_source_bytes();
+        if max_source_bytes > 0 && self.source.len() > max_source_bytes {
+            let snapshot = StreamSnapshot {
+                program: super::fatal_limit_snapshot(
+                    format!("source exceeds limit of {max_source_bytes} bytes"),
+                    false,
+                ),
+                is_incomplete: false,
+                has_implicit_close: false,
+            };
+            self.latched = Some(snapshot.clone());
+            return snapshot;
+        }
         self.snapshot()
     }
 
     /// Ends the stream and returns the batch-equivalent program snapshot.
     pub fn finish(self) -> ProgramSnapshot {
+        if let Some(snapshot) = self.latched {
+            return snapshot.program;
+        }
         super::parse_with(&self.source, &self.library, &self.limits)
     }
 
@@ -110,6 +131,7 @@ impl StreamParser {
         let pending_start = self.completed_prefix.len();
         let mut pending = None;
         let mut has_implicit_close = false;
+        let mut parsed_statement_count = self.completed.len();
         if pending_start < prepared.text.len() {
             has_implicit_close =
                 boundary::implicit_close(&prepared.text[pending_start..]).needed;
@@ -121,6 +143,7 @@ impl StreamParser {
                 true,
             ) {
                 Ok(parsed) => {
+                    parsed_statement_count += 1;
                     let collides = has_implicit_close
                         && self
                             .completed
@@ -135,6 +158,19 @@ impl StreamParser {
                 }
                 Err(_) => {}
             }
+        }
+        let max_statements = self.limits.max_statements();
+        if max_statements > 0 && parsed_statement_count > max_statements {
+            let snapshot = StreamSnapshot {
+                program: super::fatal_limit_snapshot(
+                    format!("statement count exceeds limit of {max_statements}"),
+                    scan.incomplete,
+                ),
+                is_incomplete: scan.incomplete,
+                has_implicit_close,
+            };
+            self.latched = Some(snapshot.clone());
+            return snapshot;
         }
         let mut statements = Vec::new();
         let mut asts: Vec<&syntax::StatementAst> = Vec::new();

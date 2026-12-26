@@ -336,3 +336,98 @@ fn streaming_defers_no_root_and_parse_failed_until_finish() {
         vec![("parse-failed".to_owned(), None)]
     );
 }
+
+use crabui::Limits;
+use crabui::parser::parse_with;
+
+#[test]
+fn source_byte_limit_latches_stream_and_finish_matches_batch() {
+    let library = load_validated_library();
+    let limits = Limits::default().with_max_source_bytes(24);
+    let mut parser = StreamParser::with_limits(&library, &limits);
+
+    let first = parser.push("root = Stack([])");
+    assert!(
+        first
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded")
+    );
+    let second = parser.push("t = Text(\"A\")");
+    assert!(second.program().statements().is_empty());
+    assert_eq!(
+        diagnostic_codes(second.program()),
+        vec![("limit-exceeded".to_owned(), None)]
+    );
+    let latched_source = parser.source().to_owned();
+
+    let third = parser.push("more text that must be ignored");
+    assert_eq!(parser.source(), latched_source);
+    assert_eq!(third.program(), second.program());
+
+    let finished = parser.finish();
+    assert_eq!(
+        finished,
+        parse_with(&latched_source, &library, &limits)
+    );
+    assert_eq!(finished.statements().len(), 0);
+    assert_eq!(
+        diagnostic_codes(&finished),
+        vec![("limit-exceeded".to_owned(), None)]
+    );
+}
+
+#[test]
+fn statement_count_limit_latches_stream_and_finish_matches_batch() {
+    let library = load_validated_library();
+    let limits = Limits::default().with_max_statements(2);
+    let mut parser = StreamParser::with_limits(&library, &limits);
+
+    let first = parser.push("root = Stack([])\n");
+    assert_eq!(first.program().statements().len(), 1);
+    let second = parser.push("a = Text(\"A\")\n");
+    assert_eq!(second.program().statements().len(), 2);
+    let third = parser.push("b = Text(\"B\")\n");
+    assert!(third.program().statements().is_empty());
+    assert_eq!(
+        diagnostic_codes(third.program()),
+        vec![("limit-exceeded".to_owned(), None)]
+    );
+    let latched_source = parser.source().to_owned();
+
+    let fourth = parser.push("c = Text(\"C\")\n");
+    assert_eq!(parser.source(), latched_source);
+    assert_eq!(fourth.program(), third.program());
+
+    let finished = parser.finish();
+    assert_eq!(
+        finished,
+        parse_with(&latched_source, &library, &limits)
+    );
+    assert_eq!(finished.statements().len(), 0);
+    assert_eq!(
+        diagnostic_codes(&finished),
+        vec![("limit-exceeded".to_owned(), None)]
+    );
+}
+
+#[test]
+fn zero_limits_disable_streaming_bounds() {
+    let library = load_validated_library();
+    let limits = Limits::default()
+        .with_max_source_bytes(0)
+        .with_max_statements(0);
+    let mut parser = StreamParser::with_limits(&library, &limits);
+    let snapshot = parser.push("root = Stack([])\na = Text(\"A\")\nb = Text(\"B\")");
+    assert_eq!(snapshot.program().statements().len(), 3);
+    assert!(
+        snapshot
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded")
+    );
+    let source = parser.source().to_owned();
+    assert_eq!(parser.finish(), parse_with(&source, &library, &limits));
+}
