@@ -93,15 +93,17 @@ pub(super) struct StatementAst {
     pub(super) span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ParseError {
     Syntax,
+    NestingDepth { statement_id: String, span: Span },
 }
 
 pub(super) fn parse_statement(
     source: &str,
     start: usize,
     end: usize,
+    max_nesting_depth: usize,
 ) -> Result<(StatementSummary, StatementAst), ParseError> {
     let slice = &source[start..end];
     let trimmed = slice.trim();
@@ -112,7 +114,14 @@ pub(super) fn parse_statement(
     let trimmed_start = start + leading;
     let trimmed_end = trimmed_start + trimmed.len();
     let tokens = lex(source, trimmed_start, trimmed_end);
-    let mut parser = Parser { tokens, index: 0 };
+    let mut parser = Parser {
+        tokens,
+        index: 0,
+        statement_name: String::new(),
+        statement_span: Span::new(trimmed_start, trimmed_end),
+        max_depth: max_nesting_depth,
+        depth: 0,
+    };
 
     let (name, name_span) = match parser.advance() {
         Some(Token {
@@ -121,6 +130,7 @@ pub(super) fn parse_statement(
         }) => (name, span),
         _ => return Err(ParseError::Syntax),
     };
+    parser.statement_name = name.clone();
     if !matches!(parser.peek_kind(), Some(TokenKind::Assign)) {
         return Err(ParseError::Syntax);
     }
@@ -173,9 +183,29 @@ fn classify(name: &str, expr: &Expr) -> StatementKind {
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    statement_name: String,
+    statement_span: Span,
+    max_depth: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<(), ParseError> {
+        let next = self.depth + 1;
+        if self.max_depth > 0 && next > self.max_depth {
+            return Err(ParseError::NestingDepth {
+                statement_id: self.statement_name.clone(),
+                span: self.statement_span,
+            });
+        }
+        self.depth = next;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn at_end(&self) -> bool {
         self.index >= self.tokens.len()
     }
@@ -220,9 +250,11 @@ impl Parser {
     fn parse_ternary(&mut self) -> Result<Expr, ParseError> {
         let condition = self.parse_or()?;
         if self.eat(&TokenKind::Question) {
+            self.enter_depth()?;
             let then_branch = self.parse_ternary()?;
             self.expect(&TokenKind::Colon)?;
             let else_branch = self.parse_ternary()?;
+            self.leave_depth();
             Ok(Expr::Ternary {
                 condition: Box::new(condition),
                 then_branch: Box::new(then_branch),
@@ -369,8 +401,10 @@ impl Parser {
                     field,
                 };
             } else if self.eat(&TokenKind::LBracket) {
+                self.enter_depth()?;
                 let index = self.parse_expression()?;
                 self.expect(&TokenKind::RBracket)?;
+                self.leave_depth();
                 expr = Expr::Index {
                     object: Box::new(expr),
                     index: Box::new(index),
@@ -427,8 +461,10 @@ impl Parser {
                     && name.starts_with(|ch: char| ch.is_ascii_uppercase())
                 {
                     self.advance();
+                    self.enter_depth()?;
                     let args = self.parse_arguments(&TokenKind::RParen)?;
                     self.expect(&TokenKind::RParen)?;
+                    self.leave_depth();
                     Ok(Expr::Call {
                         target: CallTarget::Component(name),
                         args,
@@ -436,8 +472,10 @@ impl Parser {
                     })
                 } else if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
                     self.advance();
+                    self.enter_depth()?;
                     let _discarded = self.parse_arguments(&TokenKind::RParen)?;
                     self.expect(&TokenKind::RParen)?;
+                    self.leave_depth();
                     Ok(Expr::Reference {
                         name,
                         span: token.span,
@@ -452,8 +490,10 @@ impl Parser {
             TokenKind::FunctionName(name) => {
                 self.advance();
                 self.expect(&TokenKind::LParen)?;
+                self.enter_depth()?;
                 let args = self.parse_arguments(&TokenKind::RParen)?;
                 self.expect(&TokenKind::RParen)?;
+                self.leave_depth();
                 Ok(Expr::Call {
                     target: CallTarget::Function(name),
                     args,
@@ -462,20 +502,26 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
+                self.enter_depth()?;
                 let expr = self.parse_expression()?;
                 self.expect(&TokenKind::RParen)?;
+                self.leave_depth();
                 Ok(Expr::Group(Box::new(expr)))
             }
             TokenKind::LBracket => {
                 self.advance();
+                self.enter_depth()?;
                 let items = self.parse_arguments(&TokenKind::RBracket)?;
                 self.expect(&TokenKind::RBracket)?;
+                self.leave_depth();
                 Ok(Expr::Array(items))
             }
             TokenKind::LBrace => {
                 self.advance();
+                self.enter_depth()?;
                 let entries = self.parse_object_entries()?;
                 self.expect(&TokenKind::RBrace)?;
+                self.leave_depth();
                 Ok(Expr::Object(entries))
             }
             _ => Err(ParseError::Syntax),
