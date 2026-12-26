@@ -296,3 +296,13 @@ pub(crate) fn push_pointer_segment(pointer: &mut String, segment: &str) {
         }
     }
 }
+
+pub(crate) fn child_path(parent: &str, segment: &str) -> String {
+    let mut path = String::from(parent);
+    push_pointer_segment(&mut path, segment);
+    path
+}
+
+pub(crate) fn index_pointer(parent: &str, index: usize) -> String {
+    format!("{parent}/{index}")
+}
