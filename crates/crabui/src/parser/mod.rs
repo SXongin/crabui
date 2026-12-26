@@ -12,6 +12,8 @@ mod lexer;
 mod source;
 mod syntax;
 
+use std::panic::{self, AssertUnwindSafe};
+
 use crate::diagnostics::{Diagnostic, DiagnosticSource, Span, codes};
 use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
@@ -129,7 +131,21 @@ pub fn parse(source: &str, library: &ValidatedLibrary) -> ProgramSnapshot {
 }
 
 /// Parses an OpenUI program against a validated library with explicit limits.
-pub fn parse_with(source: &str, library: &ValidatedLibrary, _limits: &Limits) -> ProgramSnapshot {
+///
+/// Parser-internal failures are contained as a fatal `parse-exception`
+/// diagnostic instead of unwinding to the caller.
+pub fn parse_with(source: &str, library: &ValidatedLibrary, limits: &Limits) -> ProgramSnapshot {
+    contain_parser_failure(|| parse_with_inner(source, library, limits))
+}
+
+fn parse_with_inner(source: &str, library: &ValidatedLibrary, limits: &Limits) -> ProgramSnapshot {
+    let max_source_bytes = limits.max_source_bytes();
+    if max_source_bytes > 0 && source.len() > max_source_bytes {
+        return fatal_limit_snapshot(
+            format!("source exceeds limit of {max_source_bytes} bytes"),
+            false,
+        );
+    }
     let prepared = source::prepare(source);
     if prepared.text.is_empty() {
         return ProgramSnapshot {
@@ -144,25 +160,48 @@ pub fn parse_with(source: &str, library: &ValidatedLibrary, _limits: &Limits) ->
         };
     }
     let scan = boundary::scan(&prepared.text);
+    let max_statements = limits.max_statements();
+    let max_nesting_depth = limits.max_nesting_depth();
     let mut statements = Vec::new();
     let mut asts = Vec::new();
+    let mut diagnostics = Vec::new();
     for chunk in scan.chunks {
-        if let Ok((mut summary, ast)) =
-            syntax::parse_statement(&prepared.text, chunk.start, chunk.end)
-        {
-            summary.span = prepared.span(summary.span.start, summary.span.end);
-            statements.push(summary);
-            asts.push(ast);
+        match syntax::parse_statement(&prepared.text, chunk.start, chunk.end, max_nesting_depth) {
+            Ok((mut summary, ast)) => {
+                summary.span = prepared.span(summary.span.start, summary.span.end);
+                statements.push(summary);
+                asts.push(ast);
+                if max_statements > 0 && statements.len() > max_statements {
+                    return fatal_limit_snapshot(
+                        format!("statement count exceeds limit of {max_statements}"),
+                        scan.incomplete,
+                    );
+                }
+            }
+            Err(syntax::ParseError::Syntax) => {}
+            Err(syntax::ParseError::NestingDepth { statement_id, span }) => {
+                let mapped = prepared.span(span.start, span.end);
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagnosticSource::Parser,
+                        codes::LIMIT_EXCEEDED,
+                        format!("statement nesting exceeds limit of {max_nesting_depth}"),
+                    )
+                    .with_statement_id(statement_id)
+                    .with_span(mapped),
+                );
+            }
         }
     }
     if statements.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticSource::Parser,
+            codes::PARSE_FAILED,
+            "response contains text but yielded no statements",
+        ));
         return ProgramSnapshot {
             statements,
-            diagnostics: vec![Diagnostic::new(
-                DiagnosticSource::Parser,
-                codes::PARSE_FAILED,
-                "response contains text but yielded no statements",
-            )],
+            diagnostics,
             entry: None,
             unresolved: Vec::new(),
             orphans: Vec::new(),
@@ -172,14 +211,69 @@ pub fn parse_with(source: &str, library: &ValidatedLibrary, _limits: &Limits) ->
         };
     }
     let evaluation = eval::analyze(&asts, library);
+    diagnostics.extend(evaluation.diagnostics);
     ProgramSnapshot {
         statements,
-        diagnostics: evaluation.diagnostics,
+        diagnostics,
         entry: evaluation.entry,
         unresolved: evaluation.unresolved,
         orphans: evaluation.orphans,
         incomplete: scan.incomplete,
         evaluated_tree: evaluation.tree,
         state_defaults: evaluation.state_defaults,
+    }
+}
+
+fn fatal_limit_snapshot(message: String, incomplete: bool) -> ProgramSnapshot {
+    ProgramSnapshot {
+        statements: Vec::new(),
+        diagnostics: vec![Diagnostic::new(
+            DiagnosticSource::Parser,
+            codes::LIMIT_EXCEEDED,
+            message,
+        )],
+        entry: None,
+        unresolved: Vec::new(),
+        orphans: Vec::new(),
+        incomplete,
+        evaluated_tree: EvaluatedTree::default(),
+        state_defaults: Object::new(),
+    }
+}
+
+fn contain_parser_failure(parse: impl FnOnce() -> ProgramSnapshot) -> ProgramSnapshot {
+    match panic::catch_unwind(AssertUnwindSafe(parse)) {
+        Ok(snapshot) => snapshot,
+        Err(_) => ProgramSnapshot {
+            statements: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                DiagnosticSource::Parser,
+                codes::PARSE_EXCEPTION,
+                "parser failed internally",
+            )],
+            entry: None,
+            unresolved: Vec::new(),
+            orphans: Vec::new(),
+            incomplete: false,
+            evaluated_tree: EvaluatedTree::default(),
+            state_defaults: Object::new(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_panics_are_contained_as_parse_exception() {
+        let snapshot =
+            contain_parser_failure(|| -> ProgramSnapshot { panic!("internal parser failure") });
+        assert!(snapshot.is_empty());
+        assert!(snapshot.evaluated_tree().root().is_none());
+        assert_eq!(snapshot.diagnostics().len(), 1);
+        assert_eq!(snapshot.diagnostics()[0].source(), DiagnosticSource::Parser);
+        assert_eq!(snapshot.diagnostics()[0].code(), codes::PARSE_EXCEPTION);
+        assert_eq!(snapshot.diagnostics()[0].severity(), None);
     }
 }

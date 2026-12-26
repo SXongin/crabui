@@ -166,8 +166,9 @@ fn statement_spans_are_utf8_byte_ranges_into_the_original_source() {
     );
 }
 
+use crabui::Limits;
 use crabui::diagnostics::DiagnosticSeverity;
-use crabui::parser::{EvaluatedTree, InstancePath, Node};
+use crabui::parser::{EvaluatedTree, InstancePath, Node, parse_with};
 use crabui::value::{Object, Value};
 
 fn as_component(node: &Node) -> &crabui::parser::ComponentInstance {
@@ -336,4 +337,137 @@ fn incomplete_reports_unclosed_strings_and_brackets() {
     assert!(parse("root = Stack([t])\nt = Text(\"a", &library).is_incomplete());
     assert!(parse("root = Stack([t]\n", &library).is_incomplete());
     assert!(!parse("root = Stack([t])\nt = Text(\"a\")\n", &library).is_incomplete());
+}
+
+#[test]
+fn source_byte_limit_is_fatal_and_zero_disables_it() {
+    let library = load_validated_library();
+    let source = "root = Stack([])";
+
+    let allowed = parse_with(
+        source,
+        &library,
+        &Limits::default().with_max_source_bytes(source.len()),
+    );
+    assert_eq!(allowed.statements().len(), 1);
+    assert!(
+        allowed
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+
+    let exceeded = parse_with(
+        source,
+        &library,
+        &Limits::default().with_max_source_bytes(source.len() - 1),
+    );
+    assert!(exceeded.statements().is_empty());
+    assert!(exceeded.evaluated_tree().root().is_none());
+    assert_eq!(exceeded.diagnostics().len(), 1);
+    let diagnostic = &exceeded.diagnostics()[0];
+    assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert_eq!(diagnostic.code(), codes::LIMIT_EXCEEDED);
+    assert_eq!(diagnostic.severity(), None);
+
+    let disabled = parse_with(
+        source,
+        &library,
+        &Limits::default().with_max_source_bytes(0),
+    );
+    assert_eq!(disabled.statements().len(), 1);
+    assert!(
+        disabled
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+}
+
+#[test]
+fn statement_count_limit_is_fatal_and_zero_disables_it() {
+    let library = load_validated_library();
+    let source = "a = Text(\"a\")\nb = Text(\"b\")\nc = Text(\"c\")\n";
+
+    let allowed = parse_with(source, &library, &Limits::default().with_max_statements(3));
+    assert_eq!(allowed.statements().len(), 3);
+    assert!(
+        allowed
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+
+    let exceeded = parse_with(source, &library, &Limits::default().with_max_statements(2));
+    assert!(exceeded.statements().is_empty());
+    assert!(exceeded.evaluated_tree().root().is_none());
+    assert_eq!(exceeded.diagnostics().len(), 1);
+    assert_eq!(exceeded.diagnostics()[0].code(), codes::LIMIT_EXCEEDED);
+    assert_eq!(exceeded.diagnostics()[0].source(), DiagnosticSource::Parser);
+    assert_eq!(exceeded.diagnostics()[0].severity(), None);
+
+    let disabled = parse_with(source, &library, &Limits::default().with_max_statements(0));
+    assert_eq!(disabled.statements().len(), 3);
+    assert!(
+        disabled
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+}
+
+#[test]
+fn nesting_depth_limit_drops_only_the_offending_statement() {
+    let library = load_validated_library();
+    let source = "root = Text(\"ok\")\ndeep = [[[1]]]\n";
+
+    let limited = parse_with(
+        source,
+        &library,
+        &Limits::default().with_max_nesting_depth(2),
+    );
+    assert_eq!(
+        limited
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let limit_diagnostic = limited
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("nesting limit diagnostic");
+    assert_eq!(limit_diagnostic.statement_id(), Some("deep"));
+    assert_eq!(limit_diagnostic.source(), DiagnosticSource::Parser);
+    assert_eq!(limit_diagnostic.severity(), None);
+    let root = as_component(limited.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "Text");
+
+    let allowed = parse_with(
+        source,
+        &library,
+        &Limits::default().with_max_nesting_depth(3),
+    );
+    assert_eq!(allowed.statements().len(), 2);
+    assert!(
+        allowed
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+
+    let disabled = parse_with(
+        source,
+        &library,
+        &Limits::default().with_max_nesting_depth(0),
+    );
+    assert_eq!(disabled.statements().len(), 2);
+    assert!(
+        disabled
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
 }
