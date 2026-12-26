@@ -89,14 +89,18 @@ impl StreamParser {
         let max_nesting_depth = self.limits.max_nesting_depth();
         for chunk in &scan.chunks {
             if chunk.end < prepared.text.len() && chunk.start >= self.completed_prefix.len() {
-                match syntax::parse_statement(
+                match super::parse_chunk(
                     &prepared.text,
                     chunk.start,
                     chunk.end,
                     max_nesting_depth,
+                    false,
                 ) {
-                    Ok((summary, ast)) => {
-                        self.completed.push(CachedStatement { summary, ast });
+                    Ok(parsed) => {
+                        self.completed.push(CachedStatement {
+                            summary: parsed.summary,
+                            ast: parsed.ast,
+                        });
                     }
                     Err(_) => {}
                 }
@@ -105,14 +109,23 @@ impl StreamParser {
         }
         let pending_start = self.completed_prefix.len();
         let mut pending = None;
+        let mut has_implicit_close = false;
         if pending_start < prepared.text.len() {
-            match syntax::parse_statement(
+            has_implicit_close =
+                boundary::implicit_close(&prepared.text[pending_start..]).needed;
+            match super::parse_chunk(
                 &prepared.text,
                 pending_start,
                 prepared.text.len(),
                 max_nesting_depth,
+                true,
             ) {
-                Ok((summary, ast)) => pending = Some(CachedStatement { summary, ast }),
+                Ok(parsed) => {
+                    pending = Some(CachedStatement {
+                        summary: parsed.summary,
+                        ast: parsed.ast,
+                    });
+                }
                 Err(_) => {}
             }
         }
@@ -150,7 +163,7 @@ impl StreamParser {
         StreamSnapshot {
             program,
             is_incomplete: scan.incomplete,
-            has_implicit_close: false,
+            has_implicit_close,
         }
     }
 }
