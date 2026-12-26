@@ -16,4 +16,7 @@ repository = "https://github.com/SXongin/crabui"
 homepage = "https://github.com/SXongin/crabui"
 authors = ["SXongin"]
 
+[workspace.lints.rust]
+missing_docs = "deny"
+
 [workspace.dependencies]
