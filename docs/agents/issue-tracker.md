@@ -33,6 +33,14 @@ Create a GitHub issue.
 
 Run `gh issue view <number> --comments`.
 
+## Specs and tickets
+
+A spec is an issue; its tickets are standalone issues linked back to it by a `## Parent` body reference. `/to-tickets` writes the reference when the spec issue is the source it was given, so pass the spec's issue number to `/to-tickets`. A spec may also carry a `## Landing` section naming how `/implement-spec` ships it — `integration` (the default: one integration branch, one PR) or `per-ticket` (one PR per ticket) — and, for per-ticket, the user's **merge grant** for that batch, **naming the tickets it covers** (`merges #11, #12, …`), since it is the one thing that lets the orchestrating session merge instead of stopping at each green PR. To resolve a spec's batch: list the spec's open children (every open issue whose `## Parent` names the spec issue) and keep the `ready-for-agent` ones as the runnable set; every other child is a reported drop, never a silent omission.
+
+**Every acceptance criterion names what decides it** — a code symbol, a wire field, a recorded fixture, or a command the reviewer can run. A criterion that names a lifecycle word — *accepted*, *delivered*, *rendered*, *committed* — cites its predicate (`FlushOutcome::accepted`, or the shape in words: "a delivered-only drain"), never the word alone: "persist only after the write is **accepted** … a write still owed a retry by the outbox does not record" is self-contradictory where `accepted` already includes owed, and it costs a review round to untangle.
+
+`ready-for-agent` is reserved for an issue whose criteria meet that; one that does not is not fully specified (`triage-labels.md`) and stays `needs-triage`. Finding a criterion undecidable mid-flight is free to fix — correct the issue, then carry the fix into the next review round (convert the PR to draft, push, and mark it ready); the gate re-reads linked issues every round, never on an issue edit alone, and an unchanged head is not re-reviewed.
+
 ## Wayfinding operations
 
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
