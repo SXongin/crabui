@@ -2,8 +2,15 @@
 
 use std::sync::Arc;
 
+use crabui::diagnostics::codes;
+use crabui::parser::{Node, parse, parse_with_functions};
 use crabui::value::{Number, Value};
-use crabui::{CustomFunction, CustomFunctionError, CustomFunctions};
+use crabui::{CustomFunction, CustomFunctionError, CustomFunctions, DiagnosticSource, Limits};
+
+#[allow(dead_code)]
+mod common;
+
+use common::load_validated_library;
 
 fn assert_send_sync<T: Send + Sync>() {}
 fn assert_clone<T: Clone>() {}
@@ -146,4 +153,159 @@ fn registry_and_errors_are_send_sync_clone_and_debuggable() {
         CustomFunctionError::from("text".to_owned()).message(),
         "text"
     );
+}
+
+fn upper_functions() -> CustomFunctions {
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", |args: &[Value]| match args {
+        [Value::String(text)] => Ok(Value::String(text.to_uppercase())),
+        _ => Err(CustomFunctionError::new("Upper expects one string")),
+    });
+    functions
+}
+
+fn text_prop(snapshot: &crabui::ProgramSnapshot) -> Option<&Node> {
+    let root = match snapshot.evaluated_tree().root()? {
+        Node::Component(component) => component,
+        _ => return None,
+    };
+    let text = root.children().first()?;
+    match text {
+        Node::Component(component) => component.prop("text"),
+        _ => None,
+    }
+}
+
+fn as_text(node: &Node) -> &str {
+    match node {
+        Node::Value(Value::String(text)) => text,
+        other => panic!("expected string text node, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_with_functions_invokes_registered_custom_functions_with_value_arguments() {
+    let library = load_validated_library();
+    let functions = upper_functions();
+    let snapshot = parse_with_functions(
+        "root = Stack([Text(@Upper(\"hi\")), Text(@Upper(\"MiXeD\") + \"!\")])\n",
+        &library,
+        &functions,
+    );
+
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::UNKNOWN_FUNCTION),
+        "declared registered function must not be unknown: {:?}",
+        snapshot.diagnostics()
+    );
+    let root = match snapshot.evaluated_tree().root().expect("root") {
+        Node::Component(component) => component,
+        other => panic!("expected component root, got {other:?}"),
+    };
+    let first = match &root.children()[0] {
+        Node::Component(component) => component,
+        other => panic!("expected component child, got {other:?}"),
+    };
+    let second = match &root.children()[1] {
+        Node::Component(component) => component,
+        other => panic!("expected component child, got {other:?}"),
+    };
+    assert_eq!(first.prop("text").map(as_text), Some("HI"));
+    assert_eq!(second.prop("text").map(as_text), Some("MIXED!"));
+}
+
+#[test]
+fn parse_without_functions_stays_usable_for_declared_custom_functions() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([t])\nt = Text(@Upper(\"hi\") == null ? \"null\" : \"value\")\n",
+        &library,
+    );
+    assert_eq!(text_prop(&snapshot).map(as_text), Some("null"));
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::UNKNOWN_FUNCTION
+                && diagnostic.code() != codes::RUNTIME_ERROR),
+        "parse without host implementations must stay quiet for declared functions: {:?}",
+        snapshot.diagnostics()
+    );
+}
+
+#[test]
+fn host_function_error_and_panic_report_runtime_error_and_evaluate_to_null() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(@Upper(\"hi\") == null ? \"null\" : \"value\")\n";
+
+    let mut error_functions = CustomFunctions::new();
+    error_functions.insert("Upper", |_args: &[Value]| {
+        Err::<Value, CustomFunctionError>(CustomFunctionError::new("host failure"))
+    });
+    let failed = parse_with_functions(source, &library, &error_functions);
+    assert_eq!(text_prop(&failed).map(as_text), Some("null"));
+    let diagnostic = failed
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .expect("runtime-error for host failure");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+    assert_eq!(diagnostic.severity(), None);
+    assert!(diagnostic.message().contains("host failure"));
+
+    let mut panic_functions = CustomFunctions::new();
+    panic_functions.insert(
+        "Upper",
+        |_args: &[Value]| -> Result<Value, CustomFunctionError> { panic!("host panic") },
+    );
+    let panicked = parse_with_functions(source, &library, &panic_functions);
+    assert_eq!(text_prop(&panicked).map(as_text), Some("null"));
+    assert!(
+        panicked
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR
+                && diagnostic.source() == DiagnosticSource::Runtime),
+        "a panicking host function must be contained as runtime-error: {:?}",
+        panicked.diagnostics()
+    );
+}
+
+#[test]
+fn custom_function_return_schema_mismatch_reports_runtime_error_and_null() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(@Upper(\"hi\") == null ? \"null\" : \"value\")\n";
+
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", |_args: &[Value]| Ok(Value::from_f64(42.0)));
+
+    let snapshot = parse_with_functions(source, &library, &functions);
+    assert_eq!(text_prop(&snapshot).map(as_text), Some("null"));
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .expect("runtime-error for return mismatch");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+}
+
+#[test]
+fn parse_with_functions_respects_explicit_limits() {
+    let library = load_validated_library();
+    let functions = upper_functions();
+    let source = "root = Stack([Text(@Upper(\"hi\"))])\n";
+    let snapshot = crabui::parser::parse_with_functions_and_limits(
+        source,
+        &library,
+        &functions,
+        &Limits::default()
+            .with_max_statements(0)
+            .with_max_eval_steps(0),
+    );
+    assert_eq!(text_prop(&snapshot).map(as_text), Some("HI"));
 }

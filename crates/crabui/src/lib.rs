@@ -36,7 +36,8 @@ pub use message::{Message, build_message, parse_message};
 pub use parser::{
     ActionCall, Binding, ComponentInstance, CustomFunction, CustomFunctionError, CustomFunctions,
     EvaluatedAction, EvaluatedProp, EvaluatedTree, InstancePath, Node, ProgramSnapshot,
-    StatementKind, StatementSummary, parse, parse_with,
+    StatementKind, StatementSummary, parse, parse_with, parse_with_functions,
+    parse_with_functions_and_limits,
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
 pub use value::{Number, Object, Value};
