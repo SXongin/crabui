@@ -132,10 +132,9 @@ fn unknown_function_reports_diagnostic_and_keeps_statement() {
 fn library_with_extra_components() -> crabui::ValidatedLibrary {
     let text = common::load_library_text();
     let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
-    let schema = &mut value["schema"];
-    schema["properties"]["Badge"] = serde_json::json!({"$ref": "#/$defs/Badge"});
-    schema["properties"]["Legacy"] = serde_json::json!({"$ref": "#/$defs/Legacy"});
-    schema["$defs"]["Badge"] = serde_json::json!({
+    value["schema"]["properties"]["Badge"] = serde_json::json!({"$ref": "#/$defs/Badge"});
+    value["schema"]["properties"]["Legacy"] = serde_json::json!({"$ref": "#/$defs/Legacy"});
+    value["schema"]["$defs"]["Badge"] = serde_json::json!({
         "type": "object",
         "description": "A badge with a default tone",
         "properties": {
@@ -144,7 +143,7 @@ fn library_with_extra_components() -> crabui::ValidatedLibrary {
         },
         "required": ["label"]
     });
-    schema["$defs"]["Legacy"] = serde_json::json!({
+    value["schema"]["$defs"]["Legacy"] = serde_json::json!({
         "type": "object",
         "description": "A component with a legacy defaulted prop",
         "properties": {
@@ -161,6 +160,26 @@ fn library_with_extra_components() -> crabui::ValidatedLibrary {
         "signature": "Legacy(label: string, extra?: string)",
         "description": "A component with a legacy defaulted prop"
     });
+    value["schema"]["properties"]["Panel"] = serde_json::json!({"$ref": "#/$defs/Panel"});
+    value["schema"]["$defs"]["Panel"] = serde_json::json!({
+        "type": "object",
+        "description": "A panel with a single component slot",
+        "properties": {
+            "content": {"$ref": "#/$defs/Text"}
+        }
+    });
+    value["components"]["Panel"] = serde_json::json!({
+        "signature": "Panel(content?: Text)",
+        "description": "A panel with a single component slot"
+    });
+    for parent in ["Stack", "Card", "Form"] {
+        let options = value["schema"]["$defs"][parent]["properties"]["children"]["items"]["anyOf"]
+            .as_array_mut()
+            .expect("component slot anyOf");
+        for name in ["Badge", "Legacy", "Panel"] {
+            options.push(serde_json::json!({"$ref": format!("#/$defs/{name}")}));
+        }
+    }
     crabui::LibrarySpec::from_json_value(value)
         .expect("extended library spec")
         .validate()
@@ -418,5 +437,156 @@ fn schema_defaults_fill_missing_invalid_and_null_optional_arguments() {
             .iter()
             .any(|diagnostic| diagnostic.code() == codes::MISSING_REQUIRED
                 && diagnostic.path() == Some("/label"))
+    );
+}
+
+#[test]
+fn component_slots_filter_data_and_invalid_elements_while_keeping_nulls() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([Text(\"a\"), \"plain\", {title: \"x\"}, card, null])\ncard = Card(\"T\", [Text(\"b\"), 5, null])\n",
+        &library,
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let children = root.children();
+    assert_eq!(children.len(), 3);
+    assert!(matches!(children[0], Node::Component(_)));
+    assert!(matches!(children[1], Node::Component(_)));
+    assert_eq!(children[2], Node::Value(Value::Null));
+    let card = as_component(&children[1]);
+    assert_eq!(card.component(), "Card");
+    assert_eq!(card.children().len(), 2);
+    assert!(matches!(&card.children()[0], Node::Component(child) if child.component() == "Text"));
+    assert_eq!(card.children()[1], Node::Value(Value::Null));
+    let mismatches: Vec<_> = snapshot
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .collect();
+    assert_eq!(mismatches.len(), 3);
+    assert_eq!(
+        mismatches
+            .iter()
+            .filter(|diagnostic| diagnostic.statement_id() == Some("root"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        mismatches
+            .iter()
+            .filter(|diagnostic| diagnostic.statement_id() == Some("card")
+                && diagnostic.component() == Some("Card")
+                && diagnostic.path() == Some("/children/1"))
+            .count(),
+        1
+    );
+    assert!(
+        mismatches
+            .iter()
+            .filter(|diagnostic| diagnostic.statement_id() == Some("root"))
+            .all(|diagnostic| diagnostic.component() == Some("Stack"))
+    );
+}
+
+#[test]
+fn restricted_component_slots_reject_wrong_component_types() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([s])\ns = Select(\"x\", [SelectItem(\"a\", \"A\"), Text(\"bad\"), 5, null])\n",
+        &library,
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let select = as_component(&root.children()[0]);
+    let items = match select.prop("items").expect("items prop") {
+        Node::Array(items) => items.clone(),
+        other => panic!("expected items array, got {other:?}"),
+    };
+    assert_eq!(items.len(), 2);
+    assert!(
+        matches!(&items[0], Node::Component(component) if component.component() == "SelectItem")
+    );
+    assert_eq!(items[1], Node::Value(Value::Null));
+    let mismatches: Vec<_> = snapshot
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .collect();
+    assert_eq!(mismatches.len(), 2);
+    assert!(
+        mismatches
+            .iter()
+            .all(|diagnostic| diagnostic.statement_id() == Some("s")
+                && diagnostic.component() == Some("Select"))
+    );
+    let paths: Vec<_> = mismatches
+        .iter()
+        .filter_map(|diagnostic| diagnostic.path())
+        .collect();
+    assert_eq!(paths, ["/items/1", "/items/2"]);
+}
+
+#[test]
+fn direct_component_slot_rejects_data_and_accepts_only_matching_component() {
+    let library = library_with_extra_components();
+
+    let data = parse("root = Stack([p])\np = Panel(\"plain\")\n", &library);
+    let root = as_component(data.evaluated_tree().root().expect("root"));
+    let panel = as_component(&root.children()[0]);
+    assert_eq!(panel.component(), "Panel");
+    assert_eq!(panel.prop("content"), None);
+    let diagnostic = data
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .expect("type-mismatch diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("p"));
+    assert_eq!(diagnostic.component(), Some("Panel"));
+    assert_eq!(diagnostic.path(), Some("/content"));
+
+    let wrong_component = parse("root = Stack([p])\np = Panel(Card(\"T\"))\n", &library);
+    let root = as_component(wrong_component.evaluated_tree().root().expect("root"));
+    let panel = as_component(&root.children()[0]);
+    assert_eq!(panel.prop("content"), None);
+    assert!(
+        wrong_component
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH
+                && diagnostic.component() == Some("Panel"))
+    );
+
+    let valid = parse("root = Stack([p])\np = Panel(Text(\"ok\"))\n", &library);
+    let root = as_component(valid.evaluated_tree().root().expect("root"));
+    let panel = as_component(&root.children()[0]);
+    assert!(
+        matches!(panel.prop("content"), Some(Node::Component(child)) if child.component() == "Text")
+    );
+    assert!(
+        valid
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+}
+
+#[test]
+fn unresolved_and_invalid_array_elements_are_omitted_while_null_literals_survive() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([Text(\"a\"), missing, null, Chart(1)])\n",
+        &library,
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let children = root.children();
+    assert_eq!(children.len(), 2);
+    assert!(matches!(&children[0], Node::Component(component) if component.component() == "Text"));
+    assert_eq!(children[1], Node::Value(Value::Null));
+    assert_eq!(snapshot.unresolved(), ["missing"]);
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT
+                && diagnostic.statement_id() == Some("root"))
     );
 }

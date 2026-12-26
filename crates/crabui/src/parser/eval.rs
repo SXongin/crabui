@@ -972,7 +972,8 @@ impl Evaluator<'_> {
             }
             Some(result) => {
                 if schema_matches(self.library, &prop.schema, &result.node) {
-                    PropResolution::Keep(result.node)
+                    let node = self.validate_array_items(component, prop, hint, result.node, ctx);
+                    PropResolution::Keep(node)
                 } else {
                     let path = ctx.error_path.clone();
                     self.push_diagnostic(
@@ -996,6 +997,54 @@ impl Evaluator<'_> {
                 }
             }
         }
+    }
+
+    fn validate_array_items(
+        &mut self,
+        component: &ValidatedComponent,
+        prop: &ValidatedProp,
+        hint: &str,
+        node: Node,
+        ctx: &EvalContext,
+    ) -> Node {
+        let Some(items_schema) = prop
+            .schema
+            .as_object()
+            .and_then(|object| object.get("items"))
+            .cloned()
+        else {
+            return node;
+        };
+        let elements = match node {
+            Node::Array(items) => items,
+            Node::Value(Value::Array(items)) => items.into_iter().map(Node::Value).collect(),
+            other => return other,
+        };
+        let mut kept = Vec::with_capacity(elements.len());
+        for (index, element) in elements.into_iter().enumerate() {
+            if matches!(&element, Node::Value(Value::Null)) {
+                kept.push(element);
+                continue;
+            }
+            if schema_matches(self.library, &items_schema, &element) {
+                kept.push(element);
+            } else {
+                let element_ctx = ctx.with_array_element(index);
+                let path = element_ctx.error_path.clone();
+                self.push_diagnostic(
+                    &element_ctx,
+                    Diagnostic::new(
+                        DiagnosticSource::Parser,
+                        codes::TYPE_MISMATCH,
+                        format!("array item \"{path}\" does not match schema"),
+                    )
+                    .with_component(component.name.clone())
+                    .with_path(path)
+                    .with_hint(hint),
+                );
+            }
+        }
+        Node::Array(kept)
     }
 
     fn compute_orphans(&mut self, entry: &str) -> Vec<String> {
