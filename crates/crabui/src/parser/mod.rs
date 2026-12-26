@@ -6,6 +6,7 @@
 //! syntax AST, and analysis internals stay private.
 
 mod boundary;
+mod builtins;
 mod eval;
 mod evaluated;
 mod lexer;

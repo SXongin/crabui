@@ -565,3 +565,34 @@ fn string_key(node: &Node) -> Option<&str> {
         _ => None,
     }
 }
+
+/// Extracts owned node elements when `node` is an array value.
+pub(super) fn array_items(node: &Node) -> Option<Vec<Node>> {
+    match node {
+        Node::Array(items) => Some(items.clone()),
+        Node::Value(Value::Array(items)) => Some(items.iter().cloned().map(Node::Value).collect()),
+        _ => None,
+    }
+}
+
+/// Resolves a dot-path field argument against a value node.
+pub(super) fn get_path(node: &Node, field: &str) -> Node {
+    if field.is_empty() {
+        return node.clone();
+    }
+    let mut current = node.clone();
+    for segment in field.split('.') {
+        current = property_lookup(&current, segment);
+    }
+    current
+}
+
+/// Returns the numeric key for `@Sort` when the node is a number or a
+/// numeric string.
+pub(super) fn sort_numeric(node: &Node) -> Option<f64> {
+    match node {
+        Node::Value(Value::Number(number)) => Some(number.as_f64()),
+        Node::Value(Value::String(value)) => parse_ecma_number(value),
+        _ => None,
+    }
+}
