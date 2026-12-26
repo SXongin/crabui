@@ -38,9 +38,9 @@ pub use limits::Limits;
 pub use message::{Message, build_message, parse_message};
 pub use parser::{
     ActionCall, Binding, ComponentInstance, CustomFunction, CustomFunctionError, CustomFunctions,
-    EvaluatedAction, EvaluatedProp, EvaluatedTree, InstancePath, Node, ProgramSnapshot,
-    StatementKind, StatementSummary, StreamParser, StreamSnapshot, parse, parse_with,
-    parse_with_functions, parse_with_functions_and_limits,
+    EvaluatedAction, EvaluatedProp, EvaluatedTree, InstancePath, MergeResult, Node,
+    ProgramSnapshot, StatementKind, StatementSummary, StreamParser, StreamSnapshot,
+    merge_statements, parse, parse_with, parse_with_functions, parse_with_functions_and_limits,
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
 pub use validation::{ValidationResult, ValidationRule, validate_value};
