@@ -1,5 +1,6 @@
 //! Stateful streaming parser over the shared statement-boundary scanner.
 
+use crate::diagnostics::{Diagnostic, DiagnosticSource, Span, codes};
 use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
 
@@ -10,6 +11,13 @@ use super::{ProgramSnapshot, StatementSummary, eval, source, syntax};
 pub(crate) struct CachedStatement {
     pub(super) summary: StatementSummary,
     pub(super) ast: syntax::StatementAst,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDiagnostic {
+    statement_id: String,
+    span: Span,
+    message: String,
 }
 
 /// A snapshot after one streamed chunk.
@@ -38,11 +46,13 @@ impl StreamSnapshot {
 }
 
 /// Stateful parser accepting OpenUI source a chunk at a time.
+#[derive(Debug)]
 pub struct StreamParser {
     library: ValidatedLibrary,
     limits: Limits,
     source: String,
     completed: Vec<CachedStatement>,
+    completed_diagnostics: Vec<CachedDiagnostic>,
     completed_prefix: String,
     latched: Option<StreamSnapshot>,
 }
@@ -60,6 +70,7 @@ impl StreamParser {
             limits: limits.clone(),
             source: String::new(),
             completed: Vec::new(),
+            completed_diagnostics: Vec::new(),
             completed_prefix: String::new(),
             latched: None,
         }
@@ -104,6 +115,7 @@ impl StreamParser {
         let prepared = source::prepare(&self.source);
         if !prepared.text.starts_with(&self.completed_prefix) {
             self.completed.clear();
+            self.completed_diagnostics.clear();
             self.completed_prefix.clear();
         }
         let scan = boundary::scan(&prepared.text);
@@ -123,7 +135,20 @@ impl StreamParser {
                             ast: parsed.ast,
                         });
                     }
-                    Err(_) => {}
+                    Err(super::ChunkParseError::NestingDepth { statement_id, span }) => {
+                        let effective = super::effective_depth_limit(max_nesting_depth);
+                        let message = if max_nesting_depth == 0 {
+                            format!("statement nesting exceeds stack-safety ceiling of {effective}")
+                        } else {
+                            format!("statement nesting exceeds limit of {effective}")
+                        };
+                        self.completed_diagnostics.push(CachedDiagnostic {
+                            statement_id,
+                            span,
+                            message,
+                        });
+                    }
+                    Err(super::ChunkParseError::Syntax) => {}
                 }
                 self.completed_prefix = prepared.text[..chunk.end + 1].to_owned();
             }
@@ -133,30 +158,26 @@ impl StreamParser {
         let mut has_implicit_close = false;
         let mut parsed_statement_count = self.completed.len();
         if pending_start < prepared.text.len() {
-            has_implicit_close =
-                boundary::implicit_close(&prepared.text[pending_start..]).needed;
-            match super::parse_chunk(
+            has_implicit_close = boundary::implicit_close(&prepared.text[pending_start..]).needed;
+            if let Ok(parsed) = super::parse_chunk(
                 &prepared.text,
                 pending_start,
                 prepared.text.len(),
                 max_nesting_depth,
                 true,
             ) {
-                Ok(parsed) => {
-                    parsed_statement_count += 1;
-                    let collides = has_implicit_close
-                        && self
-                            .completed
-                            .iter()
-                            .any(|cached| cached.summary.name == parsed.summary.name);
-                    if !collides {
-                        pending = Some(CachedStatement {
-                            summary: parsed.summary,
-                            ast: parsed.ast,
-                        });
-                    }
+                parsed_statement_count += 1;
+                let collides = has_implicit_close
+                    && self
+                        .completed
+                        .iter()
+                        .any(|cached| cached.summary.name == parsed.summary.name);
+                if !collides {
+                    pending = Some(CachedStatement {
+                        summary: parsed.summary,
+                        ast: parsed.ast,
+                    });
                 }
-                Err(_) => {}
             }
         }
         let max_statements = self.limits.max_statements();
@@ -186,6 +207,19 @@ impl StreamParser {
             statements.push(summary);
             asts.push(&cached.ast);
         }
+        let mut diagnostics = Vec::new();
+        for cached in &self.completed_diagnostics {
+            let mapped = prepared.span(cached.span.start, cached.span.end);
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticSource::Parser,
+                    codes::LIMIT_EXCEEDED,
+                    cached.message.clone(),
+                )
+                .with_statement_id(cached.statement_id.clone())
+                .with_span(mapped),
+            );
+        }
         let pending_index = pending.as_ref().map(|_| asts.len().saturating_sub(1));
         let evaluation = eval::analyze_staged(
             &asts,
@@ -195,9 +229,10 @@ impl StreamParser {
             self.limits.max_eval_steps(),
             eval::AnalysisStage::Streaming { pending_index },
         );
+        diagnostics.extend(evaluation.diagnostics);
         let program = ProgramSnapshot {
             statements,
-            diagnostics: evaluation.diagnostics,
+            diagnostics,
             entry: evaluation.entry,
             unresolved: evaluation.unresolved,
             orphans: evaluation.orphans,

@@ -36,7 +36,6 @@ pub(super) fn prop_default(prop: &ValidatedProp) -> Option<Node> {
     OpenValue::try_from(default).ok().map(Node::Value)
 }
 
-
 /// Whether a schema leaf is an enum/const check (which defers while streaming).
 pub(super) fn schema_is_enum_restricted(schema: &serde_json::Value) -> bool {
     let Some(object) = schema.as_object() else {

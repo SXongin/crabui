@@ -227,8 +227,7 @@ fn parse_with_inner(
     let mut diagnostics = Vec::new();
     let chunk_count = scan.chunks.len();
     for (index, chunk) in scan.chunks.into_iter().enumerate() {
-        let allow_implicit_close =
-            index + 1 == chunk_count && chunk.end == prepared.text.len();
+        let allow_implicit_close = index + 1 == chunk_count && chunk.end == prepared.text.len();
         match parse_chunk(
             &prepared.text,
             chunk.start,
