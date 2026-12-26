@@ -9,9 +9,11 @@
 //! [`PromptOptions`] into the deterministic OpenUI 1.0 system prompt.
 //! The [`value`] module provides the finite [`Value`], [`Number`], and
 //! insertion-ordered [`Object`] vocabulary with checked `serde_json`
-//! conversions. [`diagnostics`] defines the shared [`Diagnostic`] wire value,
-//! and [`limits`] defines the [`Limits`] safety configuration. Parser,
-//! runtime, and channel modules arrive with later feature specs.
+//! conversions. The [`parser`] module prepares source text, splits statements,
+//! and produces a read-only [`ProgramSnapshot`] with an [`EvaluatedTree`].
+//! [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
+//! [`limits`] defines the [`Limits`] safety configuration. Runtime and channel
+//! modules arrive with later feature specs.
 //!
 //! [OpenUI Lang]: https://github.com/thesysdev/openui
 
