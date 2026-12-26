@@ -2,6 +2,10 @@
 
 use crabui::diagnostics::{Diagnostic as ModuleDiagnostic, DiagnosticSource as ModuleSource};
 use crabui::limits::Limits as ModuleLimits;
+use crabui::parser::{
+    CustomFunction as ModuleCustomFunction, CustomFunctionError as ModuleCustomFunctionError,
+    CustomFunctions as ModuleCustomFunctions,
+};
 use crabui::value::{Number as ModuleNumber, Object as ModuleObject, Value as ModuleValue};
 
 #[test]
@@ -51,4 +55,29 @@ fn crate_root_reexports_parser_and_evaluated_tree_vocabulary() {
     let _: Option<crabui::InstancePath> = None;
     let span: crabui::Span = crabui::diagnostics::Span::new(1, 2);
     assert_eq!(span.start(), 1);
+}
+
+#[test]
+fn crate_root_reexports_custom_function_vocabulary_and_evaluation_entry() {
+    let _: Option<Box<dyn crabui::CustomFunction + Send + Sync>> = None;
+    let _: Option<crabui::CustomFunctionError> = None;
+    let _: Option<crabui::CustomFunctions> = None;
+    let _: Option<Box<dyn ModuleCustomFunction + Send + Sync>> = None;
+    let _: Option<ModuleCustomFunctionError> = None;
+    let _: Option<ModuleCustomFunctions> = None;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crabui::CustomFunctions>();
+
+    let _: fn(
+        &str,
+        &crabui::ValidatedLibrary,
+        &crabui::CustomFunctions,
+    ) -> crabui::ProgramSnapshot = crabui::parse_with_functions;
+    let _: fn(
+        &str,
+        &crabui::ValidatedLibrary,
+        &crabui::CustomFunctions,
+        &crabui::Limits,
+    ) -> crabui::ProgramSnapshot = crabui::parse_with_functions_and_limits;
 }
