@@ -1,12 +1,14 @@
 //! Library-aware program analysis, component validation, and evaluation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::library::{ValidatedComponent, ValidatedLibrary, ValidatedProp};
+use crate::library::{ValidatedComponent, ValidatedFunction, ValidatedLibrary, ValidatedProp};
 use crate::value::{Object, Value};
 
 use super::builtins;
+use super::custom::CustomFunctions;
 use super::evaluated::{
     Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
 };
@@ -27,6 +29,7 @@ pub(super) struct Evaluation {
 pub(super) fn analyze(
     asts: &[StatementAst],
     library: &ValidatedLibrary,
+    functions: &CustomFunctions,
     max_nesting_depth: usize,
     max_eval_steps: usize,
 ) -> Evaluation {
@@ -39,6 +42,7 @@ pub(super) fn analyze(
         asts,
         last,
         library,
+        functions,
         state: Object::new(),
         unresolved: Vec::new(),
         unresolved_set: HashSet::new(),
@@ -285,6 +289,7 @@ struct Evaluator<'a> {
     asts: &'a [StatementAst],
     last: HashMap<&'a str, usize>,
     library: &'a ValidatedLibrary,
+    functions: &'a CustomFunctions,
     state: Object,
     unresolved: Vec<String>,
     unresolved_set: HashSet<String>,
@@ -745,16 +750,16 @@ impl Evaluator<'_> {
             return self.eval_each(args, ctx);
         }
         if !builtins::is_builtin(name) {
-            if is_action_name(name)
-                || self.library.action(name).is_some()
-                || self.library.function(name).is_some()
-            {
+            if is_action_name(name) || self.library.action(name).is_some() {
                 return EvalResult {
                     node: Node::Value(Value::Null),
                     unresolved: false,
                     absent: false,
                     unknown_component: false,
                 };
+            }
+            if let Some(function) = self.library.function(name).cloned() {
+                return self.eval_custom_function(&function, args, ctx);
             }
             self.push_diagnostic(
                 ctx,
@@ -791,6 +796,102 @@ impl Evaluator<'_> {
                 unknown_component: false,
             };
         }
+        EvalResult {
+            node,
+            unresolved,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    fn eval_custom_function(
+        &mut self,
+        function: &ValidatedFunction,
+        args: &[Expr],
+        ctx: &EvalContext,
+    ) -> EvalResult {
+        let mut evaluated = Vec::with_capacity(args.len());
+        let mut unresolved = false;
+        for argument in args {
+            let result = self.eval_expr(argument, ctx);
+            unresolved |= result.unresolved;
+            if self.step_exceeded {
+                return EvalResult {
+                    node: ops::null_value(),
+                    unresolved: true,
+                    absent: false,
+                    unknown_component: false,
+                };
+            }
+            evaluated.push(result.node.to_plain_value().unwrap_or(Value::Null));
+        }
+        let Some(implementation) = self.functions.get(&function.name).cloned() else {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved,
+                absent: false,
+                unknown_component: false,
+            };
+        };
+        if !self.charge_step() {
+            return EvalResult {
+                node: ops::null_value(),
+                unresolved: true,
+                absent: false,
+                unknown_component: false,
+            };
+        }
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| implementation.call(&evaluated)));
+        let node = match outcome {
+            Ok(Ok(value)) => {
+                if schema_matches(
+                    self.library,
+                    &function.returns_schema,
+                    &Node::Value(value.clone()),
+                ) {
+                    Node::Value(value)
+                } else {
+                    self.push_diagnostic(
+                        ctx,
+                        Diagnostic::new(
+                            DiagnosticSource::Runtime,
+                            codes::RUNTIME_ERROR,
+                            format!(
+                                "custom function @{} returned a value that does not match its declared returns schema",
+                                function.name
+                            ),
+                        ),
+                    );
+                    ops::null_value()
+                }
+            }
+            Ok(Err(error)) => {
+                self.push_diagnostic(
+                    ctx,
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!(
+                            "custom function @{} failed: {}",
+                            function.name,
+                            error.message()
+                        ),
+                    ),
+                );
+                ops::null_value()
+            }
+            Err(_) => {
+                self.push_diagnostic(
+                    ctx,
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("custom function @{} panicked", function.name),
+                    ),
+                );
+                ops::null_value()
+            }
+        };
         EvalResult {
             node,
             unresolved,
@@ -870,6 +971,12 @@ impl Evaluator<'_> {
         }
         for action in self.library.actions() {
             names.push(format!("@{}", action.name));
+        }
+        for name in self.functions.names() {
+            let rendered = format!("@{name}");
+            if !names.contains(&rendered) {
+                names.push(rendered);
+            }
         }
         for action in ["Set", "Reset", "Run", "ToAssistant", "OpenUrl"] {
             names.push(format!("@{action}"));

@@ -146,6 +146,10 @@ impl ProgramSnapshot {
 }
 
 /// Parses an OpenUI program against a validated library using default limits.
+///
+/// Host-supplied custom functions are not registered, so calls to declared
+/// custom functions evaluate to null and produce no error. Use
+/// [`parse_with_functions`] to supply implementations.
 pub fn parse(source: &str, library: &ValidatedLibrary) -> ProgramSnapshot {
     parse_with(source, library, &Limits::default())
 }
@@ -155,10 +159,44 @@ pub fn parse(source: &str, library: &ValidatedLibrary) -> ProgramSnapshot {
 /// Parser-internal failures are contained as a fatal `parse-exception`
 /// diagnostic instead of unwinding to the caller.
 pub fn parse_with(source: &str, library: &ValidatedLibrary, limits: &Limits) -> ProgramSnapshot {
-    contain_parser_failure(|| parse_with_inner(source, library, limits))
+    parse_with_functions_and_limits(source, library, &CustomFunctions::new(), limits)
 }
 
-fn parse_with_inner(source: &str, library: &ValidatedLibrary, limits: &Limits) -> ProgramSnapshot {
+/// Parses and evaluates an OpenUI program with host-supplied custom functions
+/// using default limits.
+///
+/// The pure evaluation step resolves built-ins first, then actions, then
+/// declared custom functions registered in `functions`. Evaluation never
+/// invokes host functions from [`parse`] or [`parse_with`].
+pub fn parse_with_functions(
+    source: &str,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+) -> ProgramSnapshot {
+    parse_with_functions_and_limits(source, library, functions, &Limits::default())
+}
+
+/// Parses and evaluates an OpenUI program with host-supplied custom functions
+/// and explicit limits.
+///
+/// Parser-internal failures are contained as a fatal `parse-exception`
+/// diagnostic instead of unwinding to the caller. Host function failures and
+/// invalid returns are contained as `runtime-error` diagnostics.
+pub fn parse_with_functions_and_limits(
+    source: &str,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+    limits: &Limits,
+) -> ProgramSnapshot {
+    contain_parser_failure(|| parse_with_inner(source, library, functions, limits))
+}
+
+fn parse_with_inner(
+    source: &str,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+    limits: &Limits,
+) -> ProgramSnapshot {
     let max_source_bytes = limits.max_source_bytes();
     if max_source_bytes > 0 && source.len() > max_source_bytes {
         return fatal_limit_snapshot(
@@ -232,7 +270,13 @@ fn parse_with_inner(source: &str, library: &ValidatedLibrary, limits: &Limits) -
             state_defaults: Object::new(),
         };
     }
-    let evaluation = eval::analyze(&asts, library, max_nesting_depth, limits.max_eval_steps());
+    let evaluation = eval::analyze(
+        &asts,
+        library,
+        functions,
+        max_nesting_depth,
+        limits.max_eval_steps(),
+    );
     diagnostics.extend(evaluation.diagnostics);
     ProgramSnapshot {
         statements,
