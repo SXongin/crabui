@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 /// Path of the snapshot relative to the `crabui` crate manifest directory.
 pub const SNAPSHOT_RELATIVE_DIR: &str = "../../tests/fixtures/openui/1.0";
 
@@ -38,11 +40,58 @@ pub fn read_text(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("failed to read snapshot file {}: {error}", path.display()))
 }
 
-/// A discovered conformance fixture case directory.
+/// Reads an optional snapshot-relative UTF-8 text file.
+pub fn read_optional_text(relative: &str) -> Option<String> {
+    let path = snapshot_path(relative);
+    match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            panic!("failed to read snapshot file {}: {error}", path.display())
+        }
+    }
+}
+
+/// Reads and parses a required snapshot-relative JSON file.
+pub fn read_json(relative: &str) -> Value {
+    let text = read_text(relative);
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("failed to parse snapshot JSON {relative}: {error}"))
+}
+
+/// Reads and parses an optional snapshot-relative JSON file.
+pub fn read_optional_json(relative: &str) -> Option<Value> {
+    let text = read_optional_text(relative)?;
+    Some(
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("failed to parse snapshot JSON {relative}: {error}")),
+    )
+}
+
+/// Reads the shared snapshot `library.json` as raw JSON.
+pub fn load_library() -> Value {
+    read_json("library.json")
+}
+
+/// Reads the shared snapshot `library.json` as raw text.
+pub fn load_library_text() -> String {
+    read_text("library.json")
+}
+
+/// A conformance fixture case directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureCase {
     id: String,
     path: PathBuf,
+}
+
+/// The program source loaded for a conformance fixture case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixtureInput {
+    /// The one-shot program from `input.oui`.
+    Input(String),
+    /// The ordered stream chunks from `chunks.json`.
+    Chunks(Vec<String>),
 }
 
 impl FixtureCase {
@@ -55,6 +104,83 @@ impl FixtureCase {
     /// Path to the fixture case directory.
     pub fn dir(&self) -> &Path {
         &self.path
+    }
+
+    fn file_path(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    fn optional_text(&self, name: &str) -> Option<String> {
+        let path = self.file_path(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("failed to read fixture file {}/{}: {error}", self.id, name),
+        }
+    }
+
+    fn optional_json(&self, name: &str) -> Option<Value> {
+        let text = self.optional_text(name)?;
+        Some(serde_json::from_str(&text).unwrap_or_else(|error| {
+            panic!("failed to parse fixture JSON {}/{}: {error}", self.id, name)
+        }))
+    }
+
+    /// Loads `input.oui` as raw text, when present.
+    pub fn input_oui(&self) -> Option<String> {
+        self.optional_text("input.oui")
+    }
+
+    /// Loads `chunks.json` as ordered strings, when present.
+    pub fn chunks(&self) -> Option<Vec<String>> {
+        let value = self.optional_json("chunks.json")?;
+        let array = value.as_array().unwrap_or_else(|| {
+            panic!(
+                "fixture {}/chunks.json must be a JSON array of strings",
+                self.id
+            )
+        });
+        Some(
+            array
+                .iter()
+                .map(|chunk| {
+                    chunk.as_str().map_or_else(
+                        || panic!("fixture {}/chunks.json must contain only strings", self.id),
+                        ToOwned::to_owned,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Loads the case program from `input.oui` or `chunks.json`, when present.
+    pub fn input(&self) -> Option<FixtureInput> {
+        match (self.input_oui(), self.chunks()) {
+            (None, None) => None,
+            (Some(input), None) => Some(FixtureInput::Input(input)),
+            (None, Some(chunks)) => Some(FixtureInput::Chunks(chunks)),
+            (Some(_), Some(_)) => panic!("fixture {} has both input.oui and chunks.json", self.id),
+        }
+    }
+
+    /// Loads `expected.json` as raw JSON, when present.
+    pub fn expected(&self) -> Option<Value> {
+        self.optional_json("expected.json")
+    }
+
+    /// Loads `patch.oui` as raw text, when present.
+    pub fn patch(&self) -> Option<String> {
+        self.optional_text("patch.oui")
+    }
+
+    /// Loads `interactions.json` as raw JSON, when present.
+    pub fn interactions(&self) -> Option<Value> {
+        self.optional_json("interactions.json")
+    }
+
+    /// Loads `validation.json` as raw JSON, when present.
+    pub fn validation(&self) -> Option<Value> {
+        self.optional_json("validation.json")
     }
 }
 
@@ -129,7 +255,7 @@ pub fn load_fixture(id: &str) -> FixtureCase {
         .split_once('/')
         .unwrap_or_else(|| panic!("invalid fixture id {id:?}: expected <area>/<case>"));
     assert!(
-        !name.is_empty() && !name.contains('/'),
+        !name.is_empty() && !name.contains('/') && name != "." && name != "..",
         "invalid fixture id {id:?}: expected <area>/<case>"
     );
     assert!(
