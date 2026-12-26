@@ -146,6 +146,82 @@ fn component_groups_entries_are_ordered_and_lossless() {
 }
 
 #[test]
+fn reordered_top_level_and_entry_members_round_trip_in_source_order() {
+    let input = r##"{
+        "components": {
+            "Card": {"description": "A card", "signature": "Card()"},
+            "Text": {"signature": "Text()", "description": "Text"}
+        },
+        "componentGroups": [
+            {"notes": ["Note"], "components": ["Card"], "name": "Layout"}
+        ],
+        "schema": {
+            "properties": {"Card": {"$ref": "#/$defs/Card"}},
+            "$defs": {"Card": {"type": "object", "properties": {}}}
+        },
+        "functions": {"Fmt": {"description": "Format", "signature": "Fmt()"}},
+        "actions": {"Copy": {"description": "Copy", "signature": "Copy()"}},
+        "root": "Card",
+        "version": "1.0.0",
+        "id": "reordered"
+    }"##;
+    let original: Value = serde_json::from_str(input).expect("valid test JSON");
+    let spec = LibrarySpec::from_json_str(input).expect("reordered spec must deserialize");
+
+    assert_eq!(spec.id(), Some("reordered"));
+    assert_eq!(spec.version(), Some("1.0.0"));
+    assert_eq!(spec.root(), Some("Card"));
+    assert_eq!(
+        spec.component("Card").expect("Card").description(),
+        Some("A card")
+    );
+    assert_eq!(spec.component("Card").expect("Card").signature(), "Card()");
+    let groups = spec.component_groups().expect("groups");
+    assert_eq!(groups[0].notes(), Some(["Note".to_owned()].as_slice()));
+
+    let expected = serde_json::to_string(&original).expect("serialize original");
+    let serialized = serde_json::to_string(&spec).expect("serialize spec");
+    assert_eq!(serialized, expected);
+    let round_tripped: Value = serde_json::from_str(&serialized).expect("parse serialized");
+    assert_eq!(
+        object_keys(&round_tripped),
+        vec![
+            "components",
+            "componentGroups",
+            "schema",
+            "functions",
+            "actions",
+            "root",
+            "version",
+            "id",
+        ]
+    );
+    assert_eq!(
+        object_keys(&round_tripped["components"]["Card"]),
+        vec!["description", "signature"]
+    );
+    assert_eq!(
+        object_keys(&round_tripped["componentGroups"][0]),
+        vec!["notes", "components", "name"]
+    );
+    assert_eq!(
+        object_keys(&round_tripped["functions"]["Fmt"]),
+        vec!["description", "signature"]
+    );
+    assert_eq!(
+        object_keys(&round_tripped["actions"]["Copy"]),
+        vec!["description", "signature"]
+    );
+
+    let from_value = LibrarySpec::from_json_value(original).expect("reordered value");
+    assert_eq!(from_value, spec);
+    assert_eq!(
+        serde_json::to_string(&from_value).expect("serialize value"),
+        serialized
+    );
+}
+
+#[test]
 fn invalid_json_and_shape_failures_report_json_pointer_paths() {
     let invalid_json = LibrarySpec::from_json_str("{ not json").expect_err("syntax error");
     assert_eq!(invalid_json.len(), 1);
