@@ -409,11 +409,12 @@ impl Evaluator<'_> {
         value_position: bool,
     ) -> EvalResult {
         if let Some(&index) = self.last.get(name) {
-            if self.asts[index].kind == StatementKind::Query
-                || self.asts[index].kind == StatementKind::Mutation
-            {
+            if self.asts[index].kind == StatementKind::Query {
+                return self.eval_query_default(name, index, ctx, value_position);
+            }
+            if self.asts[index].kind == StatementKind::Mutation {
                 return EvalResult {
-                    node: Node::Value(Value::Null),
+                    node: Node::Value(mutation_default_value()),
                     unresolved: false,
                     absent: false,
                     unknown_component: false,
@@ -445,6 +446,49 @@ impl Evaluator<'_> {
                 unknown_component: false,
             }
         }
+    }
+
+    fn eval_query_default(
+        &mut self,
+        name: &str,
+        index: usize,
+        ctx: &EvalContext,
+        value_position: bool,
+    ) -> EvalResult {
+        let expr = self.asts[index].expr.clone();
+        let Some(defaults) = query_default_expr(&expr) else {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: false,
+                absent: false,
+                unknown_component: false,
+            };
+        };
+        if self.active_set.contains(name) {
+            self.push_unresolved(name);
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: true,
+                absent: false,
+                unknown_component: false,
+            };
+        }
+        if self.active.len() >= self.traversal_depth_limit() {
+            self.report_reference_limit(name);
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: true,
+                absent: false,
+                unknown_component: false,
+            };
+        }
+        let ref_ctx = ctx.for_referenced_statement(name, index);
+        self.push_active(name);
+        let saved_bindings = std::mem::take(&mut self.loop_bindings);
+        let result = self.eval_expr_positioned(defaults, &ref_ctx, value_position);
+        self.loop_bindings = saved_bindings;
+        self.pop_active(name);
+        result
     }
 
     fn traversal_depth_limit(&self) -> usize {
@@ -1936,6 +1980,30 @@ fn statement_target_name(expr: &Expr) -> Option<String> {
         Expr::Reference { name, .. } => Some(name.clone()),
         _ => None,
     }
+}
+
+fn query_default_expr(expr: &Expr) -> Option<&Expr> {
+    match unwrapped_expr(expr) {
+        Expr::Call {
+            target: CallTarget::Component(name),
+            args,
+            ..
+        } if name == "Query" => args.get(2),
+        Expr::Call {
+            target: CallTarget::Function(name),
+            args,
+            ..
+        } if name == "Query" => args.get(2),
+        _ => None,
+    }
+}
+
+fn mutation_default_value() -> Value {
+    let mut object = Object::with_capacity(3);
+    object.insert("status", Value::String("idle".to_owned()));
+    object.insert("data", Value::Null);
+    object.insert("error", Value::Null);
+    Value::Object(object)
 }
 
 fn is_null_node(node: &Node) -> bool {
