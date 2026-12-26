@@ -85,6 +85,10 @@ impl SpecErrors {
         }
     }
 
+    pub(crate) fn from_vec(errors: Vec<SpecError>) -> Self {
+        Self { errors }
+    }
+
     /// Iterates over the errors in report order.
     pub fn iter(&self) -> std::slice::Iter<'_, SpecError> {
         self.errors.iter()

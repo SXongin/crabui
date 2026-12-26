@@ -12,7 +12,9 @@
 
 pub mod library;
 
-pub use library::{LibrarySpec, SpecError, SpecErrors};
+pub use library::{
+    ComponentGroup, LibraryEntry, LibrarySpec, SpecError, SpecErrors, ValidatedLibrary,
+};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -11,6 +11,8 @@
 
 mod error;
 mod spec;
+mod validate;
 
 pub use error::{SpecError, SpecErrors};
 pub use spec::{ComponentGroup, LibraryEntry, LibrarySpec};
+pub use validate::ValidatedLibrary;
