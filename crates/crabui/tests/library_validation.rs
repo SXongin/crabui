@@ -553,6 +553,42 @@ fn validation_reports_schema_shape_and_entry_mismatches() {
 }
 
 #[test]
+fn validation_requires_component_property_ref_to_matching_def() {
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["properties"]["Button"] = json!({});
+    let missing_ref = validate(value).expect_err("top-level property must reference its $def");
+    assert_eq!(
+        error_pairs(&missing_ref),
+        vec![("invalid-schema", "/schema/properties/Button/$ref")]
+    );
+
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["properties"]["Button"] = json!({"$ref": "#/$defs/Card"});
+    let wrong_ref = validate(value).expect_err("top-level property must reference its own $def");
+    assert_eq!(
+        error_pairs(&wrong_ref),
+        vec![("invalid-schema", "/schema/properties/Button/$ref")]
+    );
+}
+
+#[test]
+fn validation_rejects_refs_to_non_component_non_action_defs() {
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["$defs"]["Helper"] = json!({"type": "string"});
+    schema_mut(&mut value)["$defs"]["Button"]["properties"]["label"] =
+        json!({"$ref": "#/$defs/Helper"});
+    let wrong_category =
+        validate(value).expect_err("ref target must resolve as a component or action");
+    assert_eq!(
+        error_pairs(&wrong_category),
+        vec![(
+            "invalid-schema",
+            "/schema/$defs/Button/properties/label/$ref"
+        )]
+    );
+}
+
+#[test]
 fn validation_checks_refs_and_restricted_action_sets() {
     validate(valid_base_spec()).expect("base spec must validate");
 
