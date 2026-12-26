@@ -1,8 +1,4 @@
 {
-  "actions/009-custom-action": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "editing/001-replace-and-add": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
