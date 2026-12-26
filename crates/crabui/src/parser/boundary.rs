@@ -71,6 +71,12 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
             continue;
         }
 
+        if depth == 0 && !byte.is_ascii_whitespace() && byte != b'?' && byte != b':' {
+            if let Some(TernaryFrame::AwaitElse { has_token }) = ternaries.last_mut() {
+                *has_token = true;
+            }
+        }
+
         if byte == b'"' || byte == b'\'' {
             quote = Some(byte);
             escaped = false;
@@ -98,11 +104,6 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
                 }
                 index += 1;
                 continue;
-            }
-            if !byte.is_ascii_whitespace() {
-                if let Some(TernaryFrame::AwaitElse { has_token }) = ternaries.last_mut() {
-                    *has_token = true;
-                }
             }
         }
 
