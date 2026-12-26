@@ -209,6 +209,98 @@ mutation = Mutation("createTicket", {title: "Bug"})
     assert_eq!(mutation_default.get("error"), Some(&Value::Null));
 }
 
+#[test]
+fn binding_props_preserve_metadata_and_declare_missing_state_as_null() {
+    let library = load_validated_library();
+    let source = r#"$seed = "kept"
+root = Stack([search, select, echo])
+search = Input("search", "Search", $query)
+select = Select("pick", [SelectItem("a", "A")], $pick)
+echo = Text($query == null ? "anon" : $query)
+"#;
+    let snapshot = parse(source, &library);
+    assert!(
+        snapshot.diagnostics().is_empty(),
+        "valid bindings must be quiet: {:?}",
+        snapshot.diagnostics()
+    );
+    let children = root_children(&snapshot);
+    match children[0].prop("value").expect("input binding") {
+        Node::Binding(binding) => assert_eq!(binding.name(), "$query"),
+        other => panic!("expected binding metadata, got {other:?}"),
+    }
+    match children[1].prop("value").expect("select binding") {
+        Node::Binding(binding) => assert_eq!(binding.name(), "$pick"),
+        other => panic!("expected binding metadata, got {other:?}"),
+    }
+    assert_eq!(
+        children[2].prop("text"),
+        Some(&Node::Value(Value::String("anon".to_owned())))
+    );
+    assert_eq!(
+        snapshot.state_defaults().get("$seed"),
+        Some(&Value::String("kept".to_owned()))
+    );
+    assert_eq!(snapshot.state_defaults().get("$query"), Some(&Value::Null));
+    assert_eq!(snapshot.state_defaults().get("$pick"), Some(&Value::Null));
+}
+
+#[test]
+fn state_defaults_evaluate_in_source_order_and_missing_state_reads_are_null() {
+    let library = load_validated_library();
+    let source = r#"$a = $b + 1
+$b = 2
+$label = $missing == null ? "absent" : "present"
+root = Stack([Text($a + ""), Text($label), Button("Go", @Set($target, $missing))])
+"#;
+    let snapshot = parse(source, &library);
+    assert!(
+        snapshot.diagnostics().is_empty(),
+        "missing state reads must be quiet: {:?}",
+        snapshot.diagnostics()
+    );
+    assert!(snapshot.unresolved().is_empty());
+
+    let children = root_children(&snapshot);
+    assert_eq!(
+        children[0].prop("text"),
+        Some(&Node::Value(Value::String("1".to_owned())))
+    );
+    assert_eq!(
+        children[1].prop("text"),
+        Some(&Node::Value(Value::String("absent".to_owned())))
+    );
+    let action = as_action(children[2].prop("action").expect("set action"));
+    assert_eq!(action.calls().len(), 1);
+    assert_eq!(action.calls()[0].name(), "Set");
+    assert_eq!(
+        action.calls()[0].args(),
+        &[string("$target"), Node::Value(Value::Null)]
+    );
+
+    assert_eq!(
+        snapshot.state_defaults().get("$a"),
+        Some(&Value::Number(Number::new(1.0).expect("finite")))
+    );
+    assert_eq!(
+        snapshot.state_defaults().get("$b"),
+        Some(&Value::Number(Number::new(2.0).expect("finite")))
+    );
+    assert_eq!(
+        snapshot.state_defaults().get("$label"),
+        Some(&Value::String("absent".to_owned()))
+    );
+    assert_eq!(
+        snapshot.state_defaults().get("$missing"),
+        Some(&Value::Null)
+    );
+    assert!(snapshot.state_defaults().get("$target").is_none());
+    assert_eq!(
+        snapshot.state_defaults().keys().collect::<Vec<_>>(),
+        ["$a", "$b", "$label", "$missing"]
+    );
+}
+
 fn library_with_notify_action() -> ValidatedLibrary {
     let text = load_library_text();
     let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
