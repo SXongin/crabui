@@ -30,3 +30,25 @@ fn crate_root_reexports_value_vocabulary() {
     assert_eq!(value, ModuleValue::Number(number));
     assert_eq!(object, ModuleObject::new());
 }
+
+#[test]
+fn crate_root_reexports_parser_and_evaluated_tree_vocabulary() {
+    let _: fn(&str, &crabui::ValidatedLibrary) -> crabui::ProgramSnapshot = crabui::parse;
+    let _: fn(&str, &crabui::ValidatedLibrary, &crabui::Limits) -> crabui::ProgramSnapshot =
+        crabui::parse_with;
+
+    let kind: crabui::StatementKind = crabui::parser::StatementKind::Value;
+    assert_eq!(kind, crabui::StatementKind::Value);
+
+    let _: Option<crabui::StatementSummary> = None;
+    let _: Option<crabui::EvaluatedTree> = None;
+    let _: Option<crabui::Node> = None;
+    let _: Option<crabui::ComponentInstance> = None;
+    let _: Option<crabui::EvaluatedProp> = None;
+    let _: Option<crabui::Binding> = None;
+    let _: Option<crabui::EvaluatedAction> = None;
+    let _: Option<crabui::ActionCall> = None;
+    let _: Option<crabui::InstancePath> = None;
+    let span: crabui::Span = crabui::diagnostics::Span::new(1, 2);
+    assert_eq!(span.start(), 1);
+}
