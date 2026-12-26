@@ -14,8 +14,9 @@ use crabui::parser::{
     ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot,
     parse_with_functions,
 };
+use crabui::validation::validate_value;
 use crabui::value::Value as OpenValue;
-use crabui::{DiagnosticSource, ValidatedLibrary};
+use crabui::{DiagnosticSource, Limits, ValidatedLibrary};
 use serde_json::{Value, json};
 
 fn expected_base() -> Value {
@@ -554,23 +555,78 @@ fn expected_comparison_distinguishes_null_error_object_fields_from_omitted_field
     );
 }
 
-const PLACEHOLDER_VALIDATION_MISMATCH: &str =
-    "validation conformance runner is unimplemented in Spec 1";
 const STREAMING_UNIMPLEMENTED_MISMATCH: &str = "streaming parser is not implemented yet";
 const EDITING_UNIMPLEMENTED_MISMATCH: &str = "statement merge is not implemented yet";
 const SERIALIZATION_UNIMPLEMENTED_MISMATCH: &str = "canonical serialization is not implemented yet";
 
-fn validation_skeleton_mismatch(case: &FixtureCase) -> Option<String> {
+fn run_validation_fixture(case: &FixtureCase) -> Option<ConformanceOutcome> {
     let validation = case.validation()?;
     let object = validation
         .as_object()
         .unwrap_or_else(|| panic!("fixture {}/validation.json must be an object", case.id()));
-    assert!(
-        object.get("cases").is_some_and(Value::is_array),
-        "fixture {}/validation.json must contain a cases array",
-        case.id()
-    );
-    Some(format!("{PLACEHOLDER_VALIDATION_MISMATCH}: {}", case.id()))
+    let cases = object
+        .get("cases")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture {}/validation.json must contain a cases array",
+                case.id()
+            )
+        });
+    let limits = Limits::default();
+    let mut mismatches = Vec::new();
+    for (index, entry) in cases.iter().enumerate() {
+        let entry_object = entry.as_object().unwrap_or_else(|| {
+            panic!(
+                "fixture {}/validation.json case {index} must be an object",
+                case.id()
+            )
+        });
+        let rules_json = entry_object.get("rules").unwrap_or_else(|| {
+            panic!(
+                "fixture {}/validation.json case {index} is missing rules",
+                case.id()
+            )
+        });
+        let value_json = entry_object.get("value").unwrap_or_else(|| {
+            panic!(
+                "fixture {}/validation.json case {index} is missing value",
+                case.id()
+            )
+        });
+        let expected_valid = entry_object
+            .get("valid")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/validation.json case {index} has no boolean valid field",
+                    case.id()
+                )
+            });
+        let rules = OpenValue::try_from(rules_json).unwrap_or_else(|error| {
+            panic!(
+                "fixture {}/validation.json case {index} rules are not an OpenUI value: {error}",
+                case.id()
+            )
+        });
+        let value = OpenValue::try_from(value_json).unwrap_or_else(|error| {
+            panic!(
+                "fixture {}/validation.json case {index} value is not an OpenUI value: {error}",
+                case.id()
+            )
+        });
+        let result = validate_value(&value, &rules, &limits);
+        if result.is_valid() != expected_valid {
+            mismatches.push(format!(
+                "validation case {index} (rules {rules_json}, value {value_json}): expected valid={expected_valid}, got {result:?}"
+            ));
+        }
+    }
+    Some(if mismatches.is_empty() {
+        ConformanceOutcome::Pass
+    } else {
+        ConformanceOutcome::Fail(mismatches)
+    })
 }
 
 fn program_summary(snapshot: &ProgramSnapshot) -> Value {
@@ -692,8 +748,8 @@ fn run_fixture(
     library: &ValidatedLibrary,
     functions: &CustomFunctions,
 ) -> ConformanceOutcome {
-    if let Some(mismatch) = validation_skeleton_mismatch(case) {
-        return ConformanceOutcome::Fail(vec![mismatch]);
+    if let Some(outcome) = run_validation_fixture(case) {
+        return outcome;
     }
     let expected = case
         .expected()

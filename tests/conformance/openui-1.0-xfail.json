@@ -23,10 +23,6 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "state/005-validation-rules": {
-    "milestone": "P1",
-    "reason": "Validation conformance runner is unimplemented in Spec 1"
-  },
   "streaming/001-worked-example": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
