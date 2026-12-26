@@ -353,6 +353,244 @@ c = Col("c", [
     );
 }
 
+fn string_node(text: &str) -> Node {
+    Node::Value(Value::String(text.to_owned()))
+}
+
+#[test]
+fn builtin_aggregates_and_numeric_helpers_follow_spec() {
+    let library = load_validated_library();
+    let values = eval_expressions(
+        &[
+            "@Count([1, 2, 3])",
+            "@Count([])",
+            "@Count(\"x\")",
+            "@First([1, 2])",
+            "@Last([1, 2])",
+            "@First([])",
+            "@Last([])",
+            "@First(\"x\")",
+            "@Sum([1, \"2\", true, null, \"abc\"])",
+            "@Sum([])",
+            "@Sum(\"x\")",
+            "@Avg([2, 4, \"6\"])",
+            "@Avg([])",
+            "@Min([3, 1, -2, \"4\"])",
+            "@Max([3, 1, -2, \"4\"])",
+            "@Min([])",
+            "@Max([])",
+            "@Round(2.5)",
+            "@Round(-2.5)",
+            "@Round(1.2345, 2)",
+            "@Round(1.235, 2)",
+            "@Abs(-3)",
+            "@Abs(\"-2.5\")",
+            "@Abs(null)",
+            "@Floor(2.9)",
+            "@Floor(-2.1)",
+            "@Ceil(2.1)",
+            "@Ceil(-2.9)",
+        ],
+        &library,
+    );
+    assert_eq!(
+        values,
+        vec![
+            number(3.0),
+            number(0.0),
+            number(0.0),
+            number(1.0),
+            number(2.0),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            number(4.0),
+            number(0.0),
+            number(0.0),
+            number(4.0),
+            number(0.0),
+            number(-2.0),
+            number(4.0),
+            number(0.0),
+            number(0.0),
+            number(3.0),
+            number(-2.0),
+            number(1.23),
+            number(1.24),
+            number(3.0),
+            number(2.5),
+            number(0.0),
+            number(2.0),
+            number(-3.0),
+            number(3.0),
+            number(-2.0),
+        ]
+    );
+}
+
+#[test]
+fn builtin_filter_supports_ops_field_paths_and_non_arrays() {
+    let library = load_validated_library();
+    let source = r#"root = Stack([Table([c])])
+rows = [
+  {name: "a", status: "open", customer: {name: "Ada", age: 30}},
+  {name: "b", status: "closed", customer: {name: "Bob", age: 20}},
+  {name: "c", status: "open", customer: {name: "Cara", age: 40}},
+  {name: "d"}
+]
+c = Col("c", [
+  @Filter(rows, "status", "==", "open").name,
+  @Filter(rows, "status", "!=", "open").name,
+  @Filter(rows, "customer.age", ">", 25).name,
+  @Filter(rows, "customer.name", "contains", "a").customer.name,
+  @Filter(rows, "status", null, "open").name,
+  @Filter(rows, "status", "bogus", "open").name,
+  @Filter("x", "status", "==", "open"),
+  @Filter(["a", "b", "ab"], "", "==", "b"),
+  @Filter(["a", "b", "ab"], "", "contains", "b"),
+  @Filter([1, 2, 3], "", "<=", 2)
+])
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    let data = col_data(&columns[0]);
+    assert_eq!(
+        data,
+        vec![
+            Node::Array(vec![string_node("a"), string_node("c")]),
+            Node::Array(vec![string_node("b"), string_node("d")]),
+            Node::Array(vec![string_node("a"), string_node("c")]),
+            Node::Array(vec![string_node("Ada"), string_node("Cara")]),
+            Node::Array(vec![string_node("a"), string_node("c")]),
+            Node::Array(Vec::new()),
+            Node::Array(Vec::new()),
+            Node::Array(vec![string_node("b")]),
+            Node::Array(vec![string_node("b"), string_node("ab")]),
+            Node::Array(vec![number(1.0), number(2.0)]),
+        ]
+    );
+}
+
+#[test]
+fn builtin_sort_uses_pinned_collation_numeric_strings_and_dot_paths() {
+    let library = load_validated_library();
+    let source = r#"root = Stack([Table([c])])
+rows = [
+  {id: "a", n: 1, customer: {rank: "B"}},
+  {id: "b", n: 3, customer: {rank: "a"}},
+  {id: "c", n: 2, customer: {rank: "B"}}
+]
+stable = [{id: "x", k: 1}, {id: "y", k: 1}, {id: "z", k: 2}]
+c = Col("c", [
+  @Sort(["b", "B", "a", "é", "Z"], ""),
+  @Sort(["10", "9", "100"], ""),
+  @Sort(rows, "n").id,
+  @Sort(rows, "n", "desc").id,
+  @Sort(rows, "customer.rank").id,
+  @Sort(rows, "customer.rank", "desc").id,
+  @Sort("x", ""),
+  @Sort([{k: "b"}, {k: null}, {k: "a"}], "k").k,
+  @Sort([3, "10", 2, 1], ""),
+  @Sort([1, 2, 3], "", "asc"),
+  @Sort([1, 2, 3], "", "DESC"),
+  @Sort(stable, "k", "desc").id,
+  @Sort([], ""),
+  @Sort([{id: "p", k: 1}, {id: "q", k: 1}], "k", "desc").id
+])
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    let data = col_data(&columns[0]);
+    assert_eq!(
+        data,
+        vec![
+            Node::Array(vec![
+                string_node("a"),
+                string_node("b"),
+                string_node("B"),
+                string_node("é"),
+                string_node("Z"),
+            ]),
+            Node::Array(vec![
+                string_node("9"),
+                string_node("10"),
+                string_node("100")
+            ]),
+            Node::Array(vec![string_node("a"), string_node("c"), string_node("b")]),
+            Node::Array(vec![string_node("b"), string_node("c"), string_node("a")]),
+            Node::Array(vec![string_node("b"), string_node("a"), string_node("c")]),
+            Node::Array(vec![string_node("a"), string_node("c"), string_node("b")]),
+            string_node("x"),
+            Node::Array(vec![
+                Node::Value(Value::Null),
+                string_node("a"),
+                string_node("b"),
+            ]),
+            Node::Array(vec![
+                number(1.0),
+                number(2.0),
+                number(3.0),
+                string_node("10"),
+            ]),
+            Node::Array(vec![number(1.0), number(2.0), number(3.0)]),
+            Node::Array(vec![number(1.0), number(2.0), number(3.0)]),
+            Node::Array(vec![string_node("z"), string_node("x"), string_node("y")]),
+            Node::Array(Vec::new()),
+            Node::Array(vec![string_node("p"), string_node("q")]),
+        ]
+    );
+}
+
+#[test]
+fn each_evaluates_templates_with_scoped_and_shadowable_variables() {
+    let library = load_validated_library();
+    let source = r#"root = Stack([Table([c, shadow, nested, non, after])])
+t = "statement"
+items = [{name: "a", n: 1}, {name: "b", n: 2}]
+empty = []
+c = Col("c", @Each(items, "t", t.name + ":" + t.n))
+shadow = Col("shadow", [t, @Each([1], "t", t)])
+nested = Col("nested", @Each(items, "t", [t.name, @Each([1, 2], "t", t), t.name]))
+non = Col("non", [@Each("x", "t", t), @Each(null, "t", t), @Each(empty, "t", t), @Each([1, 2, 3], "x", x * 2)])
+after = Col("after", [t])
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    assert_eq!(
+        col_data(&columns[0]),
+        vec![string_node("a:1"), string_node("b:2")]
+    );
+    assert_eq!(
+        col_data(&columns[1]),
+        vec![string_node("statement"), Node::Array(vec![number(1.0)]),]
+    );
+    assert_eq!(
+        col_data(&columns[2]),
+        vec![
+            Node::Array(vec![
+                string_node("a"),
+                Node::Array(vec![number(1.0), number(2.0)]),
+                string_node("a"),
+            ]),
+            Node::Array(vec![
+                string_node("b"),
+                Node::Array(vec![number(1.0), number(2.0)]),
+                string_node("b"),
+            ]),
+        ]
+    );
+    assert_eq!(
+        col_data(&columns[3]),
+        vec![
+            Node::Array(Vec::new()),
+            Node::Array(Vec::new()),
+            Node::Array(Vec::new()),
+            Node::Array(vec![number(2.0), number(4.0), number(6.0)]),
+        ]
+    );
+    assert_eq!(col_data(&columns[4]), vec![string_node("statement")]);
+}
+
 #[test]
 fn nested_state_coercion_matches_fixture_program() {
     let library = load_validated_library();

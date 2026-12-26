@@ -15,10 +15,6 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "actions/006-query-rerun-on-state": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "actions/007-mutation-run": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
@@ -107,15 +103,7 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "evaluation/008-builtin-sort-locale": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "evaluation/010-function-registered": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "evaluation/012-kind-query-dollar-name": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },

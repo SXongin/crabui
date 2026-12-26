@@ -6,6 +6,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::library::ValidatedLibrary;
 use crate::value::{Object, Value};
 
+use super::builtins;
 use super::evaluated::{
     Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
 };
@@ -45,6 +46,7 @@ pub(super) fn analyze(
         max_traversal_depth: max_nesting_depth,
         eval_depth: 0,
         reported_limit: HashSet::new(),
+        loop_bindings: Vec::new(),
     };
 
     evaluator.collect_static_unresolved();
@@ -157,6 +159,7 @@ struct Evaluator<'a> {
     max_traversal_depth: usize,
     eval_depth: usize,
     reported_limit: HashSet<String>,
+    loop_bindings: Vec<(String, Node)>,
 }
 
 impl Evaluator<'_> {
@@ -293,7 +296,12 @@ impl Evaluator<'_> {
                 unresolved: false,
             },
             Expr::Reference { name, .. } => {
-                if let Some(state_name) = name.strip_prefix('$') {
+                if let Some(node) = self.lookup_loop_binding(name) {
+                    EvalResult {
+                        node: node.clone(),
+                        unresolved: false,
+                    }
+                } else if let Some(state_name) = name.strip_prefix('$') {
                     let key = format!("${state_name}");
                     if !self.state.contains_key(&key) {
                         self.state.insert(key.clone(), Value::Null);
@@ -463,12 +471,90 @@ impl Evaluator<'_> {
     }
 
     fn eval_call(&mut self, target: &CallTarget, args: &[Expr], path: Option<&str>) -> EvalResult {
-        let CallTarget::Component(name) = target else {
+        match target {
+            CallTarget::Function(name) => self.eval_function(name, args, path),
+            CallTarget::Component(name) => self.eval_component_call(name, args, path),
+        }
+    }
+
+    fn eval_function(&mut self, name: &str, args: &[Expr], path: Option<&str>) -> EvalResult {
+        if name == "Each" {
+            return self.eval_each(args, path);
+        }
+        if !builtins::is_builtin(name) {
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: false,
             };
+        }
+        let mut evaluated = Vec::with_capacity(args.len());
+        let mut unresolved = false;
+        for argument in args {
+            let result = self.eval_expr(argument, path);
+            unresolved |= result.unresolved;
+            evaluated.push(result.node);
+        }
+        let mut charge = || true;
+        let node = builtins::call(name, &evaluated, &mut charge);
+        EvalResult { node, unresolved }
+    }
+
+    fn eval_each(&mut self, args: &[Expr], path: Option<&str>) -> EvalResult {
+        let array_result = match args.first() {
+            Some(expression) => self.eval_expr(expression, path),
+            None => EvalResult {
+                node: ops::null_value(),
+                unresolved: false,
+            },
         };
+        let var_result = match args.get(1) {
+            Some(expression) => self.eval_expr(expression, path),
+            None => EvalResult {
+                node: ops::null_value(),
+                unresolved: false,
+            },
+        };
+        let unresolved = array_result.unresolved || var_result.unresolved;
+        let Some(items) = ops::array_items(&array_result.node) else {
+            return EvalResult {
+                node: Node::Array(Vec::new()),
+                unresolved,
+            };
+        };
+        let var_name = ops::to_string_coerced(&var_result.node);
+        let template = args.get(2);
+        let mut output = Vec::with_capacity(items.len());
+        for (index, item) in items.into_iter().enumerate() {
+            let element_path = path.map(|base| format!("{base}[{index}]"));
+            self.loop_bindings.push((var_name.clone(), item));
+            let result = match template {
+                Some(expression) => self.eval_expr(expression, element_path.as_deref()),
+                None => EvalResult {
+                    node: ops::null_value(),
+                    unresolved: false,
+                },
+            };
+            self.loop_bindings.pop();
+            if result.unresolved {
+                continue;
+            }
+            output.push(result.node);
+        }
+        EvalResult {
+            node: Node::Array(output),
+            unresolved,
+        }
+    }
+
+    fn lookup_loop_binding(&self, name: &str) -> Option<&Node> {
+        self.loop_bindings
+            .iter()
+            .rev()
+            .find(|(binding, _)| binding == name)
+            .map(|(_, node)| node)
+    }
+
+    fn eval_component_call(&mut self, name: &str, args: &[Expr], path: Option<&str>) -> EvalResult {
         if name == "Query" || name == "Mutation" || name == "Action" {
             return EvalResult {
                 node: Node::Value(Value::Null),
