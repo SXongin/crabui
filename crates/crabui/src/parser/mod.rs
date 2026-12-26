@@ -9,6 +9,7 @@ mod boundary;
 mod eval;
 mod evaluated;
 mod lexer;
+mod ops;
 mod source;
 mod syntax;
 

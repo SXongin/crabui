@@ -9,6 +9,7 @@ use crate::value::{Object, Value};
 use super::evaluated::{
     Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
 };
+use super::ops;
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
 use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit};
 
@@ -354,8 +355,8 @@ impl Evaluator<'_> {
             Expr::Unary { op, expr } => {
                 let inner = self.eval_expr(expr, path);
                 let node = match op {
-                    UnaryOp::Not => Node::Value(Value::Bool(!is_truthy(&inner.node))),
-                    UnaryOp::Negate => Node::Value(negate_node(&inner.node)),
+                    UnaryOp::Not => Node::Value(Value::Bool(!ops::is_truthy(&inner.node))),
+                    UnaryOp::Negate => ops::negate(&inner.node),
                 };
                 EvalResult {
                     node,
@@ -367,22 +368,55 @@ impl Evaluator<'_> {
             } => {
                 if *op == BinaryOp::Or {
                     let left_result = self.eval_expr(left, path);
-                    if is_truthy(&left_result.node) {
+                    if ops::is_truthy(&left_result.node) {
                         return left_result;
                     }
                     return self.eval_expr(right, path);
                 }
                 if *op == BinaryOp::And {
                     let left_result = self.eval_expr(left, path);
-                    if !is_truthy(&left_result.node) {
+                    if !ops::is_truthy(&left_result.node) {
                         return left_result;
                     }
                     return self.eval_expr(right, path);
                 }
-                let _ = (left, right);
+                let left_result = self.eval_expr(left, path);
+                let right_result = self.eval_expr(right, path);
+                let node = match op {
+                    BinaryOp::Or | BinaryOp::And => unreachable!(),
+                    BinaryOp::Equal => Node::Value(Value::Bool(ops::loose_equal(
+                        &left_result.node,
+                        &right_result.node,
+                    ))),
+                    BinaryOp::NotEqual => Node::Value(Value::Bool(!ops::loose_equal(
+                        &left_result.node,
+                        &right_result.node,
+                    ))),
+                    BinaryOp::Greater => Node::Value(Value::Bool(ops::greater(
+                        &left_result.node,
+                        &right_result.node,
+                    ))),
+                    BinaryOp::Less => Node::Value(Value::Bool(ops::less(
+                        &left_result.node,
+                        &right_result.node,
+                    ))),
+                    BinaryOp::GreaterEqual => Node::Value(Value::Bool(ops::greater_equal(
+                        &left_result.node,
+                        &right_result.node,
+                    ))),
+                    BinaryOp::LessEqual => Node::Value(Value::Bool(ops::less_equal(
+                        &left_result.node,
+                        &right_result.node,
+                    ))),
+                    BinaryOp::Add => ops::add(&left_result.node, &right_result.node),
+                    BinaryOp::Subtract => ops::subtract(&left_result.node, &right_result.node),
+                    BinaryOp::Multiply => ops::multiply(&left_result.node, &right_result.node),
+                    BinaryOp::Divide => ops::divide(&left_result.node, &right_result.node),
+                    BinaryOp::Remainder => ops::remainder(&left_result.node, &right_result.node),
+                };
                 EvalResult {
-                    node: Node::Value(Value::Null),
-                    unresolved: false,
+                    node,
+                    unresolved: left_result.unresolved || right_result.unresolved,
                 }
             }
             Expr::Ternary {
@@ -391,7 +425,7 @@ impl Evaluator<'_> {
                 else_branch,
             } => {
                 let condition_result = self.eval_expr(condition, path);
-                if is_truthy(&condition_result.node) {
+                if ops::is_truthy(&condition_result.node) {
                     self.eval_expr(then_branch, path)
                 } else {
                     self.eval_expr(else_branch, path)
@@ -541,38 +575,6 @@ fn literal_value(literal: &Literal) -> Value {
         Literal::Number(value) => Value::from_f64(*value),
         Literal::String(value) => Value::String(value.clone()),
     }
-}
-
-fn is_truthy(node: &Node) -> bool {
-    match node {
-        Node::Value(Value::Null) => false,
-        Node::Value(Value::Bool(value)) => *value,
-        Node::Value(Value::Number(number)) => number.as_f64() != 0.0,
-        Node::Value(Value::String(value)) => !value.is_empty(),
-        Node::Value(Value::Array(_))
-        | Node::Value(Value::Object(_))
-        | Node::Component(_)
-        | Node::Binding(_)
-        | Node::Action(_)
-        | Node::Array(_)
-        | Node::Object(_) => true,
-    }
-}
-
-fn negate_node(node: &Node) -> Value {
-    let value = match node {
-        Node::Value(Value::Bool(value)) => {
-            if *value {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Node::Value(Value::Number(number)) => number.as_f64(),
-        Node::Value(Value::String(value)) => value.trim().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    };
-    Value::from_f64(-value)
 }
 
 fn collect_expr_references(expr: &Expr, out: &mut Vec<String>) {

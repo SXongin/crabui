@@ -107,10 +107,6 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "evaluation/005-op-coerce-values": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "evaluation/006-member-pluck-and-null": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
@@ -123,19 +119,7 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "evaluation/011-function-null-required-arg": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "evaluation/012-kind-query-dollar-name": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "grammar/006-lex-minus-and-skip": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "grammar/008-expr-precedence-and-keys": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
@@ -144,14 +128,6 @@
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
   "grammar/010-roundtrip-tree": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "state/001-store-auto-declare": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "state/002-binding-two-way": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
