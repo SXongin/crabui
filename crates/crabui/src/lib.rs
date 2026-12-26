@@ -21,6 +21,7 @@ pub mod diagnostics;
 pub mod library;
 pub mod limits;
 pub mod message;
+pub mod parser;
 pub mod prompt;
 pub mod value;
 
@@ -30,6 +31,7 @@ pub use library::{
 };
 pub use limits::Limits;
 pub use message::{Message, build_message, parse_message};
+pub use parser::{ProgramSnapshot, StatementKind, StatementSummary};
 pub use prompt::{PromptOptions, generate_system_prompt};
 pub use value::{Number, Object, Value};
 
