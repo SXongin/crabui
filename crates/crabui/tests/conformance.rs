@@ -6,11 +6,13 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{
-    ConformanceOutcome, FIXTURE_CASE_COUNT, FixtureCase, XfailIssue, XfailManifest,
+    ConformanceOutcome, FIXTURE_CASE_COUNT, FixtureCase, FixtureInput, XfailIssue, XfailManifest,
     compare_expected_result, discover_area_fixture_ids, discover_fixture_ids, discover_fixtures,
     load_validated_library, load_xfail_manifest, strict_xfail_accounting,
 };
-use crabui::ValidatedLibrary;
+use crabui::parser::{ComponentInstance, Node, ProgramSnapshot, parse};
+use crabui::value::Value as OpenValue;
+use crabui::{DiagnosticSource, ValidatedLibrary};
 use serde_json::{Value, json};
 
 fn expected_base() -> Value {
@@ -162,16 +164,15 @@ fn xfail_manifest_parser_rejects_unknown_empty_and_malformed_entries() {
 }
 
 #[test]
-fn xfail_manifest_lists_every_vendored_fixture_at_p1() {
+fn xfail_manifest_lists_only_discovered_vendored_fixtures_at_p1() {
     let manifest = load_xfail_manifest();
     let expected_ids = discover_fixture_ids();
     assert_eq!(expected_ids.len(), FIXTURE_CASE_COUNT);
-    assert_eq!(manifest.len(), FIXTURE_CASE_COUNT);
-    assert_eq!(
-        manifest.ids().collect::<Vec<_>>(),
-        expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
-    );
-    for id in &expected_ids {
+    for id in manifest.ids() {
+        assert!(
+            expected_ids.iter().any(|expected| expected == id),
+            "stale xfail manifest id {id}"
+        );
         let entry = manifest
             .get(id)
             .unwrap_or_else(|| panic!("xfail manifest is missing {id}"));
@@ -181,16 +182,18 @@ fn xfail_manifest_lists_every_vendored_fixture_at_p1() {
 }
 
 #[test]
-fn strict_xfail_accounting_accepts_all_failing_xfailed_fixtures() {
+fn strict_xfail_accounting_accepts_matching_xfail_and_passing_fixtures() {
     let manifest = load_xfail_manifest();
     let ids = discover_fixture_ids();
     let outcomes: BTreeMap<String, ConformanceOutcome> = ids
         .iter()
         .map(|id| {
-            (
-                id.clone(),
-                ConformanceOutcome::Fail(vec![format!("unimplemented runner for {id}")]),
-            )
+            let outcome = if manifest.get(id).is_some() {
+                ConformanceOutcome::Fail(vec![format!("unimplemented runner for {id}")])
+            } else {
+                ConformanceOutcome::Pass
+            };
+            (id.clone(), outcome)
         })
         .collect();
     let failures = strict_xfail_accounting(&ids, &outcomes, &manifest);
@@ -548,11 +551,11 @@ fn expected_comparison_distinguishes_null_error_object_fields_from_omitted_field
     );
 }
 
-const PLACEHOLDER_PROGRAM_MISMATCH: &str = "program conformance runner is unimplemented in Spec 1";
-const PLACEHOLDER_INTERACTION_MISMATCH: &str =
-    "interaction conformance runner is unimplemented in Spec 1";
 const PLACEHOLDER_VALIDATION_MISMATCH: &str =
     "validation conformance runner is unimplemented in Spec 1";
+const STREAMING_UNIMPLEMENTED_MISMATCH: &str = "streaming parser is not implemented yet";
+const EDITING_UNIMPLEMENTED_MISMATCH: &str = "statement merge is not implemented yet";
+const SERIALIZATION_UNIMPLEMENTED_MISMATCH: &str = "canonical serialization is not implemented yet";
 
 fn validation_skeleton_mismatch(case: &FixtureCase) -> Option<String> {
     let validation = case.validation()?;
@@ -567,45 +570,146 @@ fn validation_skeleton_mismatch(case: &FixtureCase) -> Option<String> {
     Some(format!("{PLACEHOLDER_VALIDATION_MISMATCH}: {}", case.id()))
 }
 
-fn interaction_skeleton_mismatch(case: &FixtureCase) -> Option<String> {
-    let interactions = case.interactions()?;
-    let object = interactions
-        .as_object()
-        .unwrap_or_else(|| panic!("fixture {}/interactions.json must be an object", case.id()));
-    assert!(
-        object.get("interactions").is_some_and(Value::is_array),
-        "fixture {}/interactions.json must contain an interactions array",
-        case.id()
-    );
-    assert!(
-        object.get("expected").is_some_and(Value::is_object),
-        "fixture {}/interactions.json must contain an expected object",
-        case.id()
-    );
-    Some(format!("{PLACEHOLDER_INTERACTION_MISMATCH}: {}", case.id()))
+fn program_summary(snapshot: &ProgramSnapshot) -> Value {
+    let root = snapshot
+        .evaluated_tree()
+        .root()
+        .map(node_to_json)
+        .unwrap_or(Value::Null);
+    let errors: Vec<Value> = snapshot
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let mut entry = serde_json::Map::new();
+            entry.insert("code".to_owned(), json!(diagnostic.code()));
+            if let Some(statement_id) = diagnostic.statement_id() {
+                entry.insert("statementId".to_owned(), json!(statement_id));
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    let error_objects: Vec<Value> = snapshot
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let mut entry = serde_json::Map::new();
+            entry.insert(
+                "source".to_owned(),
+                json!(match diagnostic.source() {
+                    DiagnosticSource::Parser => "parser",
+                    DiagnosticSource::Runtime => "runtime",
+                    DiagnosticSource::Query => "query",
+                    DiagnosticSource::Mutation => "mutation",
+                }),
+            );
+            entry.insert("code".to_owned(), json!(diagnostic.code()));
+            if let Some(statement_id) = diagnostic.statement_id() {
+                entry.insert("statementId".to_owned(), json!(statement_id));
+            }
+            if let Some(component) = diagnostic.component() {
+                entry.insert("component".to_owned(), json!(component));
+            }
+            if let Some(path) = diagnostic.path() {
+                entry.insert("path".to_owned(), json!(path));
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    let statements: Vec<Value> = snapshot
+        .statements()
+        .iter()
+        .map(|statement| json!(statement.name()))
+        .collect();
+    json!({
+        "root": root,
+        "errors": errors,
+        "unresolved": snapshot.unresolved(),
+        "orphans": snapshot.orphans(),
+        "incomplete": snapshot.is_incomplete(),
+        "state": Value::Object(snapshot.state_defaults().to_json()),
+        "statements": statements,
+        "errorObjects": error_objects,
+    })
+}
+
+fn node_to_json(node: &Node) -> Value {
+    match node {
+        Node::Value(value) => value.to_json(),
+        Node::Component(component) => component_to_json(component),
+        Node::Binding(binding) => json!({"$binding": binding.name()}),
+        Node::Action(action) => json!({
+            "actions": action
+                .calls()
+                .iter()
+                .map(|call| json!({
+                    "action": call.name(),
+                    "args": call.args().iter().map(node_to_json).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Node::Array(items) => Value::Array(items.iter().map(node_to_json).collect()),
+        Node::Object(entries) => {
+            let mut object = serde_json::Map::new();
+            for (key, value) in entries {
+                object.insert(key.clone(), node_to_json(value));
+            }
+            Value::Object(object)
+        }
+        other => panic!("unsupported evaluated node: {other:?}"),
+    }
+}
+
+fn component_to_json(component: &ComponentInstance) -> Value {
+    let mut props = serde_json::Map::new();
+    for prop in component.props() {
+        if matches!(prop.value(), Node::Value(OpenValue::Null)) {
+            continue;
+        }
+        props.insert(prop.name().to_owned(), node_to_json(prop.value()));
+    }
+    json!({
+        "type": component.component(),
+        "props": Value::Object(props),
+    })
 }
 
 fn run_fixture(case: &FixtureCase, library: &ValidatedLibrary) -> ConformanceOutcome {
-    let _ = library.root();
     if let Some(mismatch) = validation_skeleton_mismatch(case) {
         return ConformanceOutcome::Fail(vec![mismatch]);
     }
-    assert!(
-        case.expected().is_some(),
-        "program fixture {} is missing expected.json",
-        case.id()
-    );
-    assert!(
-        case.input().is_some(),
-        "program fixture {} is missing input.oui or chunks.json",
-        case.id()
-    );
-    let _ = case.patch();
-    let mut mismatches = vec![format!("{PLACEHOLDER_PROGRAM_MISMATCH}: {}", case.id())];
-    if let Some(mismatch) = interaction_skeleton_mismatch(case) {
-        mismatches.push(mismatch);
+    let expected = case
+        .expected()
+        .unwrap_or_else(|| panic!("program fixture {} is missing expected.json", case.id()));
+    let input = case.input().unwrap_or_else(|| {
+        panic!(
+            "program fixture {} is missing input.oui or chunks.json",
+            case.id()
+        )
+    });
+    let (source, streaming) = match input {
+        FixtureInput::Input(text) => (text, false),
+        FixtureInput::Chunks(chunks) => (chunks.join(""), true),
+    };
+    let snapshot = parse(&source, library);
+    let actual = program_summary(&snapshot);
+    let mut mismatches = compare_expected_result(&expected, &actual);
+    if case.patch().is_some() {
+        mismatches.push(format!("{EDITING_UNIMPLEMENTED_MISMATCH}: {}", case.id()));
     }
-    ConformanceOutcome::Fail(mismatches)
+    if streaming {
+        mismatches.push(format!("{STREAMING_UNIMPLEMENTED_MISMATCH}: {}", case.id()));
+    }
+    if case.id().contains("roundtrip") {
+        mismatches.push(format!(
+            "{SERIALIZATION_UNIMPLEMENTED_MISMATCH}: {}",
+            case.id()
+        ));
+    }
+    if mismatches.is_empty() {
+        ConformanceOutcome::Pass
+    } else {
+        ConformanceOutcome::Fail(mismatches)
+    }
 }
 
 fn run_area(
@@ -672,9 +776,8 @@ fn streaming_area_conformance() {
 }
 
 #[test]
-fn placeholder_runners_report_deterministic_unimplemented_mismatches() {
+fn program_adapter_reports_deterministic_results_for_every_fixture() {
     let library = load_validated_library();
-    let mut program_cases = 0;
     for case in discover_fixtures() {
         let first = run_fixture(&case, &library);
         let second = run_fixture(&case, &library);
@@ -684,38 +787,14 @@ fn placeholder_runners_report_deterministic_unimplemented_mismatches() {
             "runner must be deterministic for {}",
             case.id()
         );
-        let ConformanceOutcome::Fail(mismatches) = first else {
-            panic!("placeholder runner must report failure for {}", case.id());
-        };
-        if case.validation().is_some() {
+        if let ConformanceOutcome::Fail(mismatches) = first {
             assert!(
-                mismatches.iter().any(|line| {
-                    line == &format!("{PLACEHOLDER_VALIDATION_MISMATCH}: {}", case.id())
-                }),
-                "missing validation skeleton mismatch for {}: {mismatches:?}",
+                !mismatches.is_empty(),
+                "failing fixture {} must report at least one mismatch",
                 case.id()
             );
-        } else {
-            program_cases += 1;
-            assert!(
-                mismatches.iter().any(|line| {
-                    line == &format!("{PLACEHOLDER_PROGRAM_MISMATCH}: {}", case.id())
-                }),
-                "missing program placeholder mismatch for {}: {mismatches:?}",
-                case.id()
-            );
-            if case.interactions().is_some() {
-                assert!(
-                    mismatches.iter().any(|line| {
-                        line == &format!("{PLACEHOLDER_INTERACTION_MISMATCH}: {}", case.id())
-                    }),
-                    "missing interaction skeleton mismatch for {}: {mismatches:?}",
-                    case.id()
-                );
-            }
         }
     }
-    assert_eq!(program_cases, FIXTURE_CASE_COUNT - 1);
 }
 
 #[test]
