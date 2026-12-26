@@ -673,6 +673,112 @@ fn class_literals_and_rust_only_syntax_do_not_take_rust_meaning() {
 }
 
 #[test]
+fn word_boundaries_use_ecmascript_ascii_word_set() {
+    let boundary_before_e_acute = rules([("pattern", Value::String("\\bé".to_owned()))]);
+    assert_eq!(
+        check(
+            Value::String("é".to_owned()),
+            boundary_before_e_acute.clone()
+        ),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "there is no \\b before a non-word character at start"
+    );
+    assert_eq!(
+        check(
+            Value::String("xé".to_owned()),
+            boundary_before_e_acute.clone()
+        ),
+        ValidationResult::Pass,
+        "there is an ASCII \\b between x and é"
+    );
+
+    let non_boundary_before_x = rules([("pattern", Value::String("\\Bx".to_owned()))]);
+    assert_eq!(
+        check(
+            Value::String("éx".to_owned()),
+            non_boundary_before_x.clone()
+        ),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "é is not an ASCII word character, so a boundary precedes x"
+    );
+    assert_eq!(
+        check(Value::String("ax".to_owned()), non_boundary_before_x),
+        ValidationResult::Pass,
+        "there is no ASCII word boundary between a and x"
+    );
+
+    let ascii_word = rules([("pattern", Value::String("\\bword\\b".to_owned()))]);
+    assert_eq!(
+        check(Value::String("word".to_owned()), ascii_word.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("sword".to_owned()), ascii_word),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+}
+
+#[test]
+fn unsupported_and_ambiguous_pattern_constructs_fail_field_safely() {
+    for pattern in [
+        "(?i)abc",
+        "(?s:abc)",
+        "(?m)^a$",
+        "(?x)a b",
+        "(?-i)a",
+        "(?P<named>a)",
+    ] {
+        let unsupported = rules([("pattern", Value::String(pattern.to_owned()))]);
+        assert_eq!(
+            check(Value::String("a".to_owned()), unsupported),
+            ValidationResult::Fail(ValidationRule::Pattern),
+            "{pattern:?} must not silently take Rust meaning"
+        );
+    }
+
+    let non_capturing = rules([("pattern", Value::String("(?:abc)".to_owned()))]);
+    assert_eq!(
+        check(Value::String("abc".to_owned()), non_capturing),
+        ValidationResult::Pass
+    );
+
+    let brace_hex = rules([("pattern", Value::String("\\x{41}".to_owned()))]);
+    assert_eq!(
+        check(Value::String("A".to_owned()), brace_hex),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+    let short_hex = rules([("pattern", Value::String("\\x4".to_owned()))]);
+    assert_eq!(
+        check(Value::String("A".to_owned()), short_hex),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+    let bad_hex = rules([("pattern", Value::String("\\xZZ".to_owned()))]);
+    assert_eq!(
+        check(Value::String("A".to_owned()), bad_hex),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+    let two_digit_hex = rules([("pattern", Value::String("\\x41".to_owned()))]);
+    assert_eq!(
+        check(Value::String("A".to_owned()), two_digit_hex),
+        ValidationResult::Pass
+    );
+    let hex_range = rules([("pattern", Value::String("[\\x41-\\x5A]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("B".to_owned()), hex_range),
+        ValidationResult::Pass
+    );
+
+    for pattern in ["[\\d-x]", "[\\d-a]", "[a-\\d]", "[\\w-z]", "[x-\\S]"] {
+        let class_range = rules([("pattern", Value::String(pattern.to_owned()))]);
+        assert_eq!(
+            check(Value::String("a".to_owned()), class_range),
+            ValidationResult::Fail(ValidationRule::Pattern),
+            "{pattern:?} must fail safely instead of compiling a different range"
+        );
+    }
+}
+
+#[test]
 fn ecmascript_whitespace_excludes_u0085_for_email_and_numeric() {
     let email = rules([("email", Value::Bool(true))]);
     assert_eq!(

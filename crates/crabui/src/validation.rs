@@ -125,7 +125,6 @@ pub fn validate_value(value: &Value, rules: &Value, limits: &Limits) -> Validati
     let Value::Object(object) = rules else {
         return ValidationResult::Pass;
     };
-    let _ = limits;
     if enabled_flag(object, ValidationRule::Required) && is_empty(value) {
         return ValidationResult::Fail(ValidationRule::Required);
     }
@@ -204,6 +203,7 @@ fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
     let mut output = String::with_capacity(pattern.len());
     let mut index = 0usize;
     let mut in_class = false;
+    let mut previous_atom: Option<ClassAtomKind> = None;
     while index < characters.len() {
         let character = characters[index];
         if character == '\\' {
@@ -211,6 +211,13 @@ fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
                 return None;
             }
             let escaped = characters[index + 1];
+            if in_class {
+                previous_atom = Some(if matches!(escaped, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                    ClassAtomKind::ClassSet
+                } else {
+                    ClassAtomKind::Char
+                });
+            }
             match escaped {
                 'd' => push_shorthand(&mut output, false, "0-9"),
                 'D' => push_shorthand(&mut output, true, "0-9"),
@@ -219,9 +226,22 @@ fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
                 's' => push_shorthand(&mut output, false, ECMA_SPACE_CLASS),
                 'S' => push_shorthand(&mut output, true, ECMA_SPACE_CLASS),
                 'b' if in_class => output.push_str("\\u{0008}"),
-                'b' => output.push_str("\\b"),
+                'b' => output.push_str("(?-u:\\b)"),
                 'B' if in_class => return None,
-                'B' => output.push_str("\\B"),
+                'B' => output.push_str("(?-u:\\B)"),
+                'x' => {
+                    if index + 3 < characters.len()
+                        && characters[index + 2].is_ascii_hexdigit()
+                        && characters[index + 3].is_ascii_hexdigit()
+                    {
+                        output.push_str("\\x");
+                        output.push(characters[index + 2]);
+                        output.push(characters[index + 3]);
+                        index += 4;
+                        continue;
+                    }
+                    return None;
+                }
                 'u' => {
                     if index + 2 < characters.len() && characters[index + 2] == '{' {
                         output.push_str("\\u");
@@ -259,25 +279,52 @@ fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
             match character {
                 ']' => {
                     in_class = false;
+                    previous_atom = None;
                     output.push(']');
                 }
-                '[' => output.push_str("\\["),
+                '[' => {
+                    output.push_str("\\[");
+                    previous_atom = Some(ClassAtomKind::Char);
+                }
                 '-' if index + 1 < characters.len() && characters[index + 1] == '-' => {
+                    if index + 2 < characters.len() && characters[index + 2] == '-' {
+                        return None;
+                    }
                     output.push_str("[-][-]");
+                    previous_atom = Some(ClassAtomKind::Char);
                     index += 2;
                     continue;
                 }
+                '-' => {
+                    let next_index = index + 1;
+                    let next_is_end =
+                        next_index >= characters.len() || characters[next_index] == ']';
+                    if !next_is_end
+                        && previous_atom.is_some()
+                        && (previous_atom == Some(ClassAtomKind::ClassSet)
+                            || class_set_escape_at(&characters, next_index))
+                    {
+                        return None;
+                    }
+                    output.push('-');
+                    previous_atom = Some(ClassAtomKind::Char);
+                }
                 '&' if index + 1 < characters.len() && characters[index + 1] == '&' => {
                     output.push_str("[&][&]");
+                    previous_atom = Some(ClassAtomKind::Char);
                     index += 2;
                     continue;
                 }
                 '~' if index + 1 < characters.len() && characters[index + 1] == '~' => {
                     output.push_str("[~][~]");
+                    previous_atom = Some(ClassAtomKind::Char);
                     index += 2;
                     continue;
                 }
-                _ => output.push(character),
+                _ => {
+                    output.push(character);
+                    previous_atom = Some(ClassAtomKind::Char);
+                }
             }
             index += 1;
             continue;
@@ -285,19 +332,35 @@ fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
         match character {
             '[' => {
                 in_class = true;
+                previous_atom = None;
                 output.push(character);
             }
             ']' => output.push_str("\\]"),
             '.' => output.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
             '(' => {
-                if index + 3 < characters.len()
-                    && characters[index + 1] == '?'
-                    && characters[index + 2] == '<'
-                    && !matches!(characters[index + 3], '=' | '!')
-                {
-                    output.push_str("(?P<");
-                    index += 3;
-                    continue;
+                if index + 1 < characters.len() && characters[index + 1] == '?' {
+                    if index + 2 >= characters.len() {
+                        return None;
+                    }
+                    match characters[index + 2] {
+                        ':' => {
+                            output.push_str("(?:");
+                            index += 3;
+                            continue;
+                        }
+                        '=' | '!' => return None,
+                        '<' => {
+                            if index + 3 >= characters.len()
+                                || matches!(characters[index + 3], '=' | '!')
+                            {
+                                return None;
+                            }
+                            output.push_str("(?P<");
+                            index += 3;
+                            continue;
+                        }
+                        _ => return None,
+                    }
                 }
                 output.push(character);
             }
@@ -306,6 +369,19 @@ fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
         index += 1;
     }
     if in_class { None } else { Some(output) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassAtomKind {
+    Char,
+    ClassSet,
+}
+
+fn class_set_escape_at(characters: &[char], index: usize) -> bool {
+    matches!(characters.get(index), Some(&'\\'))
+        && characters
+            .get(index + 1)
+            .is_some_and(|character| matches!(*character, 'd' | 'D' | 'w' | 'W' | 's' | 'S'))
 }
 
 fn push_shorthand(output: &mut String, negated: bool, content: &str) {
