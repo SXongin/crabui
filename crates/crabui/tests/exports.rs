@@ -6,6 +6,9 @@ use crabui::parser::{
     CustomFunction as ModuleCustomFunction, CustomFunctionError as ModuleCustomFunctionError,
     CustomFunctions as ModuleCustomFunctions,
 };
+use crabui::validation::{
+    ValidationResult as ModuleValidationResult, ValidationRule as ModuleValidationRule,
+};
 use crabui::value::{Number as ModuleNumber, Object as ModuleObject, Value as ModuleValue};
 
 #[test]
@@ -80,4 +83,16 @@ fn crate_root_reexports_custom_function_vocabulary_and_evaluation_entry() {
         &crabui::CustomFunctions,
         &crabui::Limits,
     ) -> crabui::ProgramSnapshot = crabui::parse_with_functions_and_limits;
+}
+
+#[test]
+fn crate_root_reexports_validation_vocabulary_and_checker() {
+    let _: fn(&crabui::Value, &crabui::Value, &crabui::Limits) -> crabui::ValidationResult =
+        crabui::validate_value;
+    let _: fn(&crabui::Value, &crabui::Value, &crabui::Limits) -> ModuleValidationResult =
+        crabui::validation::validate_value;
+    let rule: crabui::ValidationRule = ModuleValidationRule::Pattern;
+    assert_eq!(rule, crabui::ValidationRule::Pattern);
+    assert_eq!(rule.name(), "pattern");
+    assert_eq!(crabui::ValidationResult::Pass, ModuleValidationResult::Pass);
 }
