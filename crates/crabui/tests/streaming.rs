@@ -103,7 +103,8 @@ fn root_text(node: &crabui::parser::Node) -> String {
     let crabui::parser::Node::Component(root) = node else {
         panic!("expected component root, got {node:?}");
     };
-    let crabui::parser::Node::Array(children) = root.prop("children").expect("children prop") else {
+    let crabui::parser::Node::Array(children) = root.prop("children").expect("children prop")
+    else {
         panic!("expected children array");
     };
     let crabui::parser::Node::Component(child) = &children[0] else {
@@ -156,11 +157,7 @@ fn pending_implicit_close_does_not_overwrite_completed_but_finish_redefinition_w
     let finished = parser.finish();
     assert_eq!(finished, parse(joined, &library));
     assert_eq!(
-        finished
-            .evaluated_tree()
-            .root()
-            .map(root_text)
-            .as_deref(),
+        finished.evaluated_tree().root().map(root_text).as_deref(),
         Some("new"),
         "finish applies implicit closing and lets the redefinition win"
     );
@@ -224,9 +221,7 @@ fn streaming_surfaces_completed_scalar_checks_and_suppresses_pending_failures() 
     let library = load_validated_library();
     let mut parser = StreamParser::new(&library);
 
-    let completed = parser.push(
-        "root = Stack([t])\nt = Text(123)\nu = Text(\"pending\")",
-    );
+    let completed = parser.push("root = Stack([t])\nt = Text(123)\nu = Text(\"pending\")");
     let diagnostics = diagnostic_codes(completed.program());
     assert!(
         diagnostics
@@ -367,10 +362,7 @@ fn source_byte_limit_latches_stream_and_finish_matches_batch() {
     assert_eq!(third.program(), second.program());
 
     let finished = parser.finish();
-    assert_eq!(
-        finished,
-        parse_with(&latched_source, &library, &limits)
-    );
+    assert_eq!(finished, parse_with(&latched_source, &library, &limits));
     assert_eq!(finished.statements().len(), 0);
     assert_eq!(
         diagnostic_codes(&finished),
@@ -401,10 +393,7 @@ fn statement_count_limit_latches_stream_and_finish_matches_batch() {
     assert_eq!(fourth.program(), third.program());
 
     let finished = parser.finish();
-    assert_eq!(
-        finished,
-        parse_with(&latched_source, &library, &limits)
-    );
+    assert_eq!(finished, parse_with(&latched_source, &library, &limits));
     assert_eq!(finished.statements().len(), 0);
     assert_eq!(
         diagnostic_codes(&finished),
@@ -427,6 +416,42 @@ fn zero_limits_disable_streaming_bounds() {
             .diagnostics()
             .iter()
             .all(|diagnostic| diagnostic.code() != "limit-exceeded")
+    );
+    let source = parser.source().to_owned();
+    assert_eq!(parser.finish(), parse_with(&source, &library, &limits));
+}
+
+#[test]
+fn streaming_replaces_truncated_state_defaults_when_the_statement_grows() {
+    let library = load_validated_library();
+    let mut parser = StreamParser::new(&library);
+    let first = parser.push("$name = \"Al");
+    assert_eq!(
+        first.program().state_defaults().get("$name"),
+        Some(&crabui::value::Value::String("Al".to_owned()))
+    );
+    let second = parser.push("ice\"");
+    assert_eq!(
+        second.program().state_defaults().get("$name"),
+        Some(&crabui::value::Value::String("Alice".to_owned()))
+    );
+    assert!(!second.has_implicit_close());
+    let finished = parser.finish();
+    assert_eq!(finished, parse("$name = \"Alice\"", &library));
+}
+
+#[test]
+fn completed_nesting_limit_diagnostics_surface_during_streaming() {
+    let library = load_validated_library();
+    let limits = Limits::default().with_max_nesting_depth(2);
+    let mut parser = StreamParser::with_limits(&library, &limits);
+    let snapshot = parser.push("root = Text(\"ok\")\ndeep = [[[1]]]\ntail = Text(\"x\")");
+    let diagnostics = diagnostic_codes(snapshot.program());
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(code, id)| code == "limit-exceeded" && id.as_deref() == Some("deep")),
+        "completed nesting limit diagnostic should surface: {diagnostics:?}"
     );
     let source = parser.source().to_owned();
     assert_eq!(parser.finish(), parse_with(&source, &library, &limits));
