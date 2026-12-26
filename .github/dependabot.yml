@@ -19,9 +19,10 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
-      # Actions are pinned to full commit SHAs (with a `# vX.Y.Z` comment, which
-      # Dependabot keeps in sync), so group them all into a single PR rather
-      # than one PR per action.
+      # Actions are pinned to full commit SHAs with a version comment
+      # (`# vX.Y.Z`, or `# v1` for `dtolnay/rust-toolchain`, which publishes
+      # only the moving `v1` tag), which Dependabot keeps in sync, so group
+      # them all into a single PR rather than one PR per action.
       github-actions:
         patterns:
           - "*"
