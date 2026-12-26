@@ -1,5 +1,13 @@
 # Release, versioning, compatibility, docs, and contribution workflow
 
+> **Amendment (2026-12-26) — merge grant exception:** Agents never merge,
+> except under a **merge grant** the user records in a spec's `## Landing`
+> section naming the tickets it covers — the user's explicit go-ahead given in
+> advance. No CrabUI spec records a merge grant today: integration mode is the
+> default, and without a recorded grant every ticket stops at its green PR.
+> This amends the "agents never merge" rule below; `CONTRIBUTING.md` and
+> `docs/agents/issue-tracker.md` ("Specs and tickets") state the same rule.
+
 CrabUI v0.1.0 follows standard pre-1.0 semantic versioning, publishes only the
 two implemented crates from a tag-triggered Trusted Publishing workflow, ships
 lean library documentation with enforced `missing_docs`, and adopts a standard

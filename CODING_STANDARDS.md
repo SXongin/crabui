@@ -100,7 +100,10 @@ short origin-and-commit header comment on the affected file, and the upstream
 Follow `CONTRIBUTING.md`: Conventional Commits (`<type>(<scope>)?: <subject>`,
 subject <= 72 chars), an issue reference on every PR, rebase-only linear
 history, and the agent `Co-authored-by:` trailer. Agents never merge; the
-maintainer gives the go-ahead.
+maintainer gives the go-ahead, except under a merge grant the user records in a
+spec's `## Landing` section naming the tickets it covers (ADR 0011 amendment).
+No CrabUI spec records a merge grant today: integration mode is the default,
+and without one every ticket stops at its green PR.
 
 ## ADRs and glossary
 

@@ -1,3 +1,4 @@
+<!-- Origin: mattpocock/skills skills/engineering/implement-spec/SKILL.md @ c612defa9e5cf9372262d0279eb124993ba77b71 (MIT, Copyright (c) 2026 Matt Pocock). -->
 ---
 name: implement-spec
 description: "Implement the result of /to-spec and /to-tickets in code."

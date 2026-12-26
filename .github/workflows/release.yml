@@ -17,14 +17,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      # dtolnay/rust-toolchain exposes only the moving `v1` tag (no vX.Y.Z
+      # tags), so `# v1` is its accurate version comment.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - name: Validate semver tag
         shell: bash
         run: |
           set -euo pipefail
-          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' <<< "$GITHUB_REF_NAME"; then
+          if ! grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' <<< "$GITHUB_REF_NAME"; then
             echo "Tag '$GITHUB_REF_NAME' is not a valid semver version" >&2
             exit 1
           fi
@@ -52,7 +54,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -71,7 +73,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - name: Authenticate with crates.io
@@ -84,13 +86,24 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # crates.io sparse-index paths use the first four characters: cr/ab/.
-          index="$(curl -fsSL https://index.crates.io/cr/ab/crabui 2>/dev/null || true)"
-          if grep -Fq "\"vers\":\"$TAG\"" <<<"$index"; then
-            echo "crabui $TAG is already published; skipping."
-          else
-            cargo publish --locked -p crabui
+          # Treat an already-published version as success so a rerun after a
+          # partial publish or index lag continues to the next crate; any other
+          # publish failure is fatal and prints cargo's output. No index pre-check
+          # here: a transient index-fetch error must never decide to skip.
+          out="$(mktemp)"
+          status=0
+          cargo publish --locked -p crabui >"$out" 2>&1 || status=$?
+          cat "$out"
+          if [ "$status" -ne 0 ]; then
+            if grep -qiE 'already (exists|uploaded|published|been published)' "$out"; then
+              echo "crabui $TAG is already published; continuing."
+            else
+              rm -f "$out"
+              echo "::error::cargo publish failed for crabui $TAG (exit $status)" >&2
+              exit "$status"
+            fi
           fi
+          rm -f "$out"
       - name: Wait for crabui index propagation
         shell: bash
         env:
@@ -115,12 +128,22 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          index="$(curl -fsSL https://index.crates.io/cr/ab/crabui-channel-feishu 2>/dev/null || true)"
-          if grep -Fq "\"vers\":\"$TAG\"" <<<"$index"; then
-            echo "crabui-channel-feishu $TAG is already published; skipping."
-          else
-            cargo publish --locked -p crabui-channel-feishu
+          # Same rerun-safe rule as crabui above: only an already-published
+          # version is a skip, and any other publish failure fails with output.
+          out="$(mktemp)"
+          status=0
+          cargo publish --locked -p crabui-channel-feishu >"$out" 2>&1 || status=$?
+          cat "$out"
+          if [ "$status" -ne 0 ]; then
+            if grep -qiE 'already (exists|uploaded|published|been published)' "$out"; then
+              echo "crabui-channel-feishu $TAG is already published; continuing."
+            else
+              rm -f "$out"
+              echo "::error::cargo publish failed for crabui-channel-feishu $TAG (exit $status)" >&2
+              exit "$status"
+            fi
           fi
+          rm -f "$out"
 
   github-release:
     name: Create GitHub Release

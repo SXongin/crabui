@@ -6,6 +6,8 @@ metadata:
   upstream: "mattpocock/skills (skills/engineering/implement-spec/SKILL.md)"
 ---
 
+<!-- Origin: mattpocock/skills skills/engineering/implement-spec/SKILL.md @ c612defa9e5cf9372262d0279eb124993ba77b71 (MIT, Copyright (c) 2026 Matt Pocock). -->
+
 # Implement Spec (CrabUI)
 
 CrabUI's adaptation of the upstream `implement-spec` skill (`mattpocock/skills`, `skills/engineering/implement-spec/SKILL.md`). The step structure follows upstream so the two stay diffable; every **[crabui]** divergence from it is marked.
@@ -20,7 +22,7 @@ Communicate with sub-agents through sparse **context pointers** — the spec, ti
 
 [crabui] **Review is the pair, run at every landing.** `/code-review` carries both the two axes and the adversarial pass; *when* it runs, *who* calls it, and how findings route are the binding in `docs/agents/flow.md`.
 
-[crabui] **Run to a green PR, then stop.** This is `CONTRIBUTING.md`'s loop: push, open the PR, and drive it to a green required-check set and a passing Codex gate. Stop there — the user verifies and merges; agents never merge, except under a merge grant the spec records (`## Landing`). A gate stop predicate still hands the PR over (`CONTRIBUTING.md` "Reviewing").
+[crabui] **Run to a green PR, then stop.** This is `CONTRIBUTING.md`'s loop: push, open the PR, and drive it to a green required-check set and a passing Codex gate. Stop there — the user verifies and merges; agents never merge, except under a merge grant the user records in the spec's `## Landing` section naming the tickets it covers (ADR 0011 amendment; `docs/agents/issue-tracker.md`, "Specs and tickets"). No CrabUI spec records a merge grant today: integration mode is the default, and without one every ticket stops at its green PR. A gate stop predicate still hands the PR over (`CONTRIBUTING.md` "Reviewing").
 
 ## Steps
 
@@ -38,7 +40,7 @@ Communicate with sub-agents through sparse **context pointers** — the spec, ti
 ## Guardrails
 
 - The orchestrating session calls the reviewers (`implementer` and `merger` deny `subagent`); the merger only lands.
-- One PR per spec, or one per ticket in the spec's per-ticket mode. Never merge, except under a merge grant the spec records for that batch — the user's explicit go-ahead, which `CONTRIBUTING.md`'s agent rule allows.
+- One PR per spec, or one per ticket in the spec's per-ticket mode. Never merge, except under a merge grant the spec records for that batch — the user's explicit go-ahead, given in advance and recorded in the spec's `## Landing` section (ADR 0011 amendment; `CONTRIBUTING.md`, `docs/agents/issue-tracker.md` "Specs and tickets"). No CrabUI spec records a merge grant today, and without one every ticket stops at its green PR.
 - [crabui] One push per review round: keep the PR draft while fixing, batch the blocking findings, re-run the pair, push once, then mark it ready to request the next round; a gate PASS covers only the commit it reviewed.
 - [crabui] The progress comments, each PR's gate-dossier comment and the follow-up issue(s) are the batch's only tracker writes; a PR closes what it names.
 - Every branch — integration or per-ticket — stays merge-commit-free and rebase-mergeable.

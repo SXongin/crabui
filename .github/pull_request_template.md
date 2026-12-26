@@ -17,5 +17,6 @@
 ## Checklist
 
 - [ ] Tests cover the change (or the PR explains why not) and the verification loop passes locally.
+- [ ] Release PRs: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` passes (ADR 0011).
 - [ ] ADRs / `GLOSSARY.md` updated if a decision or domain vocabulary changed.
 - [ ] `NOTICE` and/or file attribution updated for any copied or closely translated third-party expression (ADR 0002).
