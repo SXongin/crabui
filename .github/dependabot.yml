@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      # Semver-compatible patch/minor bumps land as one PR. Major bumps stay
+      # separate, since they may need code migration.
+      cargo-patch-minor:
+        update-types:
+          - patch
+          - minor
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      # Actions are pinned to full commit SHAs (with a `# vX.Y.Z` comment, which
+      # Dependabot keeps in sync), so group them all into a single PR rather
+      # than one PR per action.
+      github-actions:
+        patterns:
+          - "*"
