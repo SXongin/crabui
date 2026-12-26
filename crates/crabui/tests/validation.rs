@@ -59,6 +59,74 @@ fn required_rejects_empty_values_and_accepts_non_empty_values() {
 }
 
 #[test]
+fn email_checks_shape_and_skips_empty_values() {
+    let email = rules([("email", Value::Bool(true))]);
+    for valid in ["a@b.co", "first.last+tag@example.travel"] {
+        assert_eq!(
+            check(Value::String(valid.to_owned()), email.clone()),
+            ValidationResult::Pass,
+            "{valid:?}"
+        );
+    }
+    for invalid in ["a b@c.d", "a@b", "a@b.", "@b.co", "a@@b.co", "a@b@c.d"] {
+        assert_eq!(
+            check(Value::String(invalid.to_owned()), email.clone()),
+            ValidationResult::Fail(ValidationRule::Email),
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        check(Value::String(String::new()), email.clone()),
+        ValidationResult::Pass,
+        "empty values skip non-required rules"
+    );
+    assert_eq!(
+        check(number(3.0), email),
+        ValidationResult::Fail(ValidationRule::Email)
+    );
+}
+
+#[test]
+fn url_requires_an_absolute_scheme_and_host() {
+    let url = rules([("url", Value::Bool(true))]);
+    for valid in [
+        "https://openui.com/x",
+        "http://localhost:8080/path?query=1#fragment",
+        "ftp://files.example.com/archive",
+        "custom+scheme://host",
+    ] {
+        assert_eq!(
+            check(Value::String(valid.to_owned()), url.clone()),
+            ValidationResult::Pass,
+            "{valid:?}"
+        );
+    }
+    for invalid in [
+        "openui.com",
+        "https://",
+        "https:///path",
+        "https://exa mple.com",
+        "mailto:a@b.co",
+        "1http://host",
+        "https://:8080/path",
+    ] {
+        assert_eq!(
+            check(Value::String(invalid.to_owned()), url.clone()),
+            ValidationResult::Fail(ValidationRule::Url),
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        check(Value::String(String::new()), url.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(number(3.0), url),
+        ValidationResult::Fail(ValidationRule::Url)
+    );
+}
+
+#[test]
 fn canonical_rules_are_exposed_in_spec_order() {
     assert_eq!(
         ValidationRule::ALL.map(ValidationRule::name),
