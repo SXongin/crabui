@@ -420,13 +420,14 @@ fn schema_defaults_fill_missing_invalid_and_null_optional_arguments() {
         legacy_component.prop("extra"),
         Some(&Node::Value(Value::String("x".to_owned())))
     );
-    assert!(
-        legacy
-            .diagnostics()
-            .iter()
-            .all(|diagnostic| diagnostic.code() != codes::MISSING_REQUIRED
-                && diagnostic.code() != codes::NULL_REQUIRED)
-    );
+    let legacy_diagnostic = legacy
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::MISSING_REQUIRED)
+        .expect("declared required prop with default still reports missing-required");
+    assert_eq!(legacy_diagnostic.statement_id(), Some("l"));
+    assert_eq!(legacy_diagnostic.component(), Some("Legacy"));
+    assert_eq!(legacy_diagnostic.path(), Some("/extra"));
 
     let dropped = parse("root = Stack([Text(\"keep\"), b])\nb = Badge()\n", &library);
     let root = as_component(dropped.evaluated_tree().root().expect("root"));
@@ -588,5 +589,364 @@ fn unresolved_and_invalid_array_elements_are_omitted_while_null_literals_survive
             .iter()
             .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT
                 && diagnostic.statement_id() == Some("root"))
+    );
+}
+
+fn library_without_root() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value.as_object_mut().expect("object").remove("root");
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("library spec without root")
+        .validate()
+        .expect("valid library without root")
+}
+
+#[test]
+fn entry_selection_handles_ternary_state_first_unresolved_and_non_component_roots() {
+    let library = load_validated_library();
+
+    let ternary = parse(
+        "$dark = false\nroot = $dark\n  ? darkPage\n  : lightPage\ndarkPage = Card(\"Dark\")\nlightPage = Card(\"Light\")\n",
+        &library,
+    );
+    assert_eq!(ternary.entry(), Some("root"));
+    let root = as_component(ternary.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "Card");
+    assert_eq!(
+        root.prop("title"),
+        Some(&Node::Value(Value::String("Light".to_owned())))
+    );
+    assert!(
+        ternary
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::NO_ROOT)
+    );
+
+    let state_first = parse("$tab = \"a\"\npage = Stack([Text(\"A\")])\n", &library);
+    assert_eq!(state_first.entry(), Some("page"));
+    assert_eq!(
+        state_first.state_defaults().get("$tab"),
+        Some(&Value::String("a".to_owned()))
+    );
+    let warning = state_first
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+        .expect("fallback no-root diagnostic");
+    assert_eq!(warning.source(), crabui::DiagnosticSource::Parser);
+    assert_eq!(
+        warning.severity(),
+        Some(crabui::diagnostics::DiagnosticSeverity::Warning)
+    );
+
+    let state_named_page = parse("$page = Stack([])\nbody = Text(\"Body\")\n", &library);
+    assert_eq!(state_named_page.entry(), None);
+    assert!(state_named_page.evaluated_tree().root().is_none());
+    assert!(
+        state_named_page
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::NO_ROOT
+                && diagnostic.severity().is_none()
+                && diagnostic.source() == crabui::DiagnosticSource::Parser)
+    );
+
+    let non_component = parse("root = \"hello\"\n", &library);
+    assert_eq!(non_component.entry(), Some("root"));
+    assert!(non_component.evaluated_tree().root().is_none());
+    let fatal = non_component
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+        .expect("fatal no-root diagnostic");
+    assert_eq!(fatal.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(fatal.severity(), None);
+
+    let ternary_non_component = parse(
+        "$dark = false\nroot = $dark ? darkPage : lightPage\ndarkPage = Card(\"Dark\")\nlightPage = \"plain\"\n",
+        &library,
+    );
+    assert_eq!(ternary_non_component.entry(), Some("root"));
+    assert!(ternary_non_component.evaluated_tree().root().is_none());
+    let fatal = ternary_non_component
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+        .expect("ternary fatal no-root");
+    assert_eq!(fatal.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(fatal.severity(), None);
+
+    let unresolved_root = parse("root = main\nother = Stack([Text(\"x\")])\n", &library);
+    assert_eq!(unresolved_root.entry(), Some("root"));
+    assert!(unresolved_root.evaluated_tree().root().is_none());
+    assert_eq!(unresolved_root.unresolved(), ["main"]);
+    assert_eq!(unresolved_root.orphans(), ["other"]);
+    assert!(
+        unresolved_root
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::NO_ROOT
+                && diagnostic.source() == crabui::DiagnosticSource::Runtime
+                && diagnostic.severity().is_none())
+    );
+
+    let no_fallback = parse("title = Text(\"Orders\")\n", &library);
+    assert_eq!(no_fallback.entry(), None);
+    assert!(no_fallback.evaluated_tree().root().is_none());
+    assert!(no_fallback.orphans().is_empty());
+    let fatal = no_fallback
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+        .expect("no entry no-root");
+    assert_eq!(fatal.source(), crabui::DiagnosticSource::Parser);
+    assert_eq!(fatal.severity(), None);
+
+    let no_library_root = library_without_root();
+    let only_root_statement = parse("page = Stack([])\n", &no_library_root);
+    assert_eq!(only_root_statement.entry(), None);
+    assert!(only_root_statement.evaluated_tree().root().is_none());
+    assert!(
+        only_root_statement
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+    );
+}
+
+#[test]
+fn references_cycles_duplicates_and_query_mutation_reachability_follow_the_program_model() {
+    let library = load_validated_library();
+
+    let cycle = parse(
+        "root = Stack([a])\na = Card(\"A\", [b])\nb = Card(\"B\", [a])\n",
+        &library,
+    );
+    assert_eq!(cycle.unresolved(), ["a"]);
+    let root = as_component(cycle.evaluated_tree().root().expect("root"));
+    let a = as_component(&root.children()[0]);
+    let b = as_component(&a.children()[0]);
+    assert!(b.children().is_empty());
+
+    let duplicate = parse(
+        "root = Stack([t])\nt = Text(\"first\")\nt = Text(\"second\")\n",
+        &library,
+    );
+    assert_eq!(
+        duplicate
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "t", "t"]
+    );
+    let root = as_component(duplicate.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("second".to_owned())))
+    );
+
+    let duplicate_state_then_query = parse(
+        "$z = 1\n$z = Query(\"tool\", {}, {})\nroot = Stack([])\n",
+        &library,
+    );
+    assert_eq!(
+        duplicate_state_then_query
+            .statements()
+            .iter()
+            .find(|statement| statement.name() == "$z")
+            .expect("first $z")
+            .kind(),
+        crabui::StatementKind::State
+    );
+    assert_eq!(
+        duplicate_state_then_query
+            .statements()
+            .iter()
+            .filter(|statement| statement.name() == "$z")
+            .nth(1)
+            .expect("second $z")
+            .kind(),
+        crabui::StatementKind::Query
+    );
+    assert!(
+        duplicate_state_then_query
+            .state_defaults()
+            .get("$z")
+            .is_none()
+    );
+    assert_eq!(duplicate_state_then_query.orphans(), Vec::<String>::new());
+
+    let query_reachability = parse(
+        "root = Stack([])\ndata = Query(\"list\", { filter: helper }, {})\nhelper = Text(\"h\")\n",
+        &library,
+    );
+    assert_eq!(query_reachability.orphans(), Vec::<String>::new());
+    assert_eq!(
+        query_reachability
+            .statements()
+            .iter()
+            .find(|statement| statement.name() == "data")
+            .expect("data statement")
+            .kind(),
+        crabui::StatementKind::Query
+    );
+
+    let mutation_reachability = parse(
+        "root = Stack([])\nsave = Mutation(\"save\", { value: payload })\npayload = Text(\"p\")\n",
+        &library,
+    );
+    assert_eq!(mutation_reachability.orphans(), Vec::<String>::new());
+    assert_eq!(
+        mutation_reachability
+            .statements()
+            .iter()
+            .find(|statement| statement.name() == "save")
+            .expect("save statement")
+            .kind(),
+        crabui::StatementKind::Mutation
+    );
+
+    let query_unresolved = parse(
+        "root = Stack([])\ndata = Query(\"list\", { filter: missing }, {})\n",
+        &library,
+    );
+    assert_eq!(query_unresolved.unresolved(), ["missing"]);
+    assert_eq!(query_unresolved.orphans(), Vec::<String>::new());
+
+    let state_not_orphan = parse("$keep = 1\nroot = Stack([])\n", &library);
+    assert_eq!(state_not_orphan.orphans(), Vec::<String>::new());
+    let query_not_orphan = parse(
+        "root = Stack([])\ndata = Query(\"list\", {}, {})\n",
+        &library,
+    );
+    assert_eq!(query_not_orphan.orphans(), Vec::<String>::new());
+}
+
+#[test]
+fn grouped_whole_right_side_query_and_mutation_keep_their_kinds() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "$q = (Query(\"tool\", {}, {}))\nm = (Mutation(\"tool\", {}))\nroot = Stack([])\n",
+        &library,
+    );
+    let kinds: Vec<_> = snapshot
+        .statements()
+        .iter()
+        .map(|statement| statement.kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            crabui::StatementKind::Query,
+            crabui::StatementKind::Mutation,
+            crabui::StatementKind::Value
+        ]
+    );
+}
+
+#[test]
+fn diagnostics_are_deterministic_and_ordered_by_statement_path_and_code() {
+    let library = load_validated_library();
+    let source = "root = Stack([\"bad\", card, 5])\ncard = Card(null)\n";
+    let first = parse(source, &library);
+    let second = parse(source, &library);
+    assert_eq!(first, second);
+    let projected: Vec<(&str, Option<&str>, Option<&str>)> = first
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.statement_id(),
+                diagnostic.path(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        [
+            ("type-mismatch", Some("root"), Some("/children/0")),
+            ("type-mismatch", Some("root"), Some("/children/1")),
+            ("null-required", Some("card"), Some("/title")),
+        ]
+    );
+}
+
+#[test]
+fn diagnostic_hints_list_signatures_available_components_and_functions() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([@Nope(1), Chart(1), Metric(\"Revenue\")])\n",
+        &library,
+    );
+    let unknown_function = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::UNKNOWN_FUNCTION)
+        .expect("unknown-function diagnostic");
+    let hint = unknown_function.hint().expect("unknown-function hint");
+    assert!(hint.contains("@Count"));
+    assert!(hint.contains("@Upper"));
+    assert!(hint.contains("@ToAssistant"));
+    assert!(hint.contains("@CopyToClipboard"));
+
+    let unknown_component = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT)
+        .expect("unknown-component diagnostic");
+    let hint = unknown_component.hint().expect("unknown-component hint");
+    for component in ["Stack", "Card", "Text", "Metric", "SelectItem"] {
+        assert!(
+            hint.contains(component),
+            "hint {hint:?} missing {component}"
+        );
+    }
+
+    let missing = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::MISSING_REQUIRED)
+        .expect("missing-required diagnostic");
+    assert_eq!(
+        missing.hint(),
+        Some("Signature: Metric(label*, value*). * marks required")
+    );
+}
+
+#[test]
+fn each_loop_variables_do_not_resolve_to_statements_or_create_orphans() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([Table([c])])\nc = Col(\"x\", @Each([1, 2], \"item\", item + 1))\nitem = Text(\"unused\")\n",
+        &library,
+    );
+    assert!(
+        snapshot.unresolved().is_empty(),
+        "loop variable must not be unresolved: {:?}",
+        snapshot.unresolved()
+    );
+    assert_eq!(
+        snapshot.orphans(),
+        ["item"],
+        "a statement shadowed by a loop variable is still an orphan"
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let table = as_component(&root.children()[0]);
+    let columns = match table.prop("columns").expect("columns") {
+        Node::Array(items) => items,
+        other => panic!("expected columns array, got {other:?}"),
+    };
+    let col = as_component(&columns[0]);
+    assert_eq!(
+        col.prop("data"),
+        Some(&Node::Array(vec![
+            Node::Value(Value::Number(crabui::Number::new(2.0).expect("finite"))),
+            Node::Value(Value::Number(crabui::Number::new(3.0).expect("finite"))),
+        ]))
     );
 }

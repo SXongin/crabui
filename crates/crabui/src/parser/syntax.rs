@@ -161,10 +161,14 @@ pub(super) fn parse_statement(
 }
 
 fn classify(name: &str, expr: &Expr) -> StatementKind {
+    let mut inner = expr;
+    while let Expr::Group(grouped) = inner {
+        inner = grouped;
+    }
     if let Expr::Call {
         target: CallTarget::Component(callee),
         ..
-    } = expr
+    } = inner
     {
         if callee == "Query" {
             return StatementKind::Query;
