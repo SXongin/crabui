@@ -23,8 +23,8 @@ Tag(text: string, color?: "gray" | "green" | "red") — A small colored label
 Metric(label: string, value: number) — A labeled number
 Button(label: string, action?: ActionExpression, variant?: "primary" | "secondary", share?: @CopyToClipboard | @OpenUrl) — A clickable button
 Form(name: string, children: (Stack | Card | Text | Tag | Metric | Button | Form | Input | Select | SelectItem | Table | Col)[]) — Groups its inputs under a form name
-Input(name: string, placeholder?: string, value?: $binding<string>, rules?: {}) — A text field
-Select(name: string, items: SelectItem[], value?: $binding<string>) — A dropdown
+Input(name: string, placeholder?: string, value?: string, rules?: {}) — A text field
+Select(name: string, items: SelectItem[], value?: string) — A dropdown
 SelectItem(value: string, label: string) — One option of a Select
 Table(columns: Col[]) — A table built from columns
 Col(label: string, data?: any[]) — One table column: a header and its cell values

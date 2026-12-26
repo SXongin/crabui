@@ -49,7 +49,7 @@ fn default_prompt_lists_components_and_library_calls_without_gated_features() {
         "Card(title: string, children?: (Stack | Card | Text | Tag | Metric | Button | Form | Input | Select | SelectItem | Table | Col)[]) — A titled container",
         "Text(text: string, variant?: \"body\" | \"heading\") — A run of text",
         "Button(label: string, action?: ActionExpression, variant?: \"primary\" | \"secondary\", share?: @CopyToClipboard | @OpenUrl) — A clickable button",
-        "Input(name: string, placeholder?: string, value?: $binding<string>, rules?: {}) — A text field",
+        "Input(name: string, placeholder?: string, value?: string, rules?: {}) — A text field",
     ];
     let mut previous = 0usize;
     for line in expected_lines {
@@ -76,6 +76,7 @@ fn default_prompt_lists_components_and_library_calls_without_gated_features() {
         "@Run",
         "@Count",
         "$variable",
+        "$binding<",
         "## Edit Mode",
         "## Inline Mode",
     ] {
@@ -403,6 +404,7 @@ fn option_gating_resolves_defaults_and_explicit_false() {
         "@Set",
         "@Reset",
         "search",
+        "$binding<string>",
     ] {
         assert!(
             tools_on.contains(expected),
@@ -422,6 +424,7 @@ fn option_gating_resolves_defaults_and_explicit_false() {
         "@Set",
         "@Reset",
         "search",
+        "$binding<",
     ] {
         assert!(
             !explicit_stop.contains(forbidden),
@@ -443,7 +446,7 @@ fn option_gating_resolves_defaults_and_explicit_false() {
         &library,
         &PromptOptions::default().tool_calls(true).bindings(false),
     );
-    for forbidden in ["@Set", "@Reset", "`$name = default`", "@Count"] {
+    for forbidden in ["@Set", "@Reset", "`$name = default`", "$binding<", "@Count"] {
         if forbidden == "@Count" {
             assert!(
                 bindings_off.contains("@Count"),
@@ -461,7 +464,13 @@ fn option_gating_resolves_defaults_and_explicit_false() {
     }
 
     let bindings_only = generate_system_prompt(&library, &PromptOptions::default().bindings(true));
-    for expected in ["@Set", "@Reset", "@Count", "`$name = default`"] {
+    for expected in [
+        "@Set",
+        "@Reset",
+        "@Count",
+        "`$name = default`",
+        "$binding<string>",
+    ] {
         assert!(bindings_only.contains(expected), "missing {expected:?}");
     }
     for forbidden in ["Query(", "Mutation(", "@Run"] {
@@ -555,16 +564,130 @@ fn synthetic_library_uses_schema_wins_signatures_bindings_and_restricted_actions
 #[test]
 fn signature_formatting_covers_every_prompt_type_form() {
     let library = signature_library();
-    let prompt = generate_system_prompt(&library, &PromptOptions::default());
-    let line = "Widget(name: $binding<string>, active: boolean, mode?: \"compact\" | \"wide\", tags?: string[], config?: {enabled: boolean, label?: string}, choice?: string | number) — A richly typed widget";
+    let bindings_off = generate_system_prompt(&library, &PromptOptions::default().bindings(false));
+    let bindings_off_line = "Widget(name: string, active: boolean, mode?: \"compact\" | \"wide\", tags?: string[], config?: {enabled: boolean, label?: string}, choice?: string | number) — A richly typed widget";
     assert!(
-        prompt.contains(line),
-        "expected signature line {line:?}\n--- prompt ---\n{prompt}"
+        bindings_off.contains(bindings_off_line),
+        "expected signature line {bindings_off_line:?}\n--- prompt ---\n{bindings_off}"
     );
     assert!(
-        !prompt.contains("Stored widget description"),
+        !bindings_off.contains("$binding"),
+        "bindings(false) must not emit binding markers\n--- prompt ---\n{bindings_off}"
+    );
+
+    let bindings_on = generate_system_prompt(&library, &PromptOptions::default().bindings(true));
+    let bindings_on_line = "Widget(name: $binding<string>, active: boolean, mode?: \"compact\" | \"wide\", tags?: string[], config?: {enabled: boolean, label?: string}, choice?: string | number) — A richly typed widget";
+    assert!(
+        bindings_on.contains(bindings_on_line),
+        "expected signature line {bindings_on_line:?}\n--- prompt ---\n{bindings_on}"
+    );
+    assert!(
+        !bindings_on.contains(bindings_off_line),
+        "bindings(true) must keep binding markers"
+    );
+    assert!(
+        !bindings_off.contains("Stored widget description")
+            && !bindings_on.contains("Stored widget description"),
         "schema description wins"
     );
+}
+
+#[test]
+fn bindings_gating_applies_to_component_function_and_action_signatures() {
+    let library = validate(json!({
+        "root": "Panel",
+        "schema": {
+            "properties": {
+                "Panel": {"$ref": "#/$defs/Panel"}
+            },
+            "$defs": {
+                "Panel": {
+                    "type": "object",
+                    "description": "Panel component",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "value": {"type": "string"}
+                    },
+                    "required": ["name"]
+                }
+            },
+            "functions": {
+                "Preview": {
+                    "description": "Preview function",
+                    "params": {
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                        "required": ["value"]
+                    },
+                    "returns": {"type": "string"}
+                }
+            },
+            "actions": {
+                "Save": {
+                    "description": "Save action",
+                    "params": {
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                        "required": ["value"]
+                    }
+                }
+            }
+        },
+        "components": {
+            "Panel": {
+                "signature": "Panel(name: string, value: $binding<string>)",
+                "description": "Stored panel description"
+            }
+        },
+        "functions": {
+            "Preview": {
+                "signature": "Preview(value: $binding<string>) → string",
+                "description": "Stored function description"
+            }
+        },
+        "actions": {
+            "Save": {
+                "signature": "Save(value: $binding<string>)",
+                "description": "Stored action description"
+            }
+        }
+    }));
+
+    let expected_without_bindings = [
+        "Panel(name: string, value?: string) — Panel component",
+        "@Preview(value: string) → string — Preview function",
+        "@Save(value: string) — Save action",
+    ];
+    for options in [
+        PromptOptions::default().bindings(false),
+        PromptOptions::default().tool_calls(true).bindings(false),
+        PromptOptions::default(),
+    ] {
+        let prompt = generate_system_prompt(&library, &options);
+        assert!(
+            !prompt.contains("$binding"),
+            "effective bindings off must not teach binding markers\n--- prompt ---\n{prompt}"
+        );
+        for expected in expected_without_bindings {
+            assert!(
+                prompt.contains(expected),
+                "missing non-binding signature {expected:?}\n--- prompt ---\n{prompt}"
+            );
+        }
+    }
+
+    let bindings_on = generate_system_prompt(&library, &PromptOptions::default().bindings(true));
+    for expected in [
+        "Panel(name: string, value?: $binding<string>) — Panel component",
+        "@Preview(value: $binding<string>) → string — Preview function",
+        "@Save(value: $binding<string>) — Save action",
+        "$binding<type>",
+    ] {
+        assert!(
+            bindings_on.contains(expected),
+            "bindings(true) must keep {expected:?}\n--- prompt ---\n{bindings_on}"
+        );
+    }
 }
 
 #[test]
