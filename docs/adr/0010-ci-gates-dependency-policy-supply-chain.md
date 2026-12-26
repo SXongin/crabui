@@ -1,5 +1,10 @@
 # CI gates, dependency policy, and supply-chain tooling
 
+> **Amendment (2026-12-26) — action pin version comments:** All actions are
+> pinned to full commit SHAs with a version comment. `dtolnay/rust-toolchain`
+> publishes only the moving `v1` tag (no `vX.Y.Z` release tags), so its
+> full-SHA pins carry `# v1`; all other actions carry their `# vX.Y.Z` tag.
+
 CrabUI v0.1.0 uses a lean, cola-shaped GitHub Actions CI workflow, a
 permissive dependency policy enforced by `cargo-deny`, weekly advisory/OSV and
 OpenSSF Scorecard workflows, grouped Dependabot updates, and cola-mirrored
