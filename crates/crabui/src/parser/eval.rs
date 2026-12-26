@@ -31,8 +31,8 @@ pub(super) struct Evaluation {
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
-pub(super) fn analyze(
-    asts: &[StatementAst],
+pub(super) fn analyze<'a>(
+    asts: &'a [&'a StatementAst],
     library: &ValidatedLibrary,
     functions: &CustomFunctions,
     max_nesting_depth: usize,
@@ -329,7 +329,7 @@ fn eval_step_failure(limit: usize) -> Evaluation {
 }
 
 struct Evaluator<'a> {
-    asts: &'a [StatementAst],
+    asts: &'a [&'a StatementAst],
     last: HashMap<&'a str, usize>,
     library: &'a ValidatedLibrary,
     functions: &'a CustomFunctions,
