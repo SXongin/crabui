@@ -36,6 +36,25 @@ pub(super) fn prop_default(prop: &ValidatedProp) -> Option<Node> {
     OpenValue::try_from(default).ok().map(Node::Value)
 }
 
+
+/// Whether a schema leaf is an enum/const check (which defers while streaming).
+pub(super) fn schema_is_enum_restricted(schema: &serde_json::Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if object.contains_key("enum") || object.contains_key("const") {
+        return true;
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(serde_json::Value::Array(options)) = object.get(keyword) {
+            if options.iter().any(schema_is_enum_restricted) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn schema_matches(
     library: &ValidatedLibrary,
     schema: &serde_json::Value,

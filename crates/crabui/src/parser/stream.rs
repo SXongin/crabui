@@ -150,12 +150,14 @@ impl StreamParser {
             statements.push(summary);
             asts.push(&cached.ast);
         }
-        let evaluation = eval::analyze(
+        let pending_index = pending.as_ref().map(|_| asts.len().saturating_sub(1));
+        let evaluation = eval::analyze_staged(
             &asts,
             &self.library,
             &super::CustomFunctions::new(),
             max_nesting_depth,
             self.limits.max_eval_steps(),
+            eval::AnalysisStage::Streaming { pending_index },
         );
         let program = ProgramSnapshot {
             statements,
