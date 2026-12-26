@@ -431,10 +431,21 @@ impl Evaluator<'_> {
                     self.eval_expr(else_branch, path)
                 }
             }
-            Expr::Member { .. } | Expr::Index { .. } => EvalResult {
-                node: Node::Value(Value::Null),
-                unresolved: false,
-            },
+            Expr::Member { object, field } => {
+                let result = self.eval_expr(object, path);
+                EvalResult {
+                    node: ops::member(&result.node, field),
+                    unresolved: result.unresolved,
+                }
+            }
+            Expr::Index { object, index } => {
+                let object_result = self.eval_expr(object, path);
+                let index_result = self.eval_expr(index, path);
+                EvalResult {
+                    node: ops::index(&object_result.node, &index_result.node),
+                    unresolved: object_result.unresolved || index_result.unresolved,
+                }
+            }
         }
     }
 

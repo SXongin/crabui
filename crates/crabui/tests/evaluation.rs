@@ -240,6 +240,119 @@ fn ternary_chooses_branch_by_truthiness_and_is_right_associative() {
     );
 }
 
+fn table_columns(snapshot: &crabui::parser::ProgramSnapshot) -> Vec<Node> {
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let table = as_component(&root.children()[0]);
+    match table.prop("columns").expect("columns prop") {
+        Node::Array(columns) => columns.clone(),
+        other => panic!("expected columns array, got {other:?}"),
+    }
+}
+
+fn col_data(column: &Node) -> Vec<Node> {
+    match as_component(column).prop("data") {
+        Some(Node::Array(items)) => items.clone(),
+        None => Vec::new(),
+        Some(other) => panic!("expected data array, got {other:?}"),
+    }
+}
+
+#[test]
+fn member_access_plucks_arrays_indexes_objects_and_propagates_null() {
+    let library = load_validated_library();
+    let source = r#"root = Stack([Table([names, ns, misc, digits])])
+rows = [{name: "a", n: 1}, {name: "b"}]
+o = {k: "v", 0: "zero", "0.1": "dotted"}
+nothing = null
+names = Col("names", rows.name)
+ns = Col("ns", rows.n)
+misc = Col("misc", [rows.length, rows[1].name, o["k"], nothing.field, o[nothing]])
+m = [[1, 2], [3, 4]]
+digits = Col("d", [m[1][0], o.0, m.0, o.0.1, o.length, [], [1, 2].length])
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    assert_eq!(columns.len(), 4);
+    assert_eq!(
+        col_data(&columns[0]),
+        vec![
+            Node::Value(Value::String("a".to_owned())),
+            Node::Value(Value::String("b".to_owned())),
+        ]
+    );
+    assert_eq!(
+        col_data(&columns[1]),
+        vec![number(1.0), Node::Value(Value::Null)]
+    );
+    assert_eq!(
+        col_data(&columns[2]),
+        vec![
+            number(2.0),
+            Node::Value(Value::String("b".to_owned())),
+            Node::Value(Value::String("v".to_owned())),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+        ]
+    );
+    let digit_nodes = col_data(&columns[3]);
+    assert_eq!(
+        digit_nodes,
+        vec![
+            number(3.0),
+            Node::Value(Value::String("zero".to_owned())),
+            Node::Array(vec![number(1.0), number(3.0)]),
+            Node::Value(Value::String("dotted".to_owned())),
+            Node::Value(Value::Null),
+            Node::Array(Vec::new()),
+            number(2.0),
+        ]
+    );
+}
+
+#[test]
+fn member_and_index_edge_cases_return_null_without_panics() {
+    let library = load_validated_library();
+    let source = r#"root = Stack([Table([c])])
+arr = [10, 20]
+o = {k: "v"}
+nothing = null
+c = Col("c", [
+  arr[1],
+  arr[1.5],
+  arr[-1],
+  arr["0"],
+  arr[5],
+  o["missing"],
+  o[0],
+  o.k,
+  nothing,
+  nothing.k,
+  arr.other,
+  "text".length
+])
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    let data = col_data(&columns[0]);
+    assert_eq!(
+        data,
+        vec![
+            number(20.0),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Value(Value::String("v".to_owned())),
+            Node::Value(Value::Null),
+            Node::Value(Value::Null),
+            Node::Array(vec![Node::Value(Value::Null), Node::Value(Value::Null),]),
+            Node::Value(Value::Null),
+        ]
+    );
+}
+
 #[test]
 fn nested_state_coercion_matches_fixture_program() {
     let library = load_validated_library();

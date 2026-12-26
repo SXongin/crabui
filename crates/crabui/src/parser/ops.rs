@@ -414,3 +414,154 @@ fn parse_radix(body: &str, radix: f64) -> Option<f64> {
     }
     Some(value)
 }
+
+pub(super) fn null_value() -> Node {
+    Node::Value(Value::Null)
+}
+
+/// Evaluates member access (`object.field`), including array plucking and
+/// `.length`.
+pub(super) fn member(node: &Node, field: &str) -> Node {
+    match node {
+        Node::Array(items) => {
+            if field == "length" {
+                number_value(items.len() as f64)
+            } else {
+                Node::Array(
+                    items
+                        .iter()
+                        .map(|item| property_lookup(item, field))
+                        .collect(),
+                )
+            }
+        }
+        Node::Value(Value::Array(items)) => {
+            if field == "length" {
+                number_value(items.len() as f64)
+            } else {
+                Node::Array(
+                    items
+                        .iter()
+                        .map(|value| property_lookup(&Node::Value(value.clone()), field))
+                        .collect(),
+                )
+            }
+        }
+        _ => property_lookup(node, field),
+    }
+}
+
+/// Evaluates indexing (`object[index]`) on arrays by number and objects by
+/// string key.
+pub(super) fn index(node: &Node, index_node: &Node) -> Node {
+    if is_null_node(node) || is_null_node(index_node) {
+        return null_value();
+    }
+    match node {
+        Node::Array(items) => {
+            let Some(number) = array_index_number(index_node) else {
+                return null_value();
+            };
+            items.get(number).cloned().unwrap_or_else(null_value)
+        }
+        Node::Value(Value::Array(items)) => {
+            let Some(number) = array_index_number(index_node) else {
+                return null_value();
+            };
+            items
+                .get(number)
+                .cloned()
+                .map_or_else(null_value, Node::Value)
+        }
+        Node::Object(entries) => {
+            let Some(key) = string_key(index_node) else {
+                return null_value();
+            };
+            entries
+                .iter()
+                .find(|(entry_key, _)| entry_key == key)
+                .map_or_else(null_value, |(_, value)| value.clone())
+        }
+        Node::Value(Value::Object(object)) => {
+            let Some(key) = string_key(index_node) else {
+                return null_value();
+            };
+            object
+                .get(key)
+                .cloned()
+                .map_or_else(null_value, Node::Value)
+        }
+        _ => null_value(),
+    }
+}
+
+fn property_lookup(node: &Node, field: &str) -> Node {
+    match node {
+        Node::Value(Value::Object(object)) => object
+            .get(field)
+            .cloned()
+            .map_or_else(null_value, Node::Value),
+        Node::Object(entries) => entries
+            .iter()
+            .find(|(key, _)| key == field)
+            .map_or_else(null_value, |(_, value)| value.clone()),
+        Node::Value(Value::Array(items)) => {
+            if field == "length" {
+                number_value(items.len() as f64)
+            } else if let Some(index) = parse_array_index_field(field) {
+                items
+                    .get(index)
+                    .cloned()
+                    .map_or_else(null_value, Node::Value)
+            } else {
+                null_value()
+            }
+        }
+        Node::Array(items) => {
+            if field == "length" {
+                number_value(items.len() as f64)
+            } else if let Some(index) = parse_array_index_field(field) {
+                items.get(index).cloned().unwrap_or_else(null_value)
+            } else {
+                null_value()
+            }
+        }
+        _ => null_value(),
+    }
+}
+
+fn is_null_node(node: &Node) -> bool {
+    matches!(node, Node::Value(Value::Null))
+}
+
+fn array_index_number(node: &Node) -> Option<usize> {
+    let Node::Value(Value::Number(number)) = node else {
+        return None;
+    };
+    let value = number.as_f64();
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
+        return None;
+    }
+    let max = usize::MAX as f64;
+    if value > max {
+        return None;
+    }
+    Some(value as usize)
+}
+
+fn parse_array_index_field(field: &str) -> Option<usize> {
+    if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if field.len() > 1 && field.starts_with('0') {
+        return None;
+    }
+    field.parse::<usize>().ok()
+}
+
+fn string_key(node: &Node) -> Option<&str> {
+    match node {
+        Node::Value(Value::String(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
