@@ -55,10 +55,6 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "errors/013-validate-component-slot-data": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "errors/014-function-literal-args": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
