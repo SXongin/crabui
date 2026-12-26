@@ -9,8 +9,10 @@
 //! [`PromptOptions`] into the deterministic OpenUI 1.0 system prompt.
 //! The [`value`] module provides the finite [`Value`], [`Number`], and
 //! insertion-ordered [`Object`] vocabulary with checked `serde_json`
-//! conversions. The [`parser`] module prepares source text, splits statements,
-//! and produces a read-only [`ProgramSnapshot`] with an [`EvaluatedTree`].
+//! conversions. The [`validation`] module provides the canonical pure
+//! validation-rules checker. The [`parser`] module prepares source text, splits
+//! statements, and produces a read-only [`ProgramSnapshot`] with an
+//! [`EvaluatedTree`].
 //! [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
 //! [`limits`] defines the [`Limits`] safety configuration. Runtime and channel
 //! modules arrive with later feature specs.
@@ -25,6 +27,7 @@ pub mod limits;
 pub mod message;
 pub mod parser;
 pub mod prompt;
+pub mod validation;
 pub mod value;
 
 pub use diagnostics::{Diagnostic, DiagnosticSource, Span};
@@ -40,6 +43,7 @@ pub use parser::{
     parse_with_functions_and_limits,
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
+pub use validation::{ValidationResult, ValidationRule, validate_value};
 pub use value::{Number, Object, Value};
 
 /// The crate version.
