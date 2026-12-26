@@ -191,3 +191,101 @@ fn node_matches_json(node: &Node, expected: &serde_json::Value) -> bool {
     let actual = serde_json::Value::from(&value);
     actual == *expected
 }
+
+/// Strictly checks a plain value against a schema, including array items and
+/// object properties when those subschemas are present.
+pub(super) fn value_matches_schema(
+    library: &ValidatedLibrary,
+    schema: &serde_json::Value,
+    value: &OpenValue,
+) -> bool {
+    if !schema_matches(library, schema, &Node::Value(value.clone())) {
+        return false;
+    }
+    let Some(object) = schema.as_object() else {
+        return true;
+    };
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(serde_json::Value::Array(options)) = object.get(keyword) {
+            return options
+                .iter()
+                .any(|option| value_matches_schema(library, option, value));
+        }
+    }
+    match value {
+        OpenValue::Array(items) => {
+            if let Some(items_schema) = object.get("items") {
+                if items_schema.is_object() {
+                    return items
+                        .iter()
+                        .all(|item| value_matches_schema(library, items_schema, item));
+                }
+                if let Some(tuple) = items_schema.as_array() {
+                    return items.iter().enumerate().all(|(index, item)| {
+                        tuple
+                            .get(index)
+                            .is_none_or(|schema| value_matches_schema(library, schema, item))
+                    });
+                }
+            }
+            if let Some(min_items) = object.get("minItems").and_then(serde_json::Value::as_u64) {
+                if items.len() < min_items as usize {
+                    return false;
+                }
+            }
+            if let Some(max_items) = object.get("maxItems").and_then(serde_json::Value::as_u64) {
+                if items.len() > max_items as usize {
+                    return false;
+                }
+            }
+            true
+        }
+        OpenValue::Object(map) => {
+            if let Some(properties) = object
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (key, property_schema) in properties {
+                    if let Some(property_value) = map.get(key) {
+                        if !value_matches_schema(library, property_schema, property_value) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if let Some(additional) = object.get("additionalProperties") {
+                if additional == &serde_json::Value::Bool(false) {
+                    if let Some(properties) = object
+                        .get("properties")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        if map.keys().any(|key| !properties.contains_key(key)) {
+                            return false;
+                        }
+                    } else if !map.is_empty() {
+                        return false;
+                    }
+                } else if additional.is_object() {
+                    if let Some(properties) = object
+                        .get("properties")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        for (key, property_value) in map.iter() {
+                            if !properties.contains_key(key)
+                                && !value_matches_schema(library, additional, property_value)
+                            {
+                                return false;
+                            }
+                        }
+                    } else if !map.iter().all(|(_, property_value)| {
+                        value_matches_schema(library, additional, property_value)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}

@@ -14,7 +14,9 @@ use super::evaluated::{
 };
 use super::ops;
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
-use super::validate::{available_components_hint, prop_default, schema_matches, signature_hint};
+use super::validate::{
+    available_components_hint, prop_default, schema_matches, signature_hint, value_matches_schema,
+};
 use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit};
 
 pub(super) struct Evaluation {
@@ -250,6 +252,30 @@ impl EvalContext {
         }
     }
 
+    fn with_error_segment(&self, segment: &str) -> Self {
+        let mut error_path = self.error_path.clone();
+        error_path.push('/');
+        error_path.push_str(&escape_pointer_segment(segment));
+        Self {
+            statement_id: self.statement_id.clone(),
+            statement_index: self.statement_index,
+            instance_path: self.instance_path.clone(),
+            error_path,
+        }
+    }
+
+    fn with_error_array_element(&self, index: usize) -> Self {
+        let mut error_path = self.error_path.clone();
+        error_path.push('/');
+        error_path.push_str(&index.to_string());
+        Self {
+            statement_id: self.statement_id.clone(),
+            statement_index: self.statement_index,
+            instance_path: self.instance_path.clone(),
+            error_path,
+        }
+    }
+
     fn for_referenced_statement(&self, name: &str, index: usize) -> Self {
         Self {
             statement_id: name.to_owned(),
@@ -268,6 +294,12 @@ enum PropResolution {
     Keep(Node),
     Omit,
     DropComponent,
+}
+
+enum FunctionArgResolution {
+    Keep(Value),
+    Omit,
+    Fail,
 }
 
 fn eval_step_failure(limit: usize) -> Evaluation {
@@ -810,21 +842,80 @@ impl Evaluator<'_> {
         args: &[Expr],
         ctx: &EvalContext,
     ) -> EvalResult {
-        let mut evaluated = Vec::with_capacity(args.len());
+        let hint = signature_hint(&function.name, &function.params);
+        let mut resolved: Vec<Option<Value>> = Vec::with_capacity(function.params.len());
         let mut unresolved = false;
-        for argument in args {
-            let result = self.eval_expr(argument, ctx);
-            unresolved |= result.unresolved;
-            if self.step_exceeded {
-                return EvalResult {
-                    node: ops::null_value(),
-                    unresolved: true,
-                    absent: false,
-                    unknown_component: false,
-                };
+        let mut call_valid = true;
+
+        for (index, param) in function.params.iter().enumerate() {
+            let param_ctx = ctx.with_error_segment(&param.name);
+            let resolution = match args.get(index) {
+                None => self.resolve_missing_function_arg(function, param, &hint, &param_ctx),
+                Some(argument) => {
+                    let literal = is_literal_argument(argument);
+                    let result = self.eval_value_position(argument, &param_ctx);
+                    unresolved |= result.unresolved;
+                    if self.step_exceeded {
+                        return EvalResult {
+                            node: ops::null_value(),
+                            unresolved: true,
+                            absent: false,
+                            unknown_component: false,
+                        };
+                    }
+                    if result.absent {
+                        self.resolve_missing_function_arg(function, param, &hint, &param_ctx)
+                    } else {
+                        self.resolve_function_arg(param, &hint, result, literal, &param_ctx)
+                    }
+                }
+            };
+            match resolution {
+                FunctionArgResolution::Keep(value) => resolved.push(Some(value)),
+                FunctionArgResolution::Omit => resolved.push(None),
+                FunctionArgResolution::Fail => {
+                    call_valid = false;
+                    resolved.push(None);
+                }
             }
-            evaluated.push(result.node.to_plain_value().unwrap_or(Value::Null));
         }
+
+        if args.len() > function.params.len() {
+            self.push_diagnostic(
+                ctx,
+                Diagnostic::new(
+                    DiagnosticSource::Parser,
+                    codes::EXCESS_ARGS,
+                    format!("too many arguments for {}", function.name),
+                )
+                .with_hint(hint),
+            );
+        }
+        if self.step_exceeded {
+            return EvalResult {
+                node: ops::null_value(),
+                unresolved: true,
+                absent: false,
+                unknown_component: false,
+            };
+        }
+        if !call_valid {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved,
+                absent: false,
+                unknown_component: false,
+            };
+        }
+
+        while matches!(resolved.last(), Some(None)) {
+            resolved.pop();
+        }
+        let evaluated: Vec<Value> = resolved
+            .into_iter()
+            .map(|slot| slot.unwrap_or(Value::Null))
+            .collect();
+
         let Some(implementation) = self.functions.get(&function.name).cloned() else {
             return EvalResult {
                 node: Node::Value(Value::Null),
@@ -844,11 +935,7 @@ impl Evaluator<'_> {
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| implementation.call(&evaluated)));
         let node = match outcome {
             Ok(Ok(value)) => {
-                if schema_matches(
-                    self.library,
-                    &function.returns_schema,
-                    &Node::Value(value.clone()),
-                ) {
+                if value_matches_schema(self.library, &function.returns_schema, &value) {
                     Node::Value(value)
                 } else {
                     self.push_diagnostic(
@@ -898,6 +985,178 @@ impl Evaluator<'_> {
             absent: false,
             unknown_component: false,
         }
+    }
+
+    fn resolve_missing_function_arg(
+        &mut self,
+        function: &ValidatedFunction,
+        param: &ValidatedProp,
+        hint: &str,
+        ctx: &EvalContext,
+    ) -> FunctionArgResolution {
+        let default = function_param_default(param);
+        if param.declared_required {
+            let path = ctx.error_path.clone();
+            self.report_function_arg(
+                ctx,
+                DiagnosticSource::Parser,
+                codes::MISSING_REQUIRED,
+                format!(
+                    "missing required argument \"{path}\" for @{}",
+                    function.name
+                ),
+                hint,
+            );
+            if let Some(value) = default {
+                FunctionArgResolution::Keep(value)
+            } else {
+                FunctionArgResolution::Fail
+            }
+        } else if let Some(value) = default {
+            FunctionArgResolution::Keep(value)
+        } else {
+            FunctionArgResolution::Omit
+        }
+    }
+
+    fn resolve_function_arg(
+        &mut self,
+        param: &ValidatedProp,
+        hint: &str,
+        result: EvalResult,
+        literal: bool,
+        ctx: &EvalContext,
+    ) -> FunctionArgResolution {
+        let default = function_param_default(param);
+        if is_null_node(&result.node) {
+            if param.declared_required {
+                if literal {
+                    let path = ctx.error_path.clone();
+                    self.report_function_arg(
+                        ctx,
+                        DiagnosticSource::Parser,
+                        codes::NULL_REQUIRED,
+                        format!("required argument \"{path}\" is null"),
+                        hint,
+                    );
+                } else if default.is_some() {
+                    let path = ctx.error_path.clone();
+                    self.report_function_arg(
+                        ctx,
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("required argument \"{path}\" is null"),
+                        hint,
+                    );
+                }
+                return if let Some(value) = default {
+                    FunctionArgResolution::Keep(value)
+                } else {
+                    FunctionArgResolution::Fail
+                };
+            }
+            return if let Some(value) = default {
+                FunctionArgResolution::Keep(value)
+            } else {
+                FunctionArgResolution::Omit
+            };
+        }
+
+        if schema_matches(self.library, &param.schema, &result.node) {
+            let node = self.validate_function_array_items(param, hint, result.node, literal, ctx);
+            if let Some(value) = node.to_plain_value() {
+                return FunctionArgResolution::Keep(value);
+            }
+        }
+
+        let (source, code) = if literal {
+            (DiagnosticSource::Parser, codes::TYPE_MISMATCH)
+        } else {
+            (DiagnosticSource::Runtime, codes::RUNTIME_ERROR)
+        };
+        let path = ctx.error_path.clone();
+        self.report_function_arg(
+            ctx,
+            source,
+            code,
+            format!("argument \"{path}\" does not match schema"),
+            hint,
+        );
+        if let Some(value) = default {
+            FunctionArgResolution::Keep(value)
+        } else if param.declared_required {
+            FunctionArgResolution::Fail
+        } else {
+            FunctionArgResolution::Omit
+        }
+    }
+
+    fn validate_function_array_items(
+        &mut self,
+        param: &ValidatedProp,
+        hint: &str,
+        node: Node,
+        literal: bool,
+        ctx: &EvalContext,
+    ) -> Node {
+        let Some(items_schema) = param
+            .schema
+            .as_object()
+            .and_then(|object| object.get("items"))
+            .cloned()
+        else {
+            return node;
+        };
+        let elements = match node {
+            Node::Array(items) => items,
+            Node::Value(Value::Array(items)) => items.into_iter().map(Node::Value).collect(),
+            other => return other,
+        };
+        let mut kept = Vec::with_capacity(elements.len());
+        for (index, element) in elements.into_iter().enumerate() {
+            if matches!(&element, Node::Value(Value::Null)) {
+                kept.push(element);
+                continue;
+            }
+            if schema_matches(self.library, &items_schema, &element)
+                && element.to_plain_value().is_some()
+            {
+                kept.push(element);
+            } else {
+                let item_ctx = ctx.with_error_array_element(index);
+                let path = item_ctx.error_path.clone();
+                let (source, code) = if literal {
+                    (DiagnosticSource::Parser, codes::TYPE_MISMATCH)
+                } else {
+                    (DiagnosticSource::Runtime, codes::RUNTIME_ERROR)
+                };
+                self.report_function_arg(
+                    &item_ctx,
+                    source,
+                    code,
+                    format!("array item \"{path}\" does not match schema"),
+                    hint,
+                );
+            }
+        }
+        Node::Array(kept)
+    }
+
+    fn report_function_arg(
+        &mut self,
+        ctx: &EvalContext,
+        source: DiagnosticSource,
+        code: &str,
+        message: String,
+        hint: &str,
+    ) {
+        let path = ctx.error_path.clone();
+        self.push_diagnostic(
+            ctx,
+            Diagnostic::new(source, code, message)
+                .with_path(path)
+                .with_hint(hint.to_owned()),
+        );
     }
 
     fn eval_each(&mut self, args: &[Expr], ctx: &EvalContext) -> EvalResult {
@@ -1299,6 +1558,20 @@ impl Evaluator<'_> {
 
 fn is_null_node(node: &Node) -> bool {
     matches!(node, Node::Value(Value::Null))
+}
+
+fn function_param_default(param: &ValidatedProp) -> Option<Value> {
+    prop_default(param).and_then(|node| node.to_plain_value())
+}
+
+fn is_literal_argument(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Group(inner) => is_literal_argument(inner),
+        Expr::Array(items) => items.iter().all(is_literal_argument),
+        Expr::Object(entries) => entries.iter().all(|(_, value)| is_literal_argument(value)),
+        _ => false,
+    }
 }
 
 fn is_action_name(name: &str) -> bool {

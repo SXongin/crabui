@@ -309,3 +309,396 @@ fn parse_with_functions_respects_explicit_limits() {
     );
     assert_eq!(text_prop(&snapshot).map(as_text), Some("HI"));
 }
+
+fn library_with_param_functions() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value["schema"]["functions"]["Format"] = serde_json::json!({
+        "description": "Format a label",
+        "params": {
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "tone": { "type": "string", "enum": ["gray", "red"], "default": "gray" },
+                "suffix": { "type": "string" }
+            },
+            "required": ["label"]
+        },
+        "returns": { "type": "string" }
+    });
+    value["functions"]["Format"] = serde_json::json!({
+        "signature": "Format(label: string, tone?: \"gray\" | \"red\", suffix?: string) → string",
+        "description": "Format a label"
+    });
+    value["schema"]["functions"]["Keep"] = serde_json::json!({
+        "description": "Keep an array",
+        "params": {
+            "type": "object",
+            "properties": {
+                "items": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["items"]
+        },
+        "returns": { "type": "array", "items": { "type": "string" } }
+    });
+    value["functions"]["Keep"] = serde_json::json!({
+        "signature": "Keep(items: string[]) → string[]",
+        "description": "Keep an array"
+    });
+    crabui::LibrarySpec::from_json_str(&value.to_string())
+        .expect("parse library")
+        .validate()
+        .expect("valid library")
+}
+
+fn child_props(node: &Node) -> Vec<(String, Option<String>)> {
+    let component = match node {
+        Node::Component(component) => component,
+        other => panic!("expected child component, got {other:?}"),
+    };
+    component
+        .props()
+        .iter()
+        .map(|prop| {
+            let value = match prop.value() {
+                Node::Value(Value::String(text)) => Some(text.clone()),
+                Node::Value(Value::Null) => None,
+                other => panic!("expected string or null prop, got {other:?}"),
+            };
+            (prop.name().to_owned(), value)
+        })
+        .collect()
+}
+
+fn children(snapshot: &crabui::ProgramSnapshot) -> &[Node] {
+    let root = match snapshot.evaluated_tree().root().expect("root") {
+        Node::Component(component) => component,
+        other => panic!("expected root component, got {other:?}"),
+    };
+    root.children()
+}
+
+fn format_functions() -> CustomFunctions {
+    let mut functions = CustomFunctions::new();
+    functions.insert("Format", |args: &[Value]| {
+        let label = match args.first() {
+            Some(Value::String(text)) => text.clone(),
+            other => format!("bad-label:{other:?}"),
+        };
+        let tone = match args.get(1) {
+            Some(Value::String(text)) => text.clone(),
+            None | Some(Value::Null) => "none".to_owned(),
+            other => format!("bad-tone:{other:?}"),
+        };
+        let suffix = match args.get(2) {
+            Some(Value::String(text)) => text.clone(),
+            None | Some(Value::Null) => "missing".to_owned(),
+            other => format!("bad-suffix:{other:?}"),
+        };
+        Ok(Value::String(format!("{label}|{tone}|{suffix}")))
+    });
+    functions.insert("Keep", |args: &[Value]| match args {
+        [Value::Array(items)] => Ok(Value::Array(items.clone())),
+        other => Err(CustomFunctionError::new(format!(
+            "unexpected args: {other:?}"
+        ))),
+    });
+    functions
+}
+
+#[test]
+fn custom_function_literal_arguments_report_parser_codes_and_recover_like_components() {
+    let library = load_validated_library();
+    let functions = upper_functions();
+    let source = "root = Stack([a, b, c])\na = Input(\"a\", @Upper(\"x\", \"y\"))\nb = Input(\"b\", @Upper(3))\nc = Input(\"c\", @Upper())\n";
+    let snapshot = parse_with_functions(source, &library, &functions);
+    let kid_props: Vec<Vec<(String, Option<String>)>> =
+        children(&snapshot).iter().map(child_props).collect();
+    assert_eq!(
+        kid_props.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        vec![
+            [
+                ("name".to_owned(), Some("a".to_owned())),
+                ("placeholder".to_owned(), Some("X".to_owned())),
+            ]
+            .as_slice(),
+            [("name".to_owned(), Some("b".to_owned()))].as_slice(),
+            [("name".to_owned(), Some("c".to_owned()))].as_slice(),
+        ]
+    );
+
+    let mut codes_seen: Vec<(&str, Option<&str>, DiagnosticSource)> = snapshot
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.statement_id(),
+                diagnostic.source(),
+            )
+        })
+        .collect();
+    codes_seen.sort_by_key(|(code, statement, _)| (*code, *statement));
+    assert_eq!(
+        codes_seen,
+        vec![
+            (codes::EXCESS_ARGS, Some("a"), DiagnosticSource::Parser),
+            (codes::MISSING_REQUIRED, Some("c"), DiagnosticSource::Parser),
+            (codes::TYPE_MISMATCH, Some("b"), DiagnosticSource::Parser),
+        ]
+    );
+
+    // Literal-time checks do not require a host implementation.
+    let unregistered = parse(source, &library);
+    for code in [
+        codes::EXCESS_ARGS,
+        codes::TYPE_MISMATCH,
+        codes::MISSING_REQUIRED,
+    ] {
+        assert!(
+            unregistered
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.code() == code && diagnostic.statement_id().is_some()),
+            "parse without host implementations still reports literal {code}: {:?}",
+            unregistered.diagnostics()
+        );
+    }
+}
+
+#[test]
+fn custom_function_literal_null_required_reports_null_required() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(@Upper(null) == null ? \"null\" : \"other\")\n";
+    let snapshot = parse_with_functions(source, &library, &upper_functions());
+    assert_eq!(text_prop(&snapshot).map(as_text), Some("null"));
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NULL_REQUIRED)
+        .expect("literal null-required diagnostic");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+}
+
+#[test]
+fn custom_function_runtime_argument_failure_reports_runtime_error() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(@Upper(1 + 2) == null ? \"null\" : \"other\")\n";
+    let snapshot = parse_with_functions(source, &library, &upper_functions());
+    assert_eq!(text_prop(&snapshot).map(as_text), Some("null"));
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .expect("runtime-error for runtime argument mismatch");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+}
+
+#[test]
+fn custom_function_required_runtime_null_evaluates_to_null_without_error() {
+    let library = load_validated_library();
+    let source = "root = Stack([a, b, t])\na = Input(\"a\", @Upper($unset))\nb = Input(\"b\", @Upper(missing))\nt = Text(@Upper($unset) == null ? \"null\" : \"other\")\n";
+    let snapshot = parse_with_functions(source, &library, &upper_functions());
+    let kids = children(&snapshot);
+    assert_eq!(kids.len(), 3);
+    assert_eq!(
+        child_props(&kids[0]),
+        vec![("name".to_owned(), Some("a".to_owned()))]
+    );
+    assert_eq!(
+        child_props(&kids[1]),
+        vec![("name".to_owned(), Some("b".to_owned()))]
+    );
+    assert_eq!(
+        child_props(&kids[2]),
+        vec![("text".to_owned(), Some("null".to_owned()))]
+    );
+    assert!(
+        snapshot.diagnostics().is_empty(),
+        "null required runtime argument must not report an error: {:?}",
+        snapshot.diagnostics()
+    );
+    assert!(snapshot.unresolved().iter().any(|name| name == "missing"));
+}
+
+#[test]
+fn custom_function_defaults_and_optional_recovery_match_component_validation() {
+    let library = library_with_param_functions();
+    let functions = format_functions();
+
+    let omitted = parse_with_functions(
+        "root = Stack([Text(@Format(\"hi\"))])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&omitted).map(as_text), Some("hi|gray|missing"));
+    assert!(
+        omitted.diagnostics().is_empty(),
+        "missing optional params should use defaults or omit cleanly: {:?}",
+        omitted.diagnostics()
+    );
+
+    let null_optional = parse_with_functions(
+        "root = Stack([Text(@Format(\"hi\", null, null))])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(
+        text_prop(&null_optional).map(as_text),
+        Some("hi|gray|missing")
+    );
+    assert!(null_optional.diagnostics().is_empty());
+
+    let literal_optional_invalid = parse_with_functions(
+        "root = Stack([Text(@Format(\"hi\", 5))])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(
+        text_prop(&literal_optional_invalid).map(as_text),
+        Some("hi|gray|missing")
+    );
+    let diagnostic = literal_optional_invalid
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .expect("literal optional type-mismatch");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert!(
+        diagnostic
+            .path()
+            .is_some_and(|path| path.ends_with("/tone")),
+        "expected /tone path: {:?}",
+        diagnostic.path()
+    );
+
+    let runtime_optional_invalid = parse_with_functions(
+        "root = Stack([Text(@Format(\"hi\", \"x\" + \"\"))])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(
+        text_prop(&runtime_optional_invalid).map(as_text),
+        Some("hi|gray|missing")
+    );
+    assert!(
+        runtime_optional_invalid
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR
+                && diagnostic.source() == DiagnosticSource::Runtime),
+        "runtime enum mismatch must report runtime-error: {:?}",
+        runtime_optional_invalid.diagnostics()
+    );
+
+    let runtime_optional_omitted = parse_with_functions(
+        "root = Stack([Text(@Format(\"hi\", \"red\", 1 + 4))])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(
+        text_prop(&runtime_optional_omitted).map(as_text),
+        Some("hi|red|missing")
+    );
+    assert!(
+        runtime_optional_omitted
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR),
+        "invalid optional runtime argument is left out with runtime-error: {:?}",
+        runtime_optional_omitted.diagnostics()
+    );
+
+    let required_literal_invalid = parse_with_functions(
+        "root = Stack([t])\nt = Text(@Format(5) == null ? \"null\" : \"other\")\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(
+        text_prop(&required_literal_invalid).map(as_text),
+        Some("null")
+    );
+    assert!(
+        required_literal_invalid
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH
+                && diagnostic.source() == DiagnosticSource::Parser),
+        "invalid required literal fails the call: {:?}",
+        required_literal_invalid.diagnostics()
+    );
+}
+
+#[test]
+fn custom_function_array_arguments_filter_invalid_items_and_returns_are_checked() {
+    let library = library_with_param_functions();
+    let functions = format_functions();
+
+    let filtered = parse_with_functions(
+        "root = Stack([Text(@Count(@Keep([\"a\", 2])) + \"\")])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&filtered).map(as_text), Some("1"));
+    let literal_diagnostic = filtered
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .expect("literal invalid array item type-mismatch");
+    assert_eq!(literal_diagnostic.source(), DiagnosticSource::Parser);
+    assert!(
+        literal_diagnostic
+            .path()
+            .is_some_and(|path| path.ends_with("/items/1")),
+        "expected /items/1 path: {:?}",
+        literal_diagnostic.path()
+    );
+
+    let runtime_filtered = parse_with_functions(
+        "root = Stack([Text(@Count(@Keep([\"a\", 1 + 1])) + \"\")])\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&runtime_filtered).map(as_text), Some("1"));
+    assert!(
+        runtime_filtered
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR),
+        "runtime invalid array item reports runtime-error: {:?}",
+        runtime_filtered.diagnostics()
+    );
+
+    let mut wrong_return_functions = format_functions();
+    wrong_return_functions.insert("Keep", |_args: &[Value]| {
+        Ok(Value::Array(vec![Value::from_f64(1.0)]))
+    });
+    let invalid_return = parse_with_functions(
+        "root = Stack([t])\nt = Text(@Keep([\"a\"]) == null ? \"null\" : \"other\")\n",
+        &library,
+        &wrong_return_functions,
+    );
+    assert_eq!(text_prop(&invalid_return).map(as_text), Some("null"));
+    assert!(
+        invalid_return
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR),
+        "array return item type mismatch must report runtime-error: {:?}",
+        invalid_return.diagnostics()
+    );
+}
