@@ -20,6 +20,7 @@ pub mod library;
 pub mod limits;
 pub mod message;
 pub mod prompt;
+pub mod value;
 
 pub use diagnostics::{Diagnostic, DiagnosticSource};
 pub use library::{
