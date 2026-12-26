@@ -1,6 +1,6 @@
 //! Public-API tests for `crabui::diagnostics`.
 
-use crabui::diagnostics::{Diagnostic, DiagnosticSeverity, DiagnosticSource, Span};
+use crabui::diagnostics::{Diagnostic, DiagnosticSeverity, DiagnosticSource, Span, codes};
 use serde_json::json;
 
 #[test]
@@ -129,4 +129,39 @@ fn diagnostic_query_tool_name_and_warning_severity_serialize_in_spec_order() {
         serde_json::to_string(&DiagnosticSeverity::Warning).expect("serialize severity"),
         r#""warning""#
     );
+}
+
+#[test]
+fn code_catalog_exposes_all_language_and_extension_codes() {
+    let expected = [
+        (codes::UNKNOWN_COMPONENT, "unknown-component"),
+        (codes::MISSING_REQUIRED, "missing-required"),
+        (codes::NULL_REQUIRED, "null-required"),
+        (codes::TYPE_MISMATCH, "type-mismatch"),
+        (codes::EXCESS_ARGS, "excess-args"),
+        (codes::INLINE_RESERVED, "inline-reserved"),
+        (codes::UNKNOWN_FUNCTION, "unknown-function"),
+        (codes::NO_ROOT, "no-root"),
+        (codes::PARSE_FAILED, "parse-failed"),
+        (codes::PARSE_EXCEPTION, "parse-exception"),
+        (codes::RUNTIME_ERROR, "runtime-error"),
+        (codes::RENDER_ERROR, "render-error"),
+        (codes::TOOL_NOT_FOUND, "tool-not-found"),
+        (codes::TOOL_ERROR, "tool-error"),
+        (codes::MCP_ERROR, "mcp-error"),
+        (codes::LIMIT_EXCEEDED, "limit-exceeded"),
+        (codes::VALIDATION_FAILED, "validation-failed"),
+    ];
+    assert_eq!(expected.len(), 17);
+    for (actual, wire) in expected {
+        assert_eq!(actual, wire);
+    }
+
+    // Codes are open strings: callers may supply their own.
+    let custom = Diagnostic::new(
+        DiagnosticSource::Runtime,
+        "channel-specific",
+        "custom failure",
+    );
+    assert_eq!(custom.code(), "channel-specific");
 }

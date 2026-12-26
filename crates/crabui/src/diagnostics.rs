@@ -6,6 +6,49 @@
 
 use serde::Serialize;
 
+/// Stable OpenUI 1.0 error-code constants.
+///
+/// Codes are open strings, not a closed enum: these constants cover every
+/// `language.md` §8.2 code plus the two CrabUI extension codes
+/// ([`LIMIT_EXCEEDED`] and [`VALIDATION_FAILED`]), while callers remain free
+/// to introduce additional code strings.
+pub mod codes {
+    /// Component not present in the library.
+    pub const UNKNOWN_COMPONENT: &str = "unknown-component";
+    /// Required prop absent; filled from a schema default when available.
+    pub const MISSING_REQUIRED: &str = "missing-required";
+    /// Required prop is `null`; handled like [`MISSING_REQUIRED`].
+    pub const NULL_REQUIRED: &str = "null-required";
+    /// Argument does not match the prop's schema type or enum.
+    pub const TYPE_MISMATCH: &str = "type-mismatch";
+    /// More arguments than declared props; extra arguments are dropped.
+    pub const EXCESS_ARGS: &str = "excess-args";
+    /// `Query` or `Mutation` used in a value position.
+    pub const INLINE_RESERVED: &str = "inline-reserved";
+    /// `@Name` is not a built-in, action, or custom function.
+    pub const UNKNOWN_FUNCTION: &str = "unknown-function";
+    /// No usable entry statement when the stream completes.
+    pub const NO_ROOT: &str = "no-root";
+    /// The response has text but yields no statements; fatal.
+    pub const PARSE_FAILED: &str = "parse-failed";
+    /// The parser itself failed; fatal and caught by the client.
+    pub const PARSE_EXCEPTION: &str = "parse-exception";
+    /// Evaluating an expression threw.
+    pub const RUNTIME_ERROR: &str = "runtime-error";
+    /// A component renderer threw; contained to the last good render.
+    pub const RENDER_ERROR: &str = "render-error";
+    /// Unknown tool name in a query or mutation.
+    pub const TOOL_NOT_FOUND: &str = "tool-not-found";
+    /// A host tool call failed.
+    pub const TOOL_ERROR: &str = "tool-error";
+    /// A host tool call failed with the host's `mcp-error` code.
+    pub const MCP_ERROR: &str = "mcp-error";
+    /// A configured safety limit was exceeded.
+    pub const LIMIT_EXCEEDED: &str = "limit-exceeded";
+    /// A hostile interaction failed form validation.
+    pub const VALIDATION_FAILED: &str = "validation-failed";
+}
+
 /// The pipeline stage that produced a [`Diagnostic`].
 ///
 /// Sources serialize as lowercase strings (`"parser"`, `"runtime"`, `"query"`,
