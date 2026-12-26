@@ -5,9 +5,11 @@
 //! The [`library`] module provides the lossless [`LibrarySpec`] model and
 //! OpenUI 1.0 validation into an opaque [`ValidatedLibrary`] view. The
 //! [`message`] module parses and builds the tolerant `]]>openui:` message
-//! protocol, [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
+//! protocol. The [`prompt`] module turns a validated library and
+//! [`PromptOptions`] into the deterministic OpenUI 1.0 system prompt.
+//! [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
 //! [`limits`] defines the [`Limits`] safety configuration. Parser, runtime,
-//! prompt, and channel modules arrive with later feature specs.
+//! and channel modules arrive with later feature specs.
 //!
 //! [OpenUI Lang]: https://github.com/thesysdev/openui
 
@@ -17,6 +19,7 @@ pub mod diagnostics;
 pub mod library;
 pub mod limits;
 pub mod message;
+pub mod prompt;
 
 pub use diagnostics::{Diagnostic, DiagnosticSource};
 pub use library::{
@@ -24,6 +27,7 @@ pub use library::{
 };
 pub use limits::Limits;
 pub use message::{Message, build_message, parse_message};
+pub use prompt::{PromptOptions, generate_system_prompt};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
