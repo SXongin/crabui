@@ -4,13 +4,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::library::{ValidatedComponent, ValidatedFunction, ValidatedLibrary, ValidatedProp};
+use crate::library::{
+    ValidatedAction, ValidatedComponent, ValidatedFunction, ValidatedLibrary, ValidatedProp,
+};
 use crate::value::{Object, Value};
 
 use super::builtins;
 use super::custom::CustomFunctions;
 use super::evaluated::{
-    Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
+    ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
+    InstancePath, Node,
 };
 use super::ops;
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
@@ -782,13 +785,14 @@ impl Evaluator<'_> {
             return self.eval_each(args, ctx);
         }
         if !builtins::is_builtin(name) {
-            if is_action_name(name) || self.library.action(name).is_some() {
-                return EvalResult {
-                    node: Node::Value(Value::Null),
-                    unresolved: false,
-                    absent: false,
-                    unknown_component: false,
-                };
+            if name == "Action" {
+                return self.eval_action_wrapper(args, ctx);
+            }
+            if is_action_name(name) {
+                return self.eval_builtin_action(name, args, ctx);
+            }
+            if let Some(action) = self.library.action(name).cloned() {
+                return self.eval_custom_action(&action, args, ctx);
             }
             if let Some(function) = self.library.function(name).cloned() {
                 return self.eval_custom_function(&function, args, ctx);
@@ -834,6 +838,130 @@ impl Evaluator<'_> {
             absent: false,
             unknown_component: false,
         }
+    }
+
+    fn eval_action_wrapper(&mut self, args: &[Expr], ctx: &EvalContext) -> EvalResult {
+        let mut unresolved = false;
+        let mut calls = Vec::new();
+        for argument in args {
+            let result = self.eval_value_position(argument, ctx);
+            if self.step_exceeded {
+                return EvalResult {
+                    node: ops::null_value(),
+                    unresolved: true,
+                    absent: false,
+                    unknown_component: false,
+                };
+            }
+            unresolved |= result.unresolved;
+            if result.absent {
+                continue;
+            }
+            collect_action_calls(&result.node, &mut calls);
+        }
+        EvalResult {
+            node: Node::Action(EvaluatedAction::new(calls)),
+            unresolved,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    fn eval_builtin_action(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
+        let mut unresolved = false;
+        let call = match name {
+            "Set" => {
+                let Some(target) = args.first().and_then(state_target_name) else {
+                    return no_action(false);
+                };
+                let Some(value_expr) = args.get(1) else {
+                    return no_action(false);
+                };
+                let value = self.eval_value_position(value_expr, ctx);
+                unresolved |= value.unresolved;
+                if self.step_exceeded {
+                    return step_exceeded_action();
+                }
+                if value.absent {
+                    return no_action(unresolved);
+                }
+                ActionCall::new("Set", vec![Node::Value(Value::String(target)), value.node])
+            }
+            "Reset" => {
+                if args.is_empty() {
+                    return no_action(false);
+                }
+                let mut call_args = Vec::with_capacity(args.len());
+                for argument in args {
+                    let Some(target) = state_target_name(argument) else {
+                        return no_action(false);
+                    };
+                    call_args.push(Node::Value(Value::String(target)));
+                }
+                ActionCall::new("Reset", call_args)
+            }
+            "Run" => {
+                let Some(target) = args.first().and_then(statement_target_name) else {
+                    return no_action(false);
+                };
+                ActionCall::new("Run", vec![Node::Value(Value::String(target))])
+            }
+            "ToAssistant" => {
+                let Some(message_expr) = args.first() else {
+                    return no_action(false);
+                };
+                let message = self.eval_value_position(message_expr, ctx);
+                unresolved |= message.unresolved;
+                if self.step_exceeded {
+                    return step_exceeded_action();
+                }
+                if message.absent {
+                    return no_action(unresolved);
+                }
+                let mut call_args = vec![message.node];
+                if let Some(context_expr) = args.get(1) {
+                    let context = self.eval_value_position(context_expr, ctx);
+                    unresolved |= context.unresolved;
+                    if self.step_exceeded {
+                        return step_exceeded_action();
+                    }
+                    if !context.absent && !matches!(context.node, Node::Value(Value::Null)) {
+                        call_args.push(context.node);
+                    }
+                }
+                ActionCall::new("ToAssistant", call_args)
+            }
+            "OpenUrl" => {
+                let Some(url_expr) = args.first() else {
+                    return no_action(false);
+                };
+                let url = self.eval_value_position(url_expr, ctx);
+                unresolved |= url.unresolved;
+                if self.step_exceeded {
+                    return step_exceeded_action();
+                }
+                if url.absent {
+                    return no_action(unresolved);
+                }
+                ActionCall::new("OpenUrl", vec![url.node])
+            }
+            _ => return no_action(false),
+        };
+        EvalResult {
+            node: Node::Action(EvaluatedAction::single(call)),
+            unresolved,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    fn eval_custom_action(
+        &mut self,
+        _action: &ValidatedAction,
+        _args: &[Expr],
+        _ctx: &EvalContext,
+    ) -> EvalResult {
+        no_action(false)
     }
 
     fn eval_custom_function(
@@ -1250,13 +1378,16 @@ impl Evaluator<'_> {
         ctx: &EvalContext,
         value_position: bool,
     ) -> EvalResult {
-        if name == "Query" || name == "Mutation" || name == "Action" {
+        if name == "Query" || name == "Mutation" {
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: false,
                 absent: false,
                 unknown_component: false,
             };
+        }
+        if name == "Action" {
+            return self.eval_action_wrapper(args, ctx);
         }
         let Some(component) = self.library.component(name).cloned() else {
             self.push_diagnostic(
@@ -1553,6 +1684,57 @@ impl Evaluator<'_> {
             }
         }
         orphans
+    }
+}
+
+fn no_action(unresolved: bool) -> EvalResult {
+    EvalResult {
+        node: Node::Value(Value::Null),
+        unresolved,
+        absent: false,
+        unknown_component: false,
+    }
+}
+
+fn step_exceeded_action() -> EvalResult {
+    EvalResult {
+        node: ops::null_value(),
+        unresolved: true,
+        absent: false,
+        unknown_component: false,
+    }
+}
+
+fn collect_action_calls(node: &Node, calls: &mut Vec<ActionCall>) {
+    match node {
+        Node::Action(action) => calls.extend(action.calls().iter().cloned()),
+        Node::Array(items) => {
+            for item in items {
+                collect_action_calls(item, calls);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unwrapped_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Group(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn state_target_name(expr: &Expr) -> Option<String> {
+    match unwrapped_expr(expr) {
+        Expr::Reference { name, .. } if name.starts_with('$') => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn statement_target_name(expr: &Expr) -> Option<String> {
+    match unwrapped_expr(expr) {
+        Expr::Reference { name, .. } => Some(name.clone()),
+        _ => None,
     }
 }
 

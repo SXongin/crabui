@@ -1,37 +1,5 @@
 {
-  "actions/001-several-actions": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/002-one-action": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/003-event-context-any-value": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/004-event-form-state-per-action": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/007-mutation-run": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/008-tool-not-found-stops-plan": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "actions/009-custom-action": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/010-one-action-by-reference": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "actions/011-action-list-is-data": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
@@ -55,19 +23,7 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "evaluation/001-kind-classify": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "grammar/010-roundtrip-tree": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "state/003-form-scope": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "state/004-form-page-level": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
