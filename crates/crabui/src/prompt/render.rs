@@ -664,18 +664,26 @@ fn additional_rules_section(rules: &[String]) -> String {
     lines.join("\n")
 }
 
+const ACTION_EXPRESSION: &str = "ActionExpression";
+
 fn has_restricted_action_slot(library: &ValidatedLibrary) -> bool {
-    library
-        .components()
-        .iter()
-        .any(|component| component.signature.contains('@'))
+    library.components().iter().any(|component| {
+        component.props.iter().any(|prop| {
+            prop.action_refs
+                .iter()
+                .any(|action| action != ACTION_EXPRESSION)
+        })
+    })
 }
 
 fn has_action_expression(library: &ValidatedLibrary) -> bool {
-    library
-        .components()
-        .iter()
-        .any(|component| component.signature.contains("ActionExpression"))
+    library.components().iter().any(|component| {
+        component.props.iter().any(|prop| {
+            prop.action_refs
+                .iter()
+                .any(|action| action == ACTION_EXPRESSION)
+        })
+    })
 }
 
 fn has_action_surface(library: &ValidatedLibrary) -> bool {
