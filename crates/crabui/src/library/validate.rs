@@ -77,6 +77,7 @@ pub(crate) struct ValidatedComponent {
 pub(crate) struct ValidatedProp {
     pub(crate) name: String,
     pub(crate) required: bool,
+    pub(crate) declared_required: bool,
     pub(crate) has_default: bool,
     pub(crate) binding: bool,
     pub(crate) type_str: String,
@@ -1408,7 +1409,8 @@ fn derive_params(
         let has_default = schema
             .as_object()
             .is_some_and(|object| object.contains_key("default"));
-        let required = required_names.contains(&name.as_str()) && !has_default;
+        let declared_required = required_names.contains(&name.as_str());
+        let required = declared_required && !has_default;
         let binding = bindings.iter().any(|binding| binding == name);
         let base_type = schema_type(schema, context);
         let type_str = if binding {
@@ -1425,6 +1427,7 @@ fn derive_params(
         props.push(ValidatedProp {
             name: name.clone(),
             required,
+            declared_required,
             has_default,
             binding,
             type_str,

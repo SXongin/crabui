@@ -929,10 +929,8 @@ impl Evaluator<'_> {
         };
         match present {
             None => {
-                if let Some(default) = prop_default(prop) {
-                    return PropResolution::Keep(default);
-                }
-                if prop.required {
+                let default = prop_default(prop);
+                if prop.declared_required {
                     let path = ctx.error_path.clone();
                     self.push_diagnostic(
                         ctx,
@@ -945,15 +943,19 @@ impl Evaluator<'_> {
                         .with_path(path)
                         .with_hint(hint),
                     );
+                    if let Some(default) = default {
+                        return PropResolution::Keep(default);
+                    }
                     return PropResolution::DropComponent;
+                }
+                if let Some(default) = default {
+                    return PropResolution::Keep(default);
                 }
                 PropResolution::Omit
             }
             Some(result) if is_null_node(&result.node) => {
-                if let Some(default) = prop_default(prop) {
-                    return PropResolution::Keep(default);
-                }
-                if prop.required {
+                let default = prop_default(prop);
+                if prop.declared_required {
                     let path = ctx.error_path.clone();
                     self.push_diagnostic(
                         ctx,
@@ -966,7 +968,13 @@ impl Evaluator<'_> {
                         .with_path(path)
                         .with_hint(hint),
                     );
+                    if let Some(default) = default {
+                        return PropResolution::Keep(default);
+                    }
                     return PropResolution::DropComponent;
+                }
+                if let Some(default) = default {
+                    return PropResolution::Keep(default);
                 }
                 PropResolution::Omit
             }
@@ -989,7 +997,7 @@ impl Evaluator<'_> {
                     );
                     if let Some(default) = prop_default(prop) {
                         PropResolution::Keep(default)
-                    } else if prop.required {
+                    } else if prop.declared_required {
                         PropResolution::DropComponent
                     } else {
                         PropResolution::Omit
@@ -1149,44 +1157,71 @@ fn literal_value(literal: &Literal) -> Value {
 }
 
 fn collect_expr_references(expr: &Expr, out: &mut Vec<String>) {
+    let mut bound = Vec::new();
+    collect_expr_references_scoped(expr, &mut bound, out);
+}
+
+fn collect_expr_references_scoped(expr: &Expr, bound: &mut Vec<String>, out: &mut Vec<String>) {
     match expr {
-        Expr::Reference { name, .. } => out.push(name.clone()),
+        Expr::Reference { name, .. } => {
+            if !bound.contains(name) {
+                out.push(name.clone());
+            }
+        }
         Expr::Array(items) => {
             for item in items {
-                collect_expr_references(item, out);
+                collect_expr_references_scoped(item, bound, out);
             }
         }
         Expr::Object(entries) => {
             for (_, value) in entries {
-                collect_expr_references(value, out);
+                collect_expr_references_scoped(value, bound, out);
+            }
+        }
+        Expr::Call {
+            target: CallTarget::Function(function),
+            args,
+            ..
+        } if function == "Each" && args.len() >= 3 => {
+            collect_expr_references_scoped(&args[0], bound, out);
+            let variable = each_var_name(&args[1]);
+            if let Some(variable) = variable {
+                bound.push(variable);
+            }
+            collect_expr_references_scoped(&args[2], bound, out);
+            if each_var_name(&args[1]).is_some() {
+                bound.pop();
+            }
+            for argument in args.iter().skip(3) {
+                collect_expr_references_scoped(argument, bound, out);
             }
         }
         Expr::Call { args, .. } => {
             for argument in args {
-                collect_expr_references(argument, out);
+                collect_expr_references_scoped(argument, bound, out);
             }
         }
-        Expr::Binding { value, .. } => collect_expr_references(value, out),
-        Expr::Unary { expr, .. } => collect_expr_references(expr, out),
+        Expr::Binding { value, .. } => collect_expr_references_scoped(value, bound, out),
+        Expr::Unary { expr, .. } => collect_expr_references_scoped(expr, bound, out),
         Expr::Binary { left, right, .. } => {
-            collect_expr_references(left, out);
-            collect_expr_references(right, out);
+            collect_expr_references_scoped(left, bound, out);
+            collect_expr_references_scoped(right, bound, out);
         }
         Expr::Ternary {
             condition,
             then_branch,
             else_branch,
         } => {
-            collect_expr_references(condition, out);
-            collect_expr_references(then_branch, out);
-            collect_expr_references(else_branch, out);
+            collect_expr_references_scoped(condition, bound, out);
+            collect_expr_references_scoped(then_branch, bound, out);
+            collect_expr_references_scoped(else_branch, bound, out);
         }
-        Expr::Member { object, .. } => collect_expr_references(object, out),
+        Expr::Member { object, .. } => collect_expr_references_scoped(object, bound, out),
         Expr::Index { object, index } => {
-            collect_expr_references(object, out);
-            collect_expr_references(index, out);
+            collect_expr_references_scoped(object, bound, out);
+            collect_expr_references_scoped(index, bound, out);
         }
-        Expr::Group(inner) => collect_expr_references(inner, out),
+        Expr::Group(inner) => collect_expr_references_scoped(inner, bound, out),
         Expr::Literal(_) => {}
     }
 }
