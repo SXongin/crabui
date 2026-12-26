@@ -1,9 +1,9 @@
-//! Minimal library-aware analysis and evaluation for the parser tracer bullet.
+//! Library-aware program analysis, component validation, and evaluation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::library::ValidatedLibrary;
+use crate::library::{ValidatedComponent, ValidatedLibrary, ValidatedProp};
 use crate::value::{Object, Value};
 
 use super::builtins;
@@ -12,6 +12,7 @@ use super::evaluated::{
 };
 use super::ops;
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
+use super::validate::{available_components_hint, prop_default, schema_matches, signature_hint};
 use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit};
 
 pub(super) struct Evaluation {
@@ -43,7 +44,6 @@ pub(super) fn analyze(
         unresolved_set: HashSet::new(),
         active: Vec::new(),
         active_set: HashSet::new(),
-        current_statements: Vec::new(),
         diagnostics: Vec::new(),
         max_traversal_depth: max_nesting_depth,
         eval_depth: 0,
@@ -56,11 +56,13 @@ pub(super) fn analyze(
 
     evaluator.collect_static_unresolved();
 
-    for ast in asts {
+    for (index, ast) in asts.iter().enumerate() {
+        if evaluator.last.get(ast.name.as_str()) != Some(&index) {
+            continue;
+        }
         if ast.kind == StatementKind::State {
-            evaluator.enter_statement(&ast.name);
-            let result = evaluator.eval_expr(&ast.expr, None);
-            evaluator.leave_statement();
+            let ctx = EvalContext::for_statement(&ast.name, index, None);
+            let result = evaluator.eval_expr(&ast.expr, &ctx);
             if evaluator.step_exceeded {
                 break;
             }
@@ -101,16 +103,27 @@ pub(super) fn analyze(
         if evaluator.step_exceeded {
             return eval_step_failure(max_eval_steps);
         }
-        if let Node::Component(_) = result.node {
+        if matches!(result.node, Node::Component(_)) && !result.absent {
             tree = EvaluatedTree::new(Some(result.node));
             if fallback {
-                evaluator.diagnostics.push(no_root_diagnostic(true));
+                evaluator
+                    .diagnostics
+                    .push(no_root_diagnostic(true, DiagnosticSource::Parser));
             }
         } else {
-            evaluator.diagnostics.push(no_root_diagnostic(false));
+            let source = if entry_name == "root" {
+                DiagnosticSource::Runtime
+            } else {
+                DiagnosticSource::Parser
+            };
+            evaluator
+                .diagnostics
+                .push(no_root_diagnostic(false, source));
         }
     } else {
-        evaluator.diagnostics.push(no_root_diagnostic(false));
+        evaluator
+            .diagnostics
+            .push(no_root_diagnostic(false, DiagnosticSource::Parser));
     }
 
     let orphans = if let Some(entry_name) = &entry {
@@ -119,19 +132,38 @@ pub(super) fn analyze(
         Vec::new()
     };
 
+    let mut diagnostics = std::mem::take(&mut evaluator.diagnostics);
+    let last = &evaluator.last;
+    diagnostics.sort_by(|left, right| {
+        let left_index = left
+            .statement_id()
+            .and_then(|id| last.get(id))
+            .copied()
+            .unwrap_or(usize::MAX);
+        let right_index = right
+            .statement_id()
+            .and_then(|id| last.get(id))
+            .copied()
+            .unwrap_or(usize::MAX);
+        left_index
+            .cmp(&right_index)
+            .then_with(|| left.path().unwrap_or("").cmp(right.path().unwrap_or("")))
+            .then_with(|| left.code().cmp(right.code()))
+    });
+
     Evaluation {
         entry,
         unresolved: evaluator.unresolved,
         orphans,
         tree,
         state_defaults: evaluator.state,
-        diagnostics: evaluator.diagnostics,
+        diagnostics,
     }
 }
 
-fn no_root_diagnostic(non_fatal: bool) -> Diagnostic {
+fn no_root_diagnostic(non_fatal: bool, source: DiagnosticSource) -> Diagnostic {
     let diagnostic = Diagnostic::new(
-        DiagnosticSource::Parser,
+        source,
         codes::NO_ROOT,
         if non_fatal {
             "no root statement; using the fallback root component"
@@ -163,6 +195,76 @@ struct EvalResult {
     absent: bool,
 }
 
+#[derive(Clone)]
+struct EvalContext {
+    statement_id: String,
+    statement_index: usize,
+    instance_path: Option<String>,
+    error_path: String,
+}
+
+impl EvalContext {
+    fn for_statement(name: &str, index: usize, instance_path: Option<String>) -> Self {
+        Self {
+            statement_id: name.to_owned(),
+            statement_index: index,
+            instance_path: instance_path.or_else(|| Some(name.to_owned())),
+            error_path: String::new(),
+        }
+    }
+
+    fn with_prop(&self, prop: &str) -> Self {
+        let mut error_path = self.error_path.clone();
+        error_path.push('/');
+        error_path.push_str(&escape_pointer_segment(prop));
+        let instance_path = self
+            .instance_path
+            .as_ref()
+            .map(|base| format!("{base}.{prop}"));
+        Self {
+            statement_id: self.statement_id.clone(),
+            statement_index: self.statement_index,
+            instance_path,
+            error_path,
+        }
+    }
+
+    fn with_array_element(&self, index: usize) -> Self {
+        let mut error_path = self.error_path.clone();
+        error_path.push('/');
+        error_path.push_str(&index.to_string());
+        let instance_path = self
+            .instance_path
+            .as_ref()
+            .map(|base| format!("{base}[{index}]"));
+        Self {
+            statement_id: self.statement_id.clone(),
+            statement_index: self.statement_index,
+            instance_path,
+            error_path,
+        }
+    }
+
+    fn for_referenced_statement(&self, name: &str, index: usize) -> Self {
+        Self {
+            statement_id: name.to_owned(),
+            statement_index: index,
+            instance_path: self.instance_path.clone(),
+            error_path: String::new(),
+        }
+    }
+}
+
+fn escape_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+enum PropResolution {
+    Keep(Node),
+    Omit,
+    DropComponent,
+}
+
 fn eval_step_failure(limit: usize) -> Evaluation {
     Evaluation {
         entry: None,
@@ -187,7 +289,6 @@ struct Evaluator<'a> {
     unresolved_set: HashSet<String>,
     active: Vec<String>,
     active_set: HashSet<String>,
-    current_statements: Vec<String>,
     diagnostics: Vec<Diagnostic>,
     max_traversal_depth: usize,
     eval_depth: usize,
@@ -207,7 +308,10 @@ impl Evaluator<'_> {
 
     fn collect_static_unresolved(&mut self) {
         let mut references = Vec::new();
-        for ast in self.asts {
+        for (index, ast) in self.asts.iter().enumerate() {
+            if self.last.get(ast.name.as_str()) != Some(&index) {
+                continue;
+            }
             collect_expr_references(&ast.expr, &mut references);
         }
         for name in references {
@@ -220,6 +324,15 @@ impl Evaluator<'_> {
         }
     }
 
+    fn push_diagnostic(&mut self, ctx: &EvalContext, diagnostic: Diagnostic) {
+        let diagnostic = if diagnostic.statement_id().is_some() {
+            diagnostic
+        } else {
+            diagnostic.with_statement_id(ctx.statement_id.clone())
+        };
+        self.diagnostics.push(diagnostic);
+    }
+
     fn eval_entry(&mut self, entry: &str) -> EvalResult {
         let Some(&index) = self.last.get(entry) else {
             self.push_unresolved(entry);
@@ -230,10 +343,9 @@ impl Evaluator<'_> {
             };
         };
         let expr = self.asts[index].expr.clone();
+        let ctx = EvalContext::for_statement(entry, index, Some(entry.to_owned()));
         self.push_active(entry);
-        self.enter_statement(entry);
-        let result = self.eval_expr(&expr, Some(entry));
-        self.leave_statement();
+        let result = self.eval_expr(&expr, &ctx);
         self.pop_active(entry);
         result
     }
@@ -248,22 +360,7 @@ impl Evaluator<'_> {
         self.active_set.remove(name);
     }
 
-    fn enter_statement(&mut self, name: &str) {
-        self.current_statements.push(name.to_owned());
-    }
-
-    fn leave_statement(&mut self) {
-        self.current_statements.pop();
-    }
-
-    fn current_statement_id(&self) -> String {
-        self.current_statements
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "?".to_owned())
-    }
-
-    fn eval_statement_reference(&mut self, name: &str, path: Option<&str>) -> EvalResult {
+    fn eval_statement_reference(&mut self, name: &str, ctx: &EvalContext) -> EvalResult {
         if let Some(&index) = self.last.get(name) {
             if self.asts[index].kind == StatementKind::Query
                 || self.asts[index].kind == StatementKind::Mutation
@@ -283,12 +380,11 @@ impl Evaluator<'_> {
                 };
             }
             let expr = self.asts[index].expr.clone();
+            let ref_ctx = ctx.for_referenced_statement(name, index);
             self.push_active(name);
-            self.enter_statement(name);
             let saved_bindings = std::mem::take(&mut self.loop_bindings);
-            let result = self.eval_expr(&expr, path.or(Some(name)));
+            let result = self.eval_expr(&expr, &ref_ctx);
             self.loop_bindings = saved_bindings;
-            self.leave_statement();
             self.pop_active(name);
             result
         } else {
@@ -340,7 +436,7 @@ impl Evaluator<'_> {
         true
     }
 
-    fn eval_expr(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+    fn eval_expr(&mut self, expr: &Expr, ctx: &EvalContext) -> EvalResult {
         if !self.charge_step() {
             return EvalResult {
                 node: ops::null_value(),
@@ -349,11 +445,7 @@ impl Evaluator<'_> {
             };
         }
         if self.eval_depth >= HARD_EVAL_DEPTH_CEILING {
-            let statement_id = self
-                .active
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "?".to_owned());
+            let statement_id = ctx.statement_id.clone();
             self.report_limit(
                 &statement_id,
                 "evaluation",
@@ -368,12 +460,12 @@ impl Evaluator<'_> {
             };
         }
         self.eval_depth += 1;
-        let result = self.eval_expr_inner(expr, path);
+        let result = self.eval_expr_inner(expr, ctx);
         self.eval_depth -= 1;
         result
     }
 
-    fn eval_expr_inner(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+    fn eval_expr_inner(&mut self, expr: &Expr, ctx: &EvalContext) -> EvalResult {
         match expr {
             Expr::Literal(literal) => EvalResult {
                 node: Node::Value(literal_value(literal)),
@@ -406,7 +498,7 @@ impl Evaluator<'_> {
                         absent: false,
                     }
                 } else {
-                    self.eval_statement_reference(name, path)
+                    self.eval_statement_reference(name, ctx)
                 }
             }
             Expr::Binding { name, value } => {
@@ -418,7 +510,7 @@ impl Evaluator<'_> {
                 }
             }
             Expr::Array(items) => {
-                let nodes = self.eval_array(items, path);
+                let nodes = self.eval_array(items, ctx);
                 EvalResult {
                     node: Node::Array(nodes),
                     unresolved: false,
@@ -428,7 +520,7 @@ impl Evaluator<'_> {
             Expr::Object(entries) => {
                 let mut converted = Vec::with_capacity(entries.len());
                 for (key, value) in entries {
-                    let result = self.eval_expr(value, None);
+                    let result = self.eval_expr(value, ctx);
                     converted.push((key.clone(), result.node));
                 }
                 let node = if converted
@@ -449,10 +541,10 @@ impl Evaluator<'_> {
                     absent: false,
                 }
             }
-            Expr::Call { target, args, .. } => self.eval_call(target, args, path),
-            Expr::Group(inner) => self.eval_expr(inner, path),
+            Expr::Call { target, args, .. } => self.eval_call(target, args, ctx),
+            Expr::Group(inner) => self.eval_expr(inner, ctx),
             Expr::Unary { op, expr } => {
-                let inner = self.eval_expr(expr, path);
+                let inner = self.eval_expr(expr, ctx);
                 let node = match op {
                     UnaryOp::Not => Node::Value(Value::Bool(!ops::is_truthy(&inner.node))),
                     UnaryOp::Negate => ops::negate(&inner.node),
@@ -467,21 +559,21 @@ impl Evaluator<'_> {
                 op, left, right, ..
             } => {
                 if *op == BinaryOp::Or {
-                    let left_result = self.eval_expr(left, path);
+                    let left_result = self.eval_expr(left, ctx);
                     if ops::is_truthy(&left_result.node) {
                         return left_result;
                     }
-                    return self.eval_expr(right, path);
+                    return self.eval_expr(right, ctx);
                 }
                 if *op == BinaryOp::And {
-                    let left_result = self.eval_expr(left, path);
+                    let left_result = self.eval_expr(left, ctx);
                     if !ops::is_truthy(&left_result.node) {
                         return left_result;
                     }
-                    return self.eval_expr(right, path);
+                    return self.eval_expr(right, ctx);
                 }
-                let left_result = self.eval_expr(left, path);
-                let right_result = self.eval_expr(right, path);
+                let left_result = self.eval_expr(left, ctx);
+                let right_result = self.eval_expr(right, ctx);
                 let node = match op {
                     BinaryOp::Or | BinaryOp::And => unreachable!(),
                     BinaryOp::Equal => Node::Value(Value::Bool(ops::loose_equal(
@@ -525,15 +617,15 @@ impl Evaluator<'_> {
                 then_branch,
                 else_branch,
             } => {
-                let condition_result = self.eval_expr(condition, path);
+                let condition_result = self.eval_expr(condition, ctx);
                 if ops::is_truthy(&condition_result.node) {
-                    self.eval_expr(then_branch, path)
+                    self.eval_expr(then_branch, ctx)
                 } else {
-                    self.eval_expr(else_branch, path)
+                    self.eval_expr(else_branch, ctx)
                 }
             }
             Expr::Member { object, field } => {
-                let result = self.eval_expr(object, path);
+                let result = self.eval_expr(object, ctx);
                 EvalResult {
                     node: ops::member(&result.node, field),
                     unresolved: result.unresolved,
@@ -541,8 +633,8 @@ impl Evaluator<'_> {
                 }
             }
             Expr::Index { object, index } => {
-                let object_result = self.eval_expr(object, path);
-                let index_result = self.eval_expr(index, path);
+                let object_result = self.eval_expr(object, ctx);
+                let index_result = self.eval_expr(index, ctx);
                 EvalResult {
                     node: ops::index(&object_result.node, &index_result.node),
                     unresolved: object_result.unresolved || index_result.unresolved,
@@ -552,11 +644,11 @@ impl Evaluator<'_> {
         }
     }
 
-    fn eval_array(&mut self, items: &[Expr], path: Option<&str>) -> Vec<Node> {
+    fn eval_array(&mut self, items: &[Expr], ctx: &EvalContext) -> Vec<Node> {
         let mut nodes = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
-            let element_path = path.map(|base| format!("{base}[{index}]"));
-            let result = self.eval_value_position(item, element_path.as_deref());
+            let element_ctx = ctx.with_array_element(index);
+            let result = self.eval_value_position(item, &element_ctx);
             if result.unresolved || result.absent {
                 continue;
             }
@@ -565,7 +657,7 @@ impl Evaluator<'_> {
         nodes
     }
 
-    fn eval_value_position(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+    fn eval_value_position(&mut self, expr: &Expr, ctx: &EvalContext) -> EvalResult {
         let mut inner = expr;
         while let Expr::Group(grouped) = inner {
             inner = grouped;
@@ -576,14 +668,13 @@ impl Evaluator<'_> {
         } = inner
         {
             if name == "Query" || name == "Mutation" {
-                let statement_id = self.current_statement_id();
-                self.diagnostics.push(
+                self.push_diagnostic(
+                    ctx,
                     Diagnostic::new(
                         DiagnosticSource::Parser,
                         codes::INLINE_RESERVED,
                         format!("{name} is only valid as the whole right side of a statement"),
-                    )
-                    .with_statement_id(statement_id),
+                    ),
                 );
                 return EvalResult {
                     node: Node::Value(Value::Null),
@@ -592,19 +683,19 @@ impl Evaluator<'_> {
                 };
             }
         }
-        self.eval_expr(expr, path)
+        self.eval_expr(expr, ctx)
     }
 
-    fn eval_call(&mut self, target: &CallTarget, args: &[Expr], path: Option<&str>) -> EvalResult {
+    fn eval_call(&mut self, target: &CallTarget, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         match target {
-            CallTarget::Function(name) => self.eval_function(name, args, path),
-            CallTarget::Component(name) => self.eval_component_call(name, args, path),
+            CallTarget::Function(name) => self.eval_function(name, args, ctx),
+            CallTarget::Component(name) => self.eval_component_call(name, args, ctx),
         }
     }
 
-    fn eval_function(&mut self, name: &str, args: &[Expr], path: Option<&str>) -> EvalResult {
+    fn eval_function(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         if name == "Each" {
-            return self.eval_each(args, path);
+            return self.eval_each(args, ctx);
         }
         if !builtins::is_builtin(name) {
             if is_action_name(name)
@@ -617,14 +708,13 @@ impl Evaluator<'_> {
                     absent: false,
                 };
             }
-            let statement_id = self.current_statement_id();
-            self.diagnostics.push(
+            self.push_diagnostic(
+                ctx,
                 Diagnostic::new(
                     DiagnosticSource::Parser,
                     codes::UNKNOWN_FUNCTION,
                     format!("Unknown function @{name}"),
                 )
-                .with_statement_id(statement_id)
                 .with_hint(self.available_function_names_hint()),
             );
             return EvalResult {
@@ -636,7 +726,7 @@ impl Evaluator<'_> {
         let mut evaluated = Vec::with_capacity(args.len());
         let mut unresolved = false;
         for argument in args {
-            let result = self.eval_expr(argument, path);
+            let result = self.eval_expr(argument, ctx);
             unresolved |= result.unresolved;
             evaluated.push(result.node);
         }
@@ -658,7 +748,7 @@ impl Evaluator<'_> {
         }
     }
 
-    fn eval_each(&mut self, args: &[Expr], path: Option<&str>) -> EvalResult {
+    fn eval_each(&mut self, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         if args.len() < 3 {
             return EvalResult {
                 node: Node::Array(Vec::new()),
@@ -666,7 +756,7 @@ impl Evaluator<'_> {
                 absent: false,
             };
         }
-        let array_result = self.eval_expr(&args[0], path);
+        let array_result = self.eval_expr(&args[0], ctx);
         let unresolved = array_result.unresolved;
         let Some(items) = ops::array_items(&array_result.node) else {
             return EvalResult {
@@ -688,14 +778,14 @@ impl Evaluator<'_> {
             if !self.charge_step() {
                 break;
             }
-            let element_path = path.map(|base| format!("{base}[{index}]"));
+            let element_ctx = ctx.with_array_element(index);
             self.loop_bindings.push((var_name.clone(), item));
-            let result = self.eval_expr(template, element_path.as_deref());
+            let result = self.eval_expr(template, &element_ctx);
             self.loop_bindings.pop();
             if self.step_exceeded {
                 break;
             }
-            if result.unresolved {
+            if result.unresolved || result.absent {
                 continue;
             }
             output.push(result.node);
@@ -732,7 +822,7 @@ impl Evaluator<'_> {
         format!("Available functions: {}", names.join(", "))
     }
 
-    fn eval_component_call(&mut self, name: &str, args: &[Expr], path: Option<&str>) -> EvalResult {
+    fn eval_component_call(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         if name == "Query" || name == "Mutation" || name == "Action" {
             return EvalResult {
                 node: Node::Value(Value::Null),
@@ -741,36 +831,170 @@ impl Evaluator<'_> {
             };
         }
         let Some(component) = self.library.component(name).cloned() else {
+            self.push_diagnostic(
+                ctx,
+                Diagnostic::new(
+                    DiagnosticSource::Parser,
+                    codes::UNKNOWN_COMPONENT,
+                    format!("Unknown component {name}"),
+                )
+                .with_component(name)
+                .with_hint(available_components_hint(self.library)),
+            );
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: false,
-                absent: false,
+                absent: true,
             };
         };
-        let instance_path = path.unwrap_or(component.name.as_str());
-        let instance_path = InstancePath::from_string(instance_path.to_owned());
+        let hint = signature_hint(&component.name, &component.props);
+        let instance_path_text = ctx
+            .instance_path
+            .clone()
+            .unwrap_or_else(|| component.name.clone());
+        let instance_path = InstancePath::from_string(instance_path_text);
         let mut props = Vec::new();
+        let mut drop_component = false;
         for (index, prop_schema) in component.props.iter().enumerate() {
-            let Some(argument) = args.get(index) else {
-                break;
-            };
-            let prop_base = format!("{}.{}", instance_path.as_str(), prop_schema.name);
-            let value = if prop_schema.binding {
-                if let Some(binding) = binding_target(argument) {
-                    Node::Binding(Binding::new(binding))
-                } else {
-                    self.eval_value_position(argument, Some(&prop_base)).node
+            let prop_ctx = ctx.with_prop(&prop_schema.name);
+            let evaluated = match args.get(index) {
+                None => None,
+                Some(argument) => {
+                    if prop_schema.binding {
+                        binding_target(argument)
+                            .map(|binding| EvalResult {
+                                node: Node::Binding(Binding::new(binding)),
+                                unresolved: false,
+                                absent: false,
+                            })
+                            .or_else(|| Some(self.eval_value_position(argument, &prop_ctx)))
+                    } else {
+                        Some(self.eval_value_position(argument, &prop_ctx))
+                    }
                 }
-            } else {
-                self.eval_value_position(argument, Some(&prop_base)).node
             };
-            props.push(EvaluatedProp::new(prop_schema.name.clone(), value));
+            if self.step_exceeded {
+                return EvalResult {
+                    node: ops::null_value(),
+                    unresolved: true,
+                    absent: false,
+                };
+            }
+            match self.resolve_prop(&component, prop_schema, &hint, evaluated, &prop_ctx) {
+                PropResolution::Keep(node) => {
+                    props.push(EvaluatedProp::new(prop_schema.name.clone(), node));
+                }
+                PropResolution::Omit => {}
+                PropResolution::DropComponent => drop_component = true,
+            }
+        }
+        if args.len() > component.props.len() {
+            self.push_diagnostic(
+                ctx,
+                Diagnostic::new(
+                    DiagnosticSource::Parser,
+                    codes::EXCESS_ARGS,
+                    format!("too many arguments for {}", component.name),
+                )
+                .with_component(component.name.clone())
+                .with_hint(hint),
+            );
+        }
+        if drop_component {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: false,
+                absent: true,
+            };
         }
         let instance = ComponentInstance::new(instance_path, component.name.clone(), props);
         EvalResult {
             node: Node::Component(instance),
             unresolved: false,
             absent: false,
+        }
+    }
+
+    fn resolve_prop(
+        &mut self,
+        component: &ValidatedComponent,
+        prop: &ValidatedProp,
+        hint: &str,
+        evaluated: Option<EvalResult>,
+        ctx: &EvalContext,
+    ) -> PropResolution {
+        let present = match evaluated {
+            Some(result) if result.absent => None,
+            other => other,
+        };
+        match present {
+            None => {
+                if let Some(default) = prop_default(prop) {
+                    return PropResolution::Keep(default);
+                }
+                if prop.required {
+                    let path = ctx.error_path.clone();
+                    self.push_diagnostic(
+                        ctx,
+                        Diagnostic::new(
+                            DiagnosticSource::Parser,
+                            codes::MISSING_REQUIRED,
+                            format!("missing required field \"{path}\""),
+                        )
+                        .with_component(component.name.clone())
+                        .with_path(path)
+                        .with_hint(hint),
+                    );
+                    return PropResolution::DropComponent;
+                }
+                PropResolution::Omit
+            }
+            Some(result) if is_null_node(&result.node) => {
+                if let Some(default) = prop_default(prop) {
+                    return PropResolution::Keep(default);
+                }
+                if prop.required {
+                    let path = ctx.error_path.clone();
+                    self.push_diagnostic(
+                        ctx,
+                        Diagnostic::new(
+                            DiagnosticSource::Parser,
+                            codes::NULL_REQUIRED,
+                            format!("required field \"{path}\" is null"),
+                        )
+                        .with_component(component.name.clone())
+                        .with_path(path)
+                        .with_hint(hint),
+                    );
+                    return PropResolution::DropComponent;
+                }
+                PropResolution::Omit
+            }
+            Some(result) => {
+                if schema_matches(self.library, &prop.schema, &result.node) {
+                    PropResolution::Keep(result.node)
+                } else {
+                    let path = ctx.error_path.clone();
+                    self.push_diagnostic(
+                        ctx,
+                        Diagnostic::new(
+                            DiagnosticSource::Parser,
+                            codes::TYPE_MISMATCH,
+                            format!("field \"{path}\" does not match schema"),
+                        )
+                        .with_component(component.name.clone())
+                        .with_path(path)
+                        .with_hint(hint),
+                    );
+                    if let Some(default) = prop_default(prop) {
+                        PropResolution::Keep(default)
+                    } else if prop.required {
+                        PropResolution::DropComponent
+                    } else {
+                        PropResolution::Omit
+                    }
+                }
+            }
         }
     }
 
@@ -783,7 +1007,10 @@ impl Evaluator<'_> {
             queue.push_back(entry_name);
         }
 
-        for ast in self.asts {
+        for (index, ast) in self.asts.iter().enumerate() {
+            if self.last.get(ast.name.as_str()) != Some(&index) {
+                continue;
+            }
             if ast.kind == StatementKind::Query || ast.kind == StatementKind::Mutation {
                 let mut references = Vec::new();
                 collect_expr_references(&ast.expr, &mut references);
@@ -835,6 +1062,10 @@ impl Evaluator<'_> {
         }
         orphans
     }
+}
+
+fn is_null_node(node: &Node) -> bool {
+    matches!(node, Node::Value(Value::Null))
 }
 
 fn is_action_name(name: &str) -> bool {
