@@ -1,0 +1,269 @@
+//! Strict OpenUI 1.0 conformance harness skeleton and expected-result checks.
+
+#[allow(dead_code)]
+mod common;
+
+use common::compare_expected_result;
+use serde_json::{Value, json};
+
+fn expected_base() -> Value {
+    json!({
+        "root": {
+            "type": "Stack",
+            "props": {"children": [{"type": "Text", "props": {"text": "A"}}]}
+        },
+        "errors": [],
+        "unresolved": [],
+        "orphans": [],
+        "incomplete": false
+    })
+}
+
+#[test]
+fn expected_comparison_accepts_matching_result_and_all_optional_fields() {
+    let mut expected = expected_base();
+    expected["errors"] = json!([
+        {"code": "no-root"},
+        {"code": "unknown-component", "statementId": "chart"}
+    ]);
+    expected["unresolved"] = json!(["main", "footer"]);
+    expected["orphans"] = json!(["other"]);
+    expected["state"] = json!({"$n": 5, "$title": "A"});
+    expected["statements"] = json!(["root", "a"]);
+    expected["errorObjects"] = json!([
+        {
+            "source": "parser",
+            "code": "missing-required",
+            "statementId": "chart",
+            "component": "Metric",
+            "path": "/value"
+        }
+    ]);
+
+    let mut actual = expected.clone();
+    // Errors are a multiset, an expected entry without statementId matches
+    // any statement id, and unresolved/orphans are sets.
+    actual["errors"] = json!([
+        {"code": "unknown-component", "statementId": "chart"},
+        {"code": "no-root", "statementId": "body"}
+    ]);
+    actual["unresolved"] = json!(["footer", "main", "main"]);
+    actual["orphans"] = json!(["other", "other"]);
+    // Error objects only compare their listed structural fields.
+    actual["errorObjects"] = json!([
+        {
+            "source": "parser",
+            "code": "missing-required",
+            "statementId": "chart",
+            "component": "Metric",
+            "path": "/value",
+            "message": "Metric is missing required prop value",
+            "hint": "pass value",
+            "severity": "warning"
+        }
+    ]);
+
+    assert_eq!(
+        compare_expected_result(&expected, &actual),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn expected_comparison_enforces_errors_as_multisets_with_wildcard_statement_ids() {
+    let expected = json!({
+        "errors": [
+            {"code": "missing-required"},
+            {"code": "missing-required", "statementId": "chart"}
+        ]
+    });
+    let actual = json!({
+        "errors": [
+            {"code": "missing-required", "statementId": "other"},
+            {"code": "missing-required", "statementId": "chart"}
+        ]
+    });
+    let mut base = expected_base();
+    base["errors"] = expected["errors"].clone();
+    let mut actual_result = expected_base();
+    actual_result["errors"] = actual["errors"].clone();
+    assert_eq!(
+        compare_expected_result(&base, &actual_result),
+        Vec::<String>::new(),
+        "exact statementId claims first and wildcard matches any remaining error"
+    );
+
+    let mut exact_expected = expected_base();
+    exact_expected["errors"] = json!([
+        {"code": "missing-required", "statementId": "chart"}
+    ]);
+    let mut wrong_id = expected_base();
+    wrong_id["errors"] = json!([
+        {"code": "missing-required", "statementId": "alert"}
+    ]);
+    let mismatches = compare_expected_result(&exact_expected, &wrong_id);
+    assert!(
+        mismatches.iter().any(|line| line.contains("errors:")),
+        "exact statementId must not match a different statement: {mismatches:?}"
+    );
+
+    let mut duplicate_expected = expected_base();
+    duplicate_expected["errors"] = json!([
+        {"code": "unknown-component"},
+        {"code": "unknown-component"}
+    ]);
+    let mut one_actual = expected_base();
+    one_actual["errors"] = json!([{"code": "unknown-component", "statementId": "chart"}]);
+    let mismatches = compare_expected_result(&duplicate_expected, &one_actual);
+    assert!(
+        mismatches.iter().any(|line| line.contains("errors:")),
+        "errors are a multiset and must not reuse an actual entry: {mismatches:?}"
+    );
+
+    let mut extra_actual = expected_base();
+    extra_actual["errors"] = json!([
+        {"code": "unknown-component", "statementId": "chart"},
+        {"code": "no-root"}
+    ]);
+    let mismatches = compare_expected_result(&duplicate_expected, &extra_actual);
+    assert!(
+        mismatches.iter().any(|line| line.contains("errors:")),
+        "extra actual errors must be reported: {mismatches:?}"
+    );
+}
+
+#[test]
+fn expected_comparison_compares_exact_root_state_statements_and_incomplete() {
+    let expected = expected_base();
+    let mut actual = expected.clone();
+    actual["root"]["type"] = json!("Card");
+    assert!(
+        compare_expected_result(&expected, &actual)
+            .iter()
+            .any(|line| line.starts_with("root:"))
+    );
+
+    let mut actual = expected.clone();
+    actual["incomplete"] = json!(true);
+    assert!(
+        compare_expected_result(&expected, &actual)
+            .iter()
+            .any(|line| line.starts_with("incomplete:"))
+    );
+
+    let mut with_optional = expected.clone();
+    with_optional["state"] = json!({"$n": 1});
+    let mut actual = expected.clone();
+    actual["state"] = json!({"$n": 2});
+    assert!(
+        compare_expected_result(&with_optional, &actual)
+            .iter()
+            .any(|line| line.starts_with("state:"))
+    );
+    // Optional keys in expected are compared only when present in expected.
+    let mut actual = expected.clone();
+    actual["state"] = json!({"$ignored": true});
+    assert_eq!(
+        compare_expected_result(&expected, &actual),
+        Vec::<String>::new()
+    );
+
+    let mut with_statements = expected.clone();
+    with_statements["statements"] = json!(["root", "a"]);
+    let mut actual = expected.clone();
+    actual["statements"] = json!(["a", "root"]);
+    assert!(
+        compare_expected_result(&with_statements, &actual)
+            .iter()
+            .any(|line| line.starts_with("statements:"))
+    );
+}
+
+#[test]
+fn expected_comparison_compares_unresolved_and_orphans_as_sets() {
+    let mut expected = expected_base();
+    expected["unresolved"] = json!(["a", "b"]);
+    expected["orphans"] = json!(["c"]);
+    let mut actual = expected.clone();
+    actual["unresolved"] = json!(["b", "a", "a"]);
+    actual["orphans"] = json!(["c", "c"]);
+    assert_eq!(
+        compare_expected_result(&expected, &actual),
+        Vec::<String>::new()
+    );
+
+    actual["unresolved"] = json!(["a", "c"]);
+    assert!(
+        compare_expected_result(&expected, &actual)
+            .iter()
+            .any(|line| line.starts_with("unresolved:"))
+    );
+
+    actual["unresolved"] = json!(["a", "b"]);
+    actual["orphans"] = json!([]);
+    assert!(
+        compare_expected_result(&expected, &actual)
+            .iter()
+            .any(|line| line.starts_with("orphans:"))
+    );
+}
+
+#[test]
+fn expected_comparison_checks_error_objects_on_listed_structural_fields() {
+    let mut expected = expected_base();
+    expected["errorObjects"] = json!([
+        {
+            "source": "parser",
+            "code": "missing-required",
+            "statementId": "chart",
+            "component": "Metric",
+            "path": "/value"
+        }
+    ]);
+    let mut actual = expected.clone();
+    actual["errorObjects"] = json!([
+        {
+            "source": "parser",
+            "code": "missing-required",
+            "statementId": "chart",
+            "component": "Metric",
+            "path": "/value",
+            "message": "ignored",
+            "hint": "ignored"
+        }
+    ]);
+    assert_eq!(
+        compare_expected_result(&expected, &actual),
+        Vec::<String>::new()
+    );
+
+    actual["errorObjects"][0]["path"] = json!("/other");
+    let mismatches = compare_expected_result(&expected, &actual);
+    assert!(
+        mismatches
+            .iter()
+            .any(|line| line.starts_with("errorObjects:")),
+        "structural field mismatch must be reported: {mismatches:?}"
+    );
+
+    let mut subset_expected = expected_base();
+    subset_expected["errorObjects"] = json!([
+        {"source": "parser", "code": "missing-required"}
+    ]);
+    let mut subset_actual = expected.clone();
+    subset_actual["errorObjects"] = json!([
+        {
+            "source": "parser",
+            "code": "missing-required",
+            "statementId": "other",
+            "component": "Tag",
+            "path": "/different",
+            "message": "ignored"
+        }
+    ]);
+    assert_eq!(
+        compare_expected_result(&subset_expected, &subset_actual),
+        Vec::<String>::new(),
+        "only the structural keys listed in expected are compared"
+    );
+}
