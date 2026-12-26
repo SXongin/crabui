@@ -1,0 +1,560 @@
+//! Minimal library-aware analysis and evaluation for the parser tracer bullet.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
+use crate::library::ValidatedLibrary;
+use crate::value::{Object, Value};
+
+use super::StatementKind;
+use super::evaluated::{
+    Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
+};
+use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
+
+pub(super) struct Evaluation {
+    pub(super) entry: Option<String>,
+    pub(super) unresolved: Vec<String>,
+    pub(super) orphans: Vec<String>,
+    pub(super) tree: EvaluatedTree,
+    pub(super) state_defaults: Object,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
+
+pub(super) fn analyze(asts: &[StatementAst], library: &ValidatedLibrary) -> Evaluation {
+    let mut last: HashMap<&str, usize> = HashMap::new();
+    for (index, ast) in asts.iter().enumerate() {
+        last.insert(ast.name.as_str(), index);
+    }
+
+    let mut evaluator = Evaluator {
+        asts,
+        last,
+        library,
+        state: Object::new(),
+        unresolved: Vec::new(),
+        unresolved_set: HashSet::new(),
+        active: Vec::new(),
+        active_set: HashSet::new(),
+        diagnostics: Vec::new(),
+    };
+
+    evaluator.collect_static_unresolved();
+
+    for ast in asts {
+        if ast.kind == StatementKind::State {
+            let result = evaluator.eval_expr(&ast.expr, None);
+            let value = result.node.to_plain_value().unwrap_or(Value::Null);
+            evaluator.state.insert(ast.name.clone(), value);
+        }
+    }
+
+    let mut fallback = false;
+    let entry = if evaluator.last.contains_key("root") {
+        Some("root".to_owned())
+    } else {
+        let root_component = library.root();
+        let found = asts.iter().enumerate().find_map(|(index, ast)| {
+            if ast.kind != StatementKind::Value {
+                return None;
+            }
+            if evaluator.last.get(ast.name.as_str()) != Some(&index) {
+                return None;
+            }
+            let root_component = root_component?;
+            if is_root_component_call(&ast.expr, root_component) {
+                Some(ast.name.clone())
+            } else {
+                None
+            }
+        });
+        fallback = found.is_some();
+        found
+    };
+
+    let mut tree = EvaluatedTree::new(None);
+    if let Some(entry_name) = &entry {
+        let result = evaluator.eval_entry(entry_name);
+        if let Node::Component(_) = result.node {
+            tree = EvaluatedTree::new(Some(result.node));
+            if fallback {
+                evaluator.diagnostics.push(no_root_diagnostic(true));
+            }
+        } else {
+            evaluator.diagnostics.push(no_root_diagnostic(false));
+        }
+    } else {
+        evaluator.diagnostics.push(no_root_diagnostic(false));
+    }
+
+    let orphans = if let Some(entry_name) = &entry {
+        evaluator.compute_orphans(entry_name)
+    } else {
+        Vec::new()
+    };
+
+    Evaluation {
+        entry,
+        unresolved: evaluator.unresolved,
+        orphans,
+        tree,
+        state_defaults: evaluator.state,
+        diagnostics: evaluator.diagnostics,
+    }
+}
+
+fn no_root_diagnostic(non_fatal: bool) -> Diagnostic {
+    let diagnostic = Diagnostic::new(
+        DiagnosticSource::Parser,
+        codes::NO_ROOT,
+        if non_fatal {
+            "no root statement; using the fallback root component"
+        } else {
+            "no renderable entry statement"
+        },
+    );
+    if non_fatal {
+        diagnostic.with_warning()
+    } else {
+        diagnostic
+    }
+}
+
+fn is_root_component_call(expr: &Expr, root_component: &str) -> bool {
+    match expr {
+        Expr::Call {
+            target: CallTarget::Component(name),
+            ..
+        } => name == root_component,
+        Expr::Group(inner) => is_root_component_call(inner, root_component),
+        _ => false,
+    }
+}
+
+struct EvalResult {
+    node: Node,
+    unresolved: bool,
+}
+
+struct Evaluator<'a> {
+    asts: &'a [StatementAst],
+    last: HashMap<&'a str, usize>,
+    library: &'a ValidatedLibrary,
+    state: Object,
+    unresolved: Vec<String>,
+    unresolved_set: HashSet<String>,
+    active: Vec<String>,
+    active_set: HashSet<String>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Evaluator<'_> {
+    fn push_unresolved(&mut self, name: &str) {
+        if self.unresolved_set.insert(name.to_owned()) {
+            self.unresolved.push(name.to_owned());
+        }
+    }
+
+    fn collect_static_unresolved(&mut self) {
+        let mut references = Vec::new();
+        for ast in self.asts {
+            collect_expr_references(&ast.expr, &mut references);
+        }
+        for name in references {
+            if name.starts_with('$') {
+                continue;
+            }
+            if !self.last.contains_key(name.as_str()) {
+                self.push_unresolved(&name);
+            }
+        }
+    }
+
+    fn eval_entry(&mut self, entry: &str) -> EvalResult {
+        let Some(&index) = self.last.get(entry) else {
+            self.push_unresolved(entry);
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: true,
+            };
+        };
+        let expr = self.asts[index].expr.clone();
+        self.push_active(entry);
+        let result = self.eval_expr(&expr, Some(entry));
+        self.pop_active(entry);
+        result
+    }
+
+    fn push_active(&mut self, name: &str) {
+        self.active.push(name.to_owned());
+        self.active_set.insert(name.to_owned());
+    }
+
+    fn pop_active(&mut self, name: &str) {
+        self.active.pop();
+        self.active_set.remove(name);
+    }
+
+    fn eval_statement_reference(&mut self, name: &str, path: Option<&str>) -> EvalResult {
+        if let Some(&index) = self.last.get(name) {
+            if self.asts[index].kind == StatementKind::Query
+                || self.asts[index].kind == StatementKind::Mutation
+            {
+                return EvalResult {
+                    node: Node::Value(Value::Null),
+                    unresolved: false,
+                };
+            }
+            let expr = self.asts[index].expr.clone();
+            self.push_active(name);
+            let result = self.eval_expr(&expr, path.or(Some(name)));
+            self.pop_active(name);
+            result
+        } else {
+            self.push_unresolved(name);
+            EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: true,
+            }
+        }
+    }
+
+    fn eval_expr(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+        match expr {
+            Expr::Literal(literal) => EvalResult {
+                node: Node::Value(literal_value(literal)),
+                unresolved: false,
+            },
+            Expr::Reference { name, .. } => {
+                if let Some(state_name) = name.strip_prefix('$') {
+                    let key = format!("${state_name}");
+                    if !self.state.contains_key(&key) {
+                        self.state.insert(key.clone(), Value::Null);
+                    }
+                    let value = self.state.get(&key).cloned().unwrap_or(Value::Null);
+                    EvalResult {
+                        node: Node::Value(value),
+                        unresolved: false,
+                    }
+                } else if self.active_set.contains(name) {
+                    self.push_unresolved(name);
+                    EvalResult {
+                        node: Node::Value(Value::Null),
+                        unresolved: true,
+                    }
+                } else {
+                    self.eval_statement_reference(name, path)
+                }
+            }
+            Expr::Binding { name, value } => {
+                let _ = value;
+                EvalResult {
+                    node: Node::Binding(Binding::new(name.clone())),
+                    unresolved: false,
+                }
+            }
+            Expr::Array(items) => {
+                let nodes = self.eval_array(items, path);
+                EvalResult {
+                    node: Node::Array(nodes),
+                    unresolved: false,
+                }
+            }
+            Expr::Object(entries) => {
+                let mut converted = Vec::with_capacity(entries.len());
+                for (key, value) in entries {
+                    let result = self.eval_expr(value, None);
+                    converted.push((key.clone(), result.node));
+                }
+                let node = if converted
+                    .iter()
+                    .all(|(_, value)| value.to_plain_value().is_some())
+                {
+                    let mut object = Object::with_capacity(converted.len());
+                    for (key, value) in converted {
+                        object.insert(key, value.to_plain_value().unwrap_or(Value::Null));
+                    }
+                    Node::Value(Value::Object(object))
+                } else {
+                    Node::Object(converted)
+                };
+                EvalResult {
+                    node,
+                    unresolved: false,
+                }
+            }
+            Expr::Call { target, args, .. } => self.eval_call(target, args, path),
+            Expr::Group(inner) => self.eval_expr(inner, path),
+            Expr::Unary { op, expr } => {
+                let inner = self.eval_expr(expr, path);
+                let node = match op {
+                    UnaryOp::Not => Node::Value(Value::Bool(!is_truthy(&inner.node))),
+                    UnaryOp::Negate => Node::Value(negate_node(&inner.node)),
+                };
+                EvalResult {
+                    node,
+                    unresolved: inner.unresolved,
+                }
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                if *op == BinaryOp::Or {
+                    let left_result = self.eval_expr(left, path);
+                    if is_truthy(&left_result.node) {
+                        return left_result;
+                    }
+                    return self.eval_expr(right, path);
+                }
+                if *op == BinaryOp::And {
+                    let left_result = self.eval_expr(left, path);
+                    if !is_truthy(&left_result.node) {
+                        return left_result;
+                    }
+                    return self.eval_expr(right, path);
+                }
+                let _ = (left, right);
+                EvalResult {
+                    node: Node::Value(Value::Null),
+                    unresolved: false,
+                }
+            }
+            Expr::Ternary {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition_result = self.eval_expr(condition, path);
+                if is_truthy(&condition_result.node) {
+                    self.eval_expr(then_branch, path)
+                } else {
+                    self.eval_expr(else_branch, path)
+                }
+            }
+            Expr::Member { .. } | Expr::Index { .. } => EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: false,
+            },
+        }
+    }
+
+    fn eval_array(&mut self, items: &[Expr], path: Option<&str>) -> Vec<Node> {
+        let mut nodes = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let element_path = path.map(|base| format!("{base}[{index}]"));
+            let result = self.eval_expr(item, element_path.as_deref());
+            if result.unresolved {
+                continue;
+            }
+            nodes.push(result.node);
+        }
+        nodes
+    }
+
+    fn eval_call(&mut self, target: &CallTarget, args: &[Expr], path: Option<&str>) -> EvalResult {
+        let CallTarget::Component(name) = target else {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: false,
+            };
+        };
+        if name == "Query" || name == "Mutation" || name == "Action" {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: false,
+            };
+        }
+        let Some(component) = self.library.component(name).cloned() else {
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: false,
+            };
+        };
+        let instance_path = path.unwrap_or(component.name.as_str());
+        let instance_path = InstancePath::from_string(instance_path.to_owned());
+        let mut props = Vec::new();
+        let mut children = Vec::new();
+        for (index, prop_schema) in component.props.iter().enumerate() {
+            let Some(argument) = args.get(index) else {
+                break;
+            };
+            let prop_base = format!("{}.{}", instance_path.as_str(), prop_schema.name);
+            let value = if prop_schema.binding {
+                if let Some(binding) = binding_target(argument) {
+                    Node::Binding(Binding::new(binding))
+                } else {
+                    self.eval_expr(argument, Some(&prop_base)).node
+                }
+            } else {
+                self.eval_expr(argument, Some(&prop_base)).node
+            };
+            if prop_schema.name == "children" {
+                if let Node::Array(items) = &value {
+                    children = items.clone();
+                }
+            }
+            props.push(EvaluatedProp::new(prop_schema.name.clone(), value));
+        }
+        let instance =
+            ComponentInstance::new(instance_path, component.name.clone(), props, children);
+        EvalResult {
+            node: Node::Component(instance),
+            unresolved: false,
+        }
+    }
+
+    fn compute_orphans(&mut self, entry: &str) -> Vec<String> {
+        let mut reachable: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+
+        let entry_name = entry.to_owned();
+        if reachable.insert(entry_name.clone()) {
+            queue.push_back(entry_name);
+        }
+
+        for ast in self.asts {
+            if ast.kind == StatementKind::Query || ast.kind == StatementKind::Mutation {
+                let mut references = Vec::new();
+                collect_expr_references(&ast.expr, &mut references);
+                for reference in references {
+                    if reference.starts_with('$') {
+                        continue;
+                    }
+                    if self.last.contains_key(reference.as_str())
+                        && reachable.insert(reference.clone())
+                    {
+                        queue.push_back(reference);
+                    }
+                }
+            }
+        }
+
+        while let Some(name) = queue.pop_front() {
+            let Some(&index) = self.last.get(name.as_str()) else {
+                continue;
+            };
+            let mut references = Vec::new();
+            collect_expr_references(&self.asts[index].expr, &mut references);
+            for reference in references {
+                if reference.starts_with('$') {
+                    continue;
+                }
+                if self.last.contains_key(reference.as_str()) && reachable.insert(reference.clone())
+                {
+                    queue.push_back(reference);
+                }
+            }
+        }
+
+        let mut orphans = Vec::new();
+        let mut seen = HashSet::new();
+        for (index, ast) in self.asts.iter().enumerate() {
+            if ast.kind != StatementKind::Value {
+                continue;
+            }
+            if self.last.get(ast.name.as_str()) != Some(&index) {
+                continue;
+            }
+            if reachable.contains(&ast.name) {
+                continue;
+            }
+            if seen.insert(ast.name.clone()) {
+                orphans.push(ast.name.clone());
+            }
+        }
+        orphans
+    }
+}
+
+fn binding_target(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Reference { name, .. } if name.starts_with('$') => Some(name.as_str()),
+        Expr::Binding { name, .. } => Some(name.as_str()),
+        Expr::Group(inner) => binding_target(inner),
+        _ => None,
+    }
+}
+
+fn literal_value(literal: &Literal) -> Value {
+    match literal {
+        Literal::Null => Value::Null,
+        Literal::Bool(value) => Value::Bool(*value),
+        Literal::Number(value) => Value::from_f64(*value),
+        Literal::String(value) => Value::String(value.clone()),
+    }
+}
+
+fn is_truthy(node: &Node) -> bool {
+    match node {
+        Node::Value(Value::Null) => false,
+        Node::Value(Value::Bool(value)) => *value,
+        Node::Value(Value::Number(number)) => number.as_f64() != 0.0,
+        Node::Value(Value::String(value)) => !value.is_empty(),
+        Node::Value(Value::Array(_))
+        | Node::Value(Value::Object(_))
+        | Node::Component(_)
+        | Node::Binding(_)
+        | Node::Action(_)
+        | Node::Array(_)
+        | Node::Object(_) => true,
+    }
+}
+
+fn negate_node(node: &Node) -> Value {
+    let value = match node {
+        Node::Value(Value::Bool(value)) => {
+            if *value {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Node::Value(Value::Number(number)) => number.as_f64(),
+        Node::Value(Value::String(value)) => value.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    Value::from_f64(-value)
+}
+
+fn collect_expr_references(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Reference { name, .. } => out.push(name.clone()),
+        Expr::Array(items) => {
+            for item in items {
+                collect_expr_references(item, out);
+            }
+        }
+        Expr::Object(entries) => {
+            for (_, value) in entries {
+                collect_expr_references(value, out);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for argument in args {
+                collect_expr_references(argument, out);
+            }
+        }
+        Expr::Binding { value, .. } => collect_expr_references(value, out),
+        Expr::Unary { expr, .. } => collect_expr_references(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_references(left, out);
+            collect_expr_references(right, out);
+        }
+        Expr::Ternary {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_references(condition, out);
+            collect_expr_references(then_branch, out);
+            collect_expr_references(else_branch, out);
+        }
+        Expr::Member { object, .. } => collect_expr_references(object, out),
+        Expr::Index { object, index } => {
+            collect_expr_references(object, out);
+            collect_expr_references(index, out);
+        }
+        Expr::Group(inner) => collect_expr_references(inner, out),
+        Expr::Literal(_) => {}
+    }
+}

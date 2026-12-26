@@ -165,3 +165,175 @@ fn statement_spans_are_utf8_byte_ranges_into_the_original_source() {
         "root = Stack([Text(\"héllo 😀\")])"
     );
 }
+
+use crabui::diagnostics::DiagnosticSeverity;
+use crabui::parser::{EvaluatedTree, InstancePath, Node};
+use crabui::value::{Object, Value};
+
+fn as_component(node: &Node) -> &crabui::parser::ComponentInstance {
+    match node {
+        Node::Component(component) => component,
+        other => panic!("expected component node, got {other:?}"),
+    }
+}
+
+#[test]
+fn evaluated_tree_exposes_ordered_props_children_and_deterministic_paths() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(\"Hi\")\n";
+    let snapshot = parse(source, &library);
+
+    assert_eq!(snapshot.entry(), Some("root"));
+    let tree: &EvaluatedTree = snapshot.evaluated_tree();
+    let root = as_component(tree.root().expect("root node"));
+    assert_eq!(root.component(), "Stack");
+    assert_eq!(root.path().as_str(), "root");
+    assert_eq!(
+        root.props()
+            .iter()
+            .map(|prop| prop.name())
+            .collect::<Vec<_>>(),
+        ["children"]
+    );
+    assert_eq!(root.children().len(), 1);
+
+    let child = as_component(&root.children()[0]);
+    assert_eq!(child.component(), "Text");
+    assert_eq!(child.path().as_str(), "root.children[0]");
+    let text = child.prop("text").expect("text prop");
+    assert_eq!(text, &Node::Value(Value::String("Hi".to_owned())));
+
+    let parsed_path: InstancePath = "root.children[0]".parse().expect("instance path");
+    assert_eq!(&parsed_path, child.path());
+    assert_eq!(parsed_path.to_string(), "root.children[0]");
+}
+
+#[test]
+fn state_defaults_record_declarations_and_undeclared_reads() {
+    let library = load_validated_library();
+
+    let declared = parse("$tab = \"a\"\n$dark = false\nroot = Stack([])\n", &library);
+    let state: &Object = declared.state_defaults();
+    assert_eq!(state.get("$tab"), Some(&Value::String("a".to_owned())));
+    assert_eq!(state.get("$dark"), Some(&Value::Bool(false)));
+
+    let undeclared = parse("root = Stack([Text($name)])\n", &library);
+    assert_eq!(undeclared.state_defaults().get("$name"), Some(&Value::Null));
+}
+
+#[test]
+fn entry_uses_root_then_root_component_fallback_with_no_root_severity() {
+    let library = load_validated_library();
+
+    let fallback = parse(
+        "page = Stack([title])\ntitle = Text(\"Orders\")\n",
+        &library,
+    );
+    assert_eq!(fallback.entry(), Some("page"));
+    assert_eq!(
+        as_component(fallback.evaluated_tree().root().expect("root")).component(),
+        "Stack"
+    );
+    let no_root = fallback
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+        .expect("fallback no-root diagnostic");
+    assert_eq!(no_root.severity(), Some(DiagnosticSeverity::Warning));
+    assert_eq!(no_root.source(), DiagnosticSource::Parser);
+
+    let missing_root = parse("title = Text(\"Orders\")\n", &library);
+    assert_eq!(missing_root.entry(), None);
+    assert!(missing_root.evaluated_tree().root().is_none());
+    let fatal = missing_root
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::NO_ROOT)
+        .expect("fatal no-root diagnostic");
+    assert_eq!(fatal.severity(), None);
+
+    let non_component_root = parse("root = \"hello\"\n", &library);
+    assert_eq!(non_component_root.entry(), Some("root"));
+    assert!(non_component_root.evaluated_tree().root().is_none());
+    assert!(
+        non_component_root
+            .diagnostics()
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code() == codes::NO_ROOT && diagnostic.severity().is_none()
+            )
+    );
+}
+
+#[test]
+fn unresolved_and_orphans_follow_references_and_cycles() {
+    let library = load_validated_library();
+
+    let cycle = parse(
+        "root = Stack([a])\na = Card(\"A\", [b])\nb = Card(\"B\", [a])\n",
+        &library,
+    );
+    assert_eq!(cycle.unresolved(), ["a"]);
+    assert!(cycle.orphans().is_empty());
+    let root = as_component(cycle.evaluated_tree().root().expect("root"));
+    let a = as_component(&root.children()[0]);
+    assert_eq!(a.component(), "Card");
+    let b = as_component(&a.children()[0]);
+    assert_eq!(b.component(), "Card");
+    assert!(b.children().is_empty());
+
+    let missing_root = parse("root = main\nother = Stack([Text(\"x\")])\n", &library);
+    assert_eq!(missing_root.unresolved(), ["main"]);
+    assert_eq!(missing_root.orphans(), ["other"]);
+    assert!(missing_root.evaluated_tree().root().is_none());
+
+    let no_entry = parse("title = Text(\"Orders\")\n", &library);
+    assert!(no_entry.unresolved().is_empty());
+    assert!(no_entry.orphans().is_empty());
+}
+
+#[test]
+fn duplicate_names_resolve_later_definition_wins_and_binding_props_keep_metadata() {
+    let library = load_validated_library();
+    let duplicate = parse(
+        "root = Stack([t])\nt = Text(\"first\")\nt = Text(\"second\")\n",
+        &library,
+    );
+    assert_eq!(
+        duplicate
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "t", "t"]
+    );
+    let root = as_component(duplicate.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("second".to_owned())))
+    );
+
+    let binding = parse(
+        "$query = \"\"\nroot = Stack([search])\nsearch = Input(\"search\", \"Search\", $query)\n",
+        &library,
+    );
+    let root = as_component(binding.evaluated_tree().root().expect("root"));
+    let input = as_component(&root.children()[0]);
+    match input.prop("value").expect("binding prop") {
+        Node::Binding(binding) => assert_eq!(binding.name(), "$query"),
+        other => panic!("expected binding node, got {other:?}"),
+    }
+    assert_eq!(
+        binding.state_defaults().get("$query"),
+        Some(&Value::String(String::new()))
+    );
+}
+
+#[test]
+fn incomplete_reports_unclosed_strings_and_brackets() {
+    let library = load_validated_library();
+    assert!(parse("root = Stack([t])\nt = Text(\"a", &library).is_incomplete());
+    assert!(parse("root = Stack([t]\n", &library).is_incomplete());
+    assert!(!parse("root = Stack([t])\nt = Text(\"a\")\n", &library).is_incomplete());
+}

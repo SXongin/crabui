@@ -25,13 +25,16 @@ pub mod parser;
 pub mod prompt;
 pub mod value;
 
-pub use diagnostics::{Diagnostic, DiagnosticSource};
+pub use diagnostics::{Diagnostic, DiagnosticSource, Span};
 pub use library::{
     ComponentGroup, LibraryEntry, LibrarySpec, SpecError, SpecErrors, ValidatedLibrary,
 };
 pub use limits::Limits;
 pub use message::{Message, build_message, parse_message};
-pub use parser::{ProgramSnapshot, StatementKind, StatementSummary};
+pub use parser::{
+    ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
+    InstancePath, Node, ProgramSnapshot, StatementKind, StatementSummary, parse, parse_with,
+};
 pub use prompt::{PromptOptions, generate_system_prompt};
 pub use value::{Number, Object, Value};
 
