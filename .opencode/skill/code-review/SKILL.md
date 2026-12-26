@@ -5,6 +5,8 @@ metadata:
   upstream: "mattpocock/skills (skills/engineering/code-review/SKILL.md)"
 ---
 
+<!-- Origin: mattpocock/skills skills/engineering/code-review/SKILL.md @ 5c89081d4bbeb3d039a42093653f90bb698d780e (MIT, Copyright (c) 2026 Matt Pocock). -->
+
 CrabUI's entry point for review. It runs **both** halves of the repo's paired pass in one skill, so a review point can never run one axis alone.
 
 - **The two-axis review** — Standards + Spec, run as **parallel sub-agents** and reported separately.

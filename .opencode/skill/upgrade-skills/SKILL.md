@@ -25,9 +25,9 @@ Read the local `SKILL.md` (mirrors `docs/agents/skills.md` "Compose or fork"):
 
 ## 3. Detect whether upstream moved
 
-The pin is `docs/agents/upstream/<id>.md` — a verbatim copy of the upstream `SKILL.md` as of the last fold (the local skill's frontmatter `metadata.upstream` names its source). Compare it to the live upstream, one command per skill:
+The pin is `docs/agents/upstream/<id>.md` — the upstream `SKILL.md` verbatim below a one-line HTML attribution header (origin, pinned commit, MIT license; `LICENSE` and `UPSTREAM.md` sit beside it). Compare the body (skip the header line with `tail -n +2`) to the live upstream, one command per skill:
 
-    git diff --no-index --quiet docs/agents/upstream/<id>.md ~/.agents/skills/<id>/SKILL.md
+    git diff --no-index --quiet <(tail -n +2 docs/agents/upstream/<id>.md) ~/.agents/skills/<id>/SKILL.md
 
 Exit **0** → unchanged since the last fold; report and move on. Exit **1** → upstream moved; go to step 4. A missing upstream file means it was renamed or removed — report that rather than inventing a diff. A local skill with no snapshot cannot be compared: treat it as "unknown", fold it by hand against upstream, then write the snapshot.
 
@@ -35,7 +35,7 @@ Exit **0** → unchanged since the last fold; report and move on. Exit **1** →
 
 The snapshot makes "what did upstream change since the last fold" exact, for both kinds:
 
-    git diff --no-index docs/agents/upstream/<id>.md ~/.agents/skills/<id>/SKILL.md
+    git diff --no-index <(tail -n +2 docs/agents/upstream/<id>.md) ~/.agents/skills/<id>/SKILL.md
 
 Read it as upstream's own change, then judge every hunk against the local skill:
 
@@ -53,7 +53,7 @@ Never replace the local file with upstream's version — that discards CrabUI's 
 
 ## 6. Record and verify
 
-- Refresh the snapshot (`docs/agents/upstream/<id>.md`) **only to a revision you folded in full**. If you deliberately left an upstream change out, leave the snapshot alone (and say so in the report) — refreshing it would make the next run read "unchanged" and drop the deferral out of the review path for good.
+- Refresh the snapshot (`docs/agents/upstream/<id>.md`) — the upstream body verbatim below its one-line origin header, with the header's pinned commit updated — **only to a revision you folded in full**. If you deliberately left an upstream change out, leave the snapshot alone (and say so in the report) — refreshing it would make the next run read "unchanged" and drop the deferral out of the review path for good.
 - Verify the local skill still **loads**: its frontmatter parses and the skill list (or the skill tool) serves CrabUI's file. This matters more than it looks — broken frontmatter makes OpenCode **skip** the local file, and the upstream skill silently takes over.
 - Report, per skill: the upstream source, whether it had moved, what was folded, and what was deliberately left.
 

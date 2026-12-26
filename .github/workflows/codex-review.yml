@@ -26,10 +26,9 @@
 #
 # The credential preflight is the one other consumer of the key: it hands the
 # key to curl through a 0600 config file rather than argv, and its step carries
-# no GH_TOKEN and no untrusted input. The probe sends only what the endpoint
-# needs (a bearer token and the OpenCode Go session header); a lane-specific
-# extra header is a per-provider detail and must not be hard-coded into the
-# shared check.
+# no GH_TOKEN and no untrusted input. The probe sends the bearer token plus the
+# OpenCode Go session header only when GATE_ENDPOINT targets opencode.ai; a
+# provider-specific extra header must not be hard-coded for another endpoint.
 #
 # Approval contract: this workflow posts the review itself and records the new
 # comment's ID as a step output; the approve step fetches exactly that comment
@@ -63,8 +62,9 @@
 # own status, and any non-200 fails with the endpoint, the status and the body.
 # The endpoint's `/v1/models` is unauthenticated, so only a real inference
 # request answers the question. The Go lane also needs an `x-opencode-session`
-# header, which the preflight sends. `GATE_ENDPOINT`/`GATE_MODEL` sit in the
-# job env so the check and the action share one definition.
+# header, which the preflight sends only for an opencode.ai endpoint.
+# `GATE_ENDPOINT`/`GATE_MODEL` sit in the job env so the check and the action
+# share one definition.
 #
 # Publication and approval are two tiers: a review whose last line ends with
 # the verdict is published, while approval requires the marker to stand on its
@@ -283,13 +283,14 @@ jobs:
           LINKED_ISSUES_SH
           echo "linked-issue collector written to $RUNNER_TEMP/codex-linked-issues.sh"
 
-      # The prompt = the committed rubric + this PR's metadata + every linked
-      # issue. References are collected from the PR body's closing/ref keywords
-      # and the commits' `Refs:` trailers, deduplicated, body references first,
-      # capped by the collector. No reference at all, or a reference that cannot
-      # be fetched, fails this step before Codex runs: the reviewer cannot fetch
-      # anything itself, and a review that never saw a spec must not look
-      # complete. GH_TOKEN stays on this step (and the posting steps) only.
+      # The prompt = the rubric read from the PR's base commit + this PR's
+      # metadata + every linked issue. References are collected from the PR
+      # body's closing/ref keywords and the commits' `Refs:` trailers,
+      # deduplicated, body references first, capped by the collector. No
+      # reference at all, or a reference that cannot be fetched, fails this step
+      # before Codex runs: the reviewer cannot fetch anything itself, and a
+      # review that never saw a spec must not look complete. GH_TOKEN stays on
+      # this step (and the posting steps) only.
       - name: Build the review prompt
         if: steps.head_review.outputs.skip != 'true'
         env:
@@ -302,6 +303,16 @@ jobs:
           # The prompt must describe the tree actually checked out, not a head
           # that moved between checkout and this call.
           head=$(git rev-parse HEAD)
+          # Read the rubric from the PR's base commit, not the reviewed tree:
+          # the head must not be able to replace the rules it is reviewed by.
+          if ! git fetch --no-tags origin "$base"; then
+            echo "::error title=Base fetch failed::Could not fetch base commit $base; cannot read the base review rubric."
+            exit 1
+          fi
+          if ! git show "$base:.github/codex/prompts/review.md" > "$RUNNER_TEMP/review-rubric.md"; then
+            echo "::error title=Missing base review rubric::.github/codex/prompts/review.md is missing at base commit $base."
+            exit 1
+          fi
           # The body's references come first (its first one is the spec by
           # convention), then the commits'; `Closes #12` and `Refs: #12` both
           # count.
@@ -325,7 +336,7 @@ jobs:
             fi
           done
           {
-            cat .github/codex/prompts/review.md
+            cat "$RUNNER_TEMP/review-rubric.md"
             echo
             echo "---"
             echo
@@ -380,14 +391,18 @@ jobs:
           # included; the explicit removal below only closes the ordinary path
           # early.
           trap 'rm -f "$curl_config"' EXIT
-          curl_status=0
-          code=$(curl -sS -o "$RUNNER_TEMP/gate-preflight.json" -w '%{http_code}' \
+          curl_args=(-sS -o "$RUNNER_TEMP/gate-preflight.json" -w '%{http_code}' \
             --max-time 30 \
             -X POST "$GATE_ENDPOINT" \
             -K "$curl_config" \
-            -H 'Content-Type: application/json' \
-            -H 'x-opencode-session: crabui-codex-gate-preflight' \
-            -d "$body") || curl_status=$?
+            -H 'Content-Type: application/json')
+          # The OpenCode Go lane expects this session header; another provider
+          # endpoint must not receive it.
+          if [[ "$GATE_ENDPOINT" =~ ^https?://(www\.)?opencode\.ai(:[0-9]+)?(/|$) ]]; then
+            curl_args+=(-H 'x-opencode-session: crabui-codex-gate-preflight')
+          fi
+          curl_status=0
+          code=$(curl "${curl_args[@]}" -d "$body") || curl_status=$?
           rm -f "$curl_config"
           # `--write-out` prints the status even when the transfer then breaks,
           # so a cut response keeps the status it sent; `000` means none

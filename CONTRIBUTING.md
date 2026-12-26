@@ -38,9 +38,13 @@ pulled off `main` and lands back on `main` via PR.
 6. **Delete the branch after merge** and start the next task from a fresh
    branch off updated `main`.
 
-Agents never merge a PR. They take the work through a green PR (branch, work,
-commit, rebase, verify) and stop; the maintainer gives the explicit go-ahead to
-merge.
+Agents never merge a PR, except under a **merge grant** the user records in a
+spec's `## Landing` section naming the tickets it covers — the user's explicit
+go-ahead given in advance (ADR 0011 amendment; `docs/agents/issue-tracker.md`,
+"Specs and tickets"). Otherwise they take the work through a green PR (branch,
+work, commit, rebase, verify) and stop; the maintainer gives the explicit
+go-ahead to merge. No CrabUI spec records a merge grant today: integration mode
+is the default, and without a recorded grant every ticket stops at its green PR.
 
 ### Branch naming
 
@@ -54,6 +58,10 @@ feat/parser-streaming
 fix/feishu-form-decode
 docs/contributing-baseline
 ```
+
+Release branches are the one branch-only type: `release/<version>` (for example
+`release/0.1.0`), matching the release workflow and the Codex gate's
+`release/*` skip. It has no Conventional Commit type.
 
 ## Commit conventions
 
@@ -122,7 +130,8 @@ When a change touches real-binary behavior and a recipe matches in
    round; see *Reviewing* below.
 5. **Wait for required checks and review.** Do not merge until the required CI
    checks pass on the PR head and the maintainer gives the go-ahead. Agents
-   never merge.
+   never merge except under the recorded merge grant described above (ADR 0011
+   amendment).
 6. **Record decisions and vocabulary.** Hard-to-reverse architectural decisions
    are ADRs in `docs/adr/`; accepted ADR bodies are append-only (additions and
    amendment banners only, never rewrite existing text). Use `GLOSSARY.md`

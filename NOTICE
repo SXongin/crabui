@@ -8,3 +8,8 @@ OpenUI project.
 OpenUI (https://github.com/thesysdev/openui) is licensed under the MIT License,
 Copyright (c) 2011-2024 Thesys Inc. Conformance fixtures and any code derived
 from OpenUI retain that copyright and license notice.
+
+mattpocock/skills (https://github.com/mattpocock/skills) is licensed under the
+MIT License, Copyright (c) 2026 Matt Pocock. The vendored skill snapshots under
+`docs/agents/upstream/` and the adapted local skills derived from them retain
+that copyright and license notice.
