@@ -428,6 +428,10 @@ fn schema_defaults_fill_missing_invalid_and_null_optional_arguments() {
     assert_eq!(legacy_diagnostic.statement_id(), Some("l"));
     assert_eq!(legacy_diagnostic.component(), Some("Legacy"));
     assert_eq!(legacy_diagnostic.path(), Some("/extra"));
+    assert_eq!(
+        legacy_diagnostic.hint(),
+        Some("Signature: Legacy(label*, extra*). * marks required")
+    );
 
     let dropped = parse("root = Stack([Text(\"keep\"), b])\nb = Badge()\n", &library);
     let root = as_component(dropped.evaluated_tree().root().expect("root"));
@@ -490,10 +494,10 @@ fn component_slots_filter_data_and_invalid_elements_while_keeping_nulls() {
 }
 
 #[test]
-fn restricted_component_slots_reject_wrong_component_types() {
+fn component_only_slots_accept_any_component_but_reject_data() {
     let library = load_validated_library();
     let snapshot = parse(
-        "root = Stack([s])\ns = Select(\"x\", [SelectItem(\"a\", \"A\"), Text(\"bad\"), 5, null])\n",
+        "root = Stack([s])\ns = Select(\"x\", [SelectItem(\"a\", \"A\"), Text(\"ok\"), 5, null])\n",
         &library,
     );
     let root = as_component(snapshot.evaluated_tree().root().expect("root"));
@@ -502,32 +506,26 @@ fn restricted_component_slots_reject_wrong_component_types() {
         Node::Array(items) => items.clone(),
         other => panic!("expected items array, got {other:?}"),
     };
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     assert!(
         matches!(&items[0], Node::Component(component) if component.component() == "SelectItem")
     );
-    assert_eq!(items[1], Node::Value(Value::Null));
+    assert!(matches!(&items[1], Node::Component(component) if component.component() == "Text"));
+    assert_eq!(items[2], Node::Value(Value::Null));
     let mismatches: Vec<_> = snapshot
         .diagnostics()
         .iter()
         .filter(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
         .collect();
-    assert_eq!(mismatches.len(), 2);
-    assert!(
-        mismatches
-            .iter()
-            .all(|diagnostic| diagnostic.statement_id() == Some("s")
-                && diagnostic.component() == Some("Select"))
-    );
-    let paths: Vec<_> = mismatches
-        .iter()
-        .filter_map(|diagnostic| diagnostic.path())
-        .collect();
-    assert_eq!(paths, ["/items/1", "/items/2"]);
+    assert_eq!(mismatches.len(), 1);
+    assert!(mismatches.iter().all(|diagnostic| {
+        diagnostic.statement_id() == Some("s") && diagnostic.component() == Some("Select")
+    }));
+    assert_eq!(mismatches[0].path(), Some("/items/2"));
 }
 
 #[test]
-fn direct_component_slot_rejects_data_and_accepts_only_matching_component() {
+fn direct_component_slot_accepts_any_component_and_rejects_data() {
     let library = library_with_extra_components();
 
     let data = parse("root = Stack([p])\np = Panel(\"plain\")\n", &library);
@@ -544,24 +542,25 @@ fn direct_component_slot_rejects_data_and_accepts_only_matching_component() {
     assert_eq!(diagnostic.component(), Some("Panel"));
     assert_eq!(diagnostic.path(), Some("/content"));
 
-    let wrong_component = parse("root = Stack([p])\np = Panel(Card(\"T\"))\n", &library);
-    let root = as_component(wrong_component.evaluated_tree().root().expect("root"));
+    let other_component = parse("root = Stack([p])\np = Panel(Card(\"T\"))\n", &library);
+    let root = as_component(other_component.evaluated_tree().root().expect("root"));
     let panel = as_component(&root.children()[0]);
-    assert_eq!(panel.prop("content"), None);
+    assert!(panel.prop("content").is_some_and(|node| {
+        matches!(node, Node::Component(child) if child.component() == "Card")
+    }));
     assert!(
-        wrong_component
+        other_component
             .diagnostics()
             .iter()
-            .any(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH
-                && diagnostic.component() == Some("Panel"))
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
     );
 
     let valid = parse("root = Stack([p])\np = Panel(Text(\"ok\"))\n", &library);
     let root = as_component(valid.evaluated_tree().root().expect("root"));
     let panel = as_component(&root.children()[0]);
-    assert!(
-        matches!(panel.prop("content"), Some(Node::Component(child)) if child.component() == "Text")
-    );
+    assert!(panel.prop("content").is_some_and(|node| {
+        matches!(node, Node::Component(child) if child.component() == "Text")
+    }));
     assert!(
         valid
             .diagnostics()
@@ -948,5 +947,83 @@ fn each_loop_variables_do_not_resolve_to_statements_or_create_orphans() {
             Node::Value(Value::Number(crabui::Number::new(2.0).expect("finite"))),
             Node::Value(Value::Number(crabui::Number::new(3.0).expect("finite"))),
         ]))
+    );
+}
+
+#[test]
+fn unknown_component_in_computed_expression_stays_in_tree_and_renders_nothing() {
+    let library = load_validated_library();
+
+    let ternary_text = parse(
+        "$flag = true\nt = Text($flag ? Chart(1) : \"hi\")\nroot = Stack([t])\n",
+        &library,
+    );
+    let root = as_component(ternary_text.evaluated_tree().root().expect("root"));
+    assert_eq!(root.children().len(), 1);
+    let text = as_component(&root.children()[0]);
+    assert_eq!(text.component(), "Text");
+    assert_eq!(text.prop("text"), Some(&Node::Value(Value::Null)));
+    assert!(
+        ternary_text
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT
+                && diagnostic.statement_id() == Some("t")
+                && diagnostic.component() == Some("Chart"))
+    );
+    assert!(
+        ternary_text
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::MISSING_REQUIRED
+                && diagnostic.code() != codes::NULL_REQUIRED
+                && diagnostic.code() != codes::TYPE_MISMATCH),
+        "unknown component in a computed expression must not cascade fill errors: {:?}",
+        ternary_text.diagnostics()
+    );
+
+    let string_join = parse("root = Stack([Text(\"x\" + Chart(1))])\n", &library);
+    let root = as_component(string_join.evaluated_tree().root().expect("root"));
+    let text = as_component(&root.children()[0]);
+    assert_eq!(
+        text.prop("text"),
+        Some(&Node::Value(Value::String("x".to_owned())))
+    );
+    assert!(
+        string_join
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT)
+    );
+
+    let stack_child = parse(
+        "$flag = true\nroot = Stack([$flag ? Chart(1) : Text(\"hi\")])\n",
+        &library,
+    );
+    let root = as_component(stack_child.evaluated_tree().root().expect("root"));
+    assert_eq!(root.children(), &[Node::Value(Value::Null)]);
+    assert!(
+        stack_child
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT
+                && diagnostic.statement_id() == Some("root"))
+    );
+    assert!(
+        stack_child
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::MISSING_REQUIRED
+                && diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+
+    let value_position = parse("root = Stack([Chart(1)])\n", &library);
+    let root = as_component(value_position.evaluated_tree().root().expect("root"));
+    assert!(root.children().is_empty());
+    assert!(
+        value_position
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT)
     );
 }
