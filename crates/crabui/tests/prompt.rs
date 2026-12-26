@@ -543,6 +543,8 @@ fn synthetic_library_uses_schema_wins_signatures_bindings_and_restricted_actions
     assert!(
         prompt.contains("Action props written as `@Name | @Name` accept only the listed actions.")
     );
+    assert!(prompt.contains("Props typed `ActionExpression` accept any action step"));
+    assert!(prompt.contains("## Actions"));
     assert!(prompt.contains("`$binding<type>`"));
 
     for stale in [
@@ -972,4 +974,104 @@ fn multiline_and_control_whitespace_descriptions_stay_on_one_line() {
             "description fragment {fragment:?} must not appear as its own line"
         );
     }
+}
+
+#[test]
+fn enum_values_containing_at_are_not_action_slots() {
+    let library = validate(json!({
+        "root": "Contact",
+        "schema": {
+            "properties": {
+                "Contact": {"$ref": "#/$defs/Contact"}
+            },
+            "$defs": {
+                "Contact": {
+                    "type": "object",
+                    "description": "A contact card",
+                    "properties": {
+                        "email": {
+                            "type": "string",
+                            "enum": ["person@example.com", "none"]
+                        }
+                    },
+                    "required": ["email"]
+                }
+            }
+        },
+        "components": {
+            "Contact": {
+                "signature": "Contact(email: \"person@example.com\" | \"none\")",
+                "description": "A contact card"
+            }
+        }
+    }));
+
+    let prompt = generate_system_prompt(&library, &PromptOptions::default());
+    assert!(
+        prompt.contains("Contact(email: \"person@example.com\" | \"none\") — A contact card"),
+        "enum signature must render unchanged\n--- prompt ---\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("## Actions"),
+        "an enum containing @ is not an action surface\n--- prompt ---\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("@Name | @Name") && !prompt.contains("restricted"),
+        "an enum containing @ must not trigger restricted-action guidance\n--- prompt ---\n{prompt}"
+    );
+}
+
+#[test]
+fn action_expression_only_prop_emits_action_expression_guidance_not_restricted_guidance() {
+    let library = validate(json!({
+        "root": "ActionButton",
+        "schema": {
+            "properties": {
+                "ActionButton": {"$ref": "#/$defs/ActionButton"}
+            },
+            "$defs": {
+                "ActionButton": {
+                    "type": "object",
+                    "description": "An action button",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "action": {"$ref": "#/$defs/ActionExpression"}
+                    },
+                    "required": ["label"]
+                },
+                "ActionExpression": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {"type": {"type": "string"}},
+                            "required": ["type"]
+                        }
+                    ]
+                }
+            }
+        },
+        "components": {
+            "ActionButton": {
+                "signature": "ActionButton(label: string, action?: ActionExpression)",
+                "description": "An action button"
+            }
+        }
+    }));
+
+    let prompt = generate_system_prompt(&library, &PromptOptions::default());
+    assert!(
+        prompt
+            .contains("ActionButton(label: string, action?: ActionExpression) — An action button"),
+        "ActionExpression signature must render unchanged"
+    );
+    assert!(prompt.contains("## Actions"));
+    assert!(
+        prompt.contains("Props typed `ActionExpression` accept any action step"),
+        "ActionExpression prop must emit ActionExpression guidance"
+    );
+    assert!(
+        !prompt.contains("Action props written as `@Name | @Name`")
+            && !prompt.contains("A restricted slot printed as"),
+        "ActionExpression alone is not a restricted action slot\n--- prompt ---\n{prompt}"
+    );
 }
