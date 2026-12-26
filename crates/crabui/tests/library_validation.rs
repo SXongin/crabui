@@ -553,6 +553,73 @@ fn validation_reports_schema_shape_and_entry_mismatches() {
 }
 
 #[test]
+fn validation_requires_component_def_type_object() {
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["$defs"]["Button"]
+        .as_object_mut()
+        .expect("Button def")
+        .remove("type");
+    let missing_type =
+        validate(value).expect_err("component $defs schema must declare type object");
+    assert_eq!(
+        error_pairs(&missing_type),
+        vec![("invalid-schema", "/schema/$defs/Button/type")]
+    );
+
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["$defs"]["Button"]["type"] = json!(5);
+    let non_string_type =
+        validate(value).expect_err("component $defs type must be the string object");
+    assert_eq!(
+        error_pairs(&non_string_type),
+        vec![("invalid-schema", "/schema/$defs/Button/type")]
+    );
+
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["$defs"]["Button"]["type"] = json!("string");
+    let wrong_type = validate(value).expect_err("component $defs type must be object");
+    assert_eq!(
+        error_pairs(&wrong_type),
+        vec![("invalid-schema", "/schema/$defs/Button/type")]
+    );
+}
+
+#[test]
+fn validation_requires_call_params_type_object() {
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["actions"]["CopyToClipboard"]["params"]
+        .as_object_mut()
+        .expect("action params")
+        .remove("type");
+    let bad_action = validate(value).expect_err("action params schema must declare type object");
+    assert_eq!(
+        error_pairs(&bad_action),
+        vec![(
+            "invalid-schema",
+            "/schema/actions/CopyToClipboard/params/type"
+        )]
+    );
+
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["functions"] = json!({
+        "Fmt": {
+            "params": {
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"]
+            },
+            "returns": {"type": "string"}
+        }
+    });
+    value["functions"] = json!({"Fmt": {"signature": "Fmt()"}});
+    let bad_function =
+        validate(value).expect_err("function params schema must declare type object");
+    assert_eq!(
+        error_pairs(&bad_function),
+        vec![("invalid-schema", "/schema/functions/Fmt/params/type")]
+    );
+}
+
+#[test]
 fn validation_requires_component_property_ref_to_matching_def() {
     let mut value = valid_base_spec();
     schema_mut(&mut value)["properties"]["Button"] = json!({});
