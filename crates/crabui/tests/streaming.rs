@@ -114,3 +114,94 @@ fn root_text(node: &crabui::parser::Node) -> String {
         other => panic!("expected text prop, got {other:?}"),
     }
 }
+
+#[test]
+fn pending_implicit_close_does_not_overwrite_completed_but_finish_redefinition_wins() {
+    let library = load_validated_library();
+    let mut parser = StreamParser::new(&library);
+    let first = parser.push("root = Stack([t])\nt = Text(\"old\")\nu = Te");
+    assert_eq!(
+        first
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("old")
+    );
+
+    let second = parser.push("\nt = Text(\"new");
+    assert!(second.has_implicit_close());
+    assert_eq!(
+        second
+            .program()
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "t", "u"]
+    );
+    assert_eq!(
+        second
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("old"),
+        "pending implicit-close redefinition must not replace the completed statement"
+    );
+
+    let joined = "root = Stack([t])\nt = Text(\"old\")\nu = Te\nt = Text(\"new";
+    let finished = parser.finish();
+    assert_eq!(finished, parse(joined, &library));
+    assert_eq!(
+        finished
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("new"),
+        "finish applies implicit closing and lets the redefinition win"
+    );
+}
+
+#[test]
+fn late_fence_reconciles_the_completed_prefix_and_reparses_from_start() {
+    let library = load_validated_library();
+    let first_source = "root = Stack([Text(\"old\")])\nmore prose\n";
+    let mut parser = StreamParser::new(&library);
+    let first = parser.push(first_source);
+    assert_eq!(
+        first
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("old")
+    );
+
+    let second_source = "```openui\nroot = Stack([Text(\"B\")])\n```\n";
+    let joined = format!("{first_source}{second_source}");
+    let second = parser.push(second_source);
+    assert_eq!(
+        second
+            .program()
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    assert_eq!(
+        second
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("B")
+    );
+    assert_eq!(parser.finish(), parse(&joined, &library));
+}

@@ -121,10 +121,17 @@ impl StreamParser {
                 true,
             ) {
                 Ok(parsed) => {
-                    pending = Some(CachedStatement {
-                        summary: parsed.summary,
-                        ast: parsed.ast,
-                    });
+                    let collides = has_implicit_close
+                        && self
+                            .completed
+                            .iter()
+                            .any(|cached| cached.summary.name == parsed.summary.name);
+                    if !collides {
+                        pending = Some(CachedStatement {
+                            summary: parsed.summary,
+                            ast: parsed.ast,
+                        });
+                    }
                 }
                 Err(_) => {}
             }
