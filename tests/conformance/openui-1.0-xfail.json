@@ -22,21 +22,5 @@
   "grammar/010-roundtrip-tree": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "streaming/001-worked-example": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "streaming/003-multiline-ternary-across-chunks": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "streaming/005-fence-arrives-late": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "streaming/006-truncated-string-escape": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
   }
 }
