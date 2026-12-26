@@ -508,15 +508,7 @@ impl<'a> Validator<'a> {
             );
             return;
         };
-        if let Some(type_value) = def_obj.get("type") {
-            if type_value.as_str() != Some("object") {
-                self.push_error(
-                    "invalid-schema",
-                    child_path(path, "type"),
-                    format!("Component schema \"{name}\" must have type \"object\"."),
-                );
-            }
-        }
+        self.validate_object_type(def_obj, path, &format!("Component schema \"{name}\""));
         if let Some(description) = def_obj.get("description") {
             if !description.is_string() {
                 self.push_error(
@@ -528,6 +520,22 @@ impl<'a> Validator<'a> {
         }
         self.validate_properties_and_required(def_obj, path, &format!("component \"{name}\""));
         self.walk_schema_refs(def_value, path, defs, component_names, action_names);
+    }
+
+    fn validate_object_type(&mut self, object: &Map<String, Value>, path: &str, owner: &str) {
+        match object.get("type") {
+            Some(Value::String(type_name)) if type_name == "object" => {}
+            Some(_) => self.push_error(
+                "invalid-schema",
+                child_path(path, "type"),
+                format!("{owner} must have type \"object\"."),
+            ),
+            None => self.push_error(
+                "invalid-schema",
+                child_path(path, "type"),
+                format!("{owner} must declare type \"object\"."),
+            ),
+        }
     }
 
     fn validate_properties_and_required(
@@ -778,15 +786,7 @@ impl<'a> Validator<'a> {
         let params_path = child_path(owner_path, "params");
         match entry_obj.get("params") {
             Some(Value::Object(params_obj)) => {
-                if let Some(type_value) = params_obj.get("type") {
-                    if type_value.as_str() != Some("object") {
-                        self.push_error(
-                            "invalid-schema",
-                            child_path(&params_path, "type"),
-                            format!("{owner} must have type \"object\"."),
-                        );
-                    }
-                }
+                self.validate_object_type(params_obj, &params_path, owner);
                 self.validate_properties_and_required(params_obj, &params_path, owner);
                 let params_value = entry_obj.get("params").expect("checked above");
                 self.walk_schema_refs(
