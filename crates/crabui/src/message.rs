@@ -140,6 +140,73 @@ pub fn parse_message(input: &str) -> Message {
     }
 }
 
+/// Writes one stored OpenUI message with its `prompt.md` §7 marker lines.
+///
+/// Attributes are written on the `content` marker line as
+/// `application/x-www-form-urlencoded` pairs, preserving pair order: ASCII
+/// alphanumerics and `*`, `-`, `.`, `_` stay literal, spaces become `+`, and
+/// every other byte becomes uppercase `%XX` (so `@` becomes `%40`). The content
+/// body follows the content marker, an optional `context` marker and raw body
+/// follow when `context` is `Some`, and an `end` line follows when `ended` is
+/// `true`. Every marker starts on its own line. For marker-safe content and
+/// context (no marker line nor mid-line `content` marker and no trailing lone
+/// carriage return before a marker boundary), [`parse_message`] recovers the
+/// same `content`, `context`, `attributes`, and `ended` fields, including empty
+/// content and trailing newlines.
+pub fn build_message(message: &Message) -> String {
+    let query = encode_attributes(&message.attributes);
+    let mut out = String::new();
+    out.push_str(MARKER_PREFIX);
+    out.push_str(CONTENT_KIND);
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query);
+    }
+    out.push('\n');
+    out.push_str(&message.content);
+    if let Some(context) = &message.context {
+        out.push('\n');
+        out.push_str(MARKER_PREFIX);
+        out.push_str(CONTEXT_KIND);
+        out.push('\n');
+        out.push_str(context);
+    }
+    if message.ended {
+        out.push('\n');
+        out.push_str(MARKER_PREFIX);
+        out.push_str(END_KIND);
+    }
+    out
+}
+
+fn encode_attributes(attributes: &[(String, String)]) -> String {
+    let mut encoded = String::new();
+    for (index, (key, value)) in attributes.iter().enumerate() {
+        if index > 0 {
+            encoded.push('&');
+        }
+        encode_component(key, &mut encoded);
+        encoded.push('=');
+        encode_component(value, &mut encoded);
+    }
+    encoded
+}
+
+fn encode_component(value: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b'-' | b'.' | b'_') {
+            out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+}
+
 fn push_marker<'a>(
     sections: &mut Vec<Section<'a>>,
     end_section: &mut Option<usize>,

@@ -1,6 +1,6 @@
 //! Public-API tests for the OpenUI 1.0 message protocol (`prompt.md` §7).
 
-use crabui::message::{Message, parse_message};
+use crabui::message::{Message, build_message, parse_message};
 
 fn plain(content: &str) -> Message {
     Message {
@@ -324,7 +324,165 @@ fn marker_kinds_must_be_lowercase_letters() {
 }
 
 #[test]
-fn crate_module_reexports_message_parse_api() {
+fn builds_content_marker_attributes_context_and_end() {
+    let message = Message {
+        content: "root = Card([title])\ntitle = TextContent(\"Order\")".to_owned(),
+        context: Some("{\"formState\":{}}".to_owned()),
+        attributes: vec![
+            ("library".to_owned(), "support@1.2.0".to_owned()),
+            ("note".to_owned(), "a b!".to_owned()),
+        ],
+        ended: true,
+    };
+    let built = build_message(&message);
+    assert_eq!(
+        built,
+        concat!(
+            "]]>openui:content?library=support%401.2.0&note=a+b%21\n",
+            "root = Card([title])\ntitle = TextContent(\"Order\")\n",
+            "]]>openui:context\n",
+            "{\"formState\":{}}\n",
+            "]]>openui:end"
+        )
+    );
+    assert_eq!(parse_message(&built), message);
+
+    assert_eq!(
+        build_message(&Message {
+            content: "root = A()".to_owned(),
+            ..Message::default()
+        }),
+        "]]>openui:content\nroot = A()"
+    );
+    assert_eq!(build_message(&Message::default()), "]]>openui:content\n");
+    assert_eq!(
+        parse_message(&build_message(&Message::default())),
+        Message::default()
+    );
+}
+
+#[test]
+fn attributes_encode_and_decode_as_urlencoded_pairs() {
+    assert_eq!(
+        parse_message("]]>openui:content?library=support@1.2.0\nroot = A()").attributes,
+        vec![("library".to_owned(), "support@1.2.0".to_owned())]
+    );
+    let encoded = build_message(&Message {
+        content: "root = A()".to_owned(),
+        attributes: vec![
+            ("library".to_owned(), "support@1.2.0".to_owned()),
+            ("a b".to_owned(), "x+y@:/?&=".to_owned()),
+            ("keep".to_owned(), "*-._".to_owned()),
+            ("empty".to_owned(), String::new()),
+            (String::new(), "bare-key".to_owned()),
+        ],
+        ..Message::default()
+    });
+    assert!(encoded.starts_with(concat!(
+        "]]>openui:content?library=support%401.2.0",
+        "&a+b=x%2By%40%3A%2F%3F%26%3D",
+        "&keep=*-._",
+        "&empty=",
+        "&=bare-key\n"
+    )));
+    let reparsed = parse_message(&encoded);
+    assert_eq!(
+        reparsed.attributes,
+        vec![
+            ("library".to_owned(), "support@1.2.0".to_owned()),
+            ("a b".to_owned(), "x+y@:/?&=".to_owned()),
+            ("keep".to_owned(), "*-._".to_owned()),
+            ("empty".to_owned(), String::new()),
+            (String::new(), "bare-key".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn build_parse_roundtrips_marker_safe_messages() {
+    let cases = [
+        Message {
+            content: String::new(),
+            context: None,
+            attributes: Vec::new(),
+            ended: false,
+        },
+        Message {
+            content: String::new(),
+            context: None,
+            attributes: Vec::new(),
+            ended: true,
+        },
+        Message {
+            content: "\n".to_owned(),
+            context: None,
+            attributes: Vec::new(),
+            ended: false,
+        },
+        Message {
+            content: "a\n".to_owned(),
+            context: None,
+            attributes: Vec::new(),
+            ended: false,
+        },
+        Message {
+            content: "a\n\n".to_owned(),
+            context: None,
+            attributes: Vec::new(),
+            ended: true,
+        },
+        Message {
+            content: "a\r\nb\r\n".to_owned(),
+            context: None,
+            attributes: Vec::new(),
+            ended: false,
+        },
+        Message {
+            content: "title = TextContent(\"a ]]>openui:end\")".to_owned(),
+            context: Some(String::new()),
+            attributes: Vec::new(),
+            ended: true,
+        },
+        Message {
+            content: "body".to_owned(),
+            context: Some("ctx\n".to_owned()),
+            attributes: vec![
+                ("library".to_owned(), "support@1.2.0".to_owned()),
+                ("dup".to_owned(), "1".to_owned()),
+                ("dup".to_owned(), "2".to_owned()),
+            ],
+            ended: true,
+        },
+        Message {
+            content: "body\r\nline".to_owned(),
+            context: Some("a\r\nb\r\n".to_owned()),
+            attributes: Vec::new(),
+            ended: false,
+        },
+        Message {
+            content: "\nbody".to_owned(),
+            context: Some("\n".to_owned()),
+            attributes: vec![("flag".to_owned(), String::new())],
+            ended: true,
+        },
+    ];
+    for message in cases {
+        let built = build_message(&message);
+        assert_eq!(parse_message(&built), message, "built message: {built:?}");
+    }
+}
+
+#[test]
+fn crate_root_reexports_message_api() {
     let message: Message = crabui::message::parse_message("plain");
     assert_eq!(message.content, "plain");
+    let built: String = crabui::build_message(&message);
+    assert_eq!(built, "]]>openui:content\nplain");
+    assert_eq!(
+        crabui::parse_message(&built),
+        Message {
+            content: "plain".to_owned(),
+            ..Message::default()
+        }
+    );
 }
