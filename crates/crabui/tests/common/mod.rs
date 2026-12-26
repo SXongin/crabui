@@ -1,6 +1,6 @@
 //! Shared helpers for tests that read the vendored OpenUI 1.0 snapshot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -395,6 +395,148 @@ fn object_entry_claims(expected: &Value, actual: &Value) -> bool {
                 actual_value == expected_value
             })
     })
+}
+
+/// Optional issue reference attached to a strict xfail manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XfailIssue {
+    /// Numeric issue number, for example `37`.
+    Number(u64),
+    /// Text issue reference, for example `"#37"`.
+    Text(String),
+}
+
+/// One entry in the strict xfail manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XfailEntry {
+    reason: String,
+    milestone: String,
+    issue: Option<XfailIssue>,
+}
+
+impl XfailEntry {
+    /// Non-empty reason the fixture is expected to fail.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// Target conformance milestone for the expected failure.
+    pub fn milestone(&self) -> &str {
+        &self.milestone
+    }
+
+    /// Optional issue reference tracking the expected failure.
+    pub fn issue(&self) -> Option<&XfailIssue> {
+        self.issue.as_ref()
+    }
+}
+
+/// Strict xfail manifest keyed by snapshot-relative fixture id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XfailManifest {
+    entries: BTreeMap<String, XfailEntry>,
+}
+
+impl XfailManifest {
+    /// Parses a manifest from JSON text, rejecting malformed entries.
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(input)
+            .map_err(|error| format!("invalid xfail manifest JSON: {error}"))?;
+        Self::from_value(&value)
+    }
+
+    /// Builds a manifest from a parsed JSON value, rejecting malformed entries.
+    pub fn from_value(value: &Value) -> Result<Self, String> {
+        let Some(object) = value.as_object() else {
+            return Err("xfail manifest must be a JSON object".to_owned());
+        };
+        let mut entries = BTreeMap::new();
+        for (id, raw_entry) in object {
+            if id.trim().is_empty() {
+                return Err("xfail manifest fixture id must not be empty".to_owned());
+            }
+            let Some(entry_object) = raw_entry.as_object() else {
+                return Err(format!("xfail entry for {id:?} must be a JSON object"));
+            };
+            for key in entry_object.keys() {
+                if !matches!(key.as_str(), "reason" | "milestone" | "issue") {
+                    return Err(format!("xfail entry for {id:?} has unknown field {key:?}"));
+                }
+            }
+            let reason = required_manifest_string(id, entry_object, "reason")?;
+            let milestone = required_manifest_string(id, entry_object, "milestone")?;
+            let issue = match entry_object.get("issue") {
+                None => None,
+                Some(Value::Number(number)) => {
+                    let Some(number) = number.as_u64() else {
+                        return Err(format!(
+                            "xfail entry for {id:?} has invalid issue number {number}"
+                        ));
+                    };
+                    Some(XfailIssue::Number(number))
+                }
+                Some(Value::String(text)) => {
+                    if text.trim().is_empty() {
+                        return Err(format!(
+                            "xfail entry for {id:?} has an empty issue reference"
+                        ));
+                    }
+                    Some(XfailIssue::Text(text.clone()))
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "xfail entry for {id:?} has invalid issue value {other}"
+                    ));
+                }
+            };
+            entries.insert(
+                id.clone(),
+                XfailEntry {
+                    reason,
+                    milestone,
+                    issue,
+                },
+            );
+        }
+        Ok(Self { entries })
+    }
+
+    /// Number of manifest entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the manifest has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up a manifest entry by fixture id.
+    pub fn get(&self, id: &str) -> Option<&XfailEntry> {
+        self.entries.get(id)
+    }
+
+    /// Manifest fixture ids in deterministic sorted order.
+    pub fn ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.entries.keys().map(String::as_str)
+    }
+}
+
+fn required_manifest_string(
+    id: &str,
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<String, String> {
+    match object.get(field) {
+        None => Err(format!(
+            "xfail entry for {id:?} is missing required field {field:?}"
+        )),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        Some(Value::String(_)) => Err(format!("xfail entry for {id:?} has empty {field}")),
+        Some(other) => Err(format!(
+            "xfail entry for {id:?} field {field:?} must be a string, got {other}"
+        )),
+    }
 }
 
 /// A conformance fixture case directory.
