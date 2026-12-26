@@ -10,7 +10,7 @@ use super::evaluated::{
     Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
 };
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
-use super::{HARD_DEPTH_CEILING, StatementKind};
+use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit};
 
 pub(super) struct Evaluation {
     pub(super) entry: Option<String>,
@@ -216,7 +216,7 @@ impl Evaluator<'_> {
                 };
             }
             if self.active.len() >= self.traversal_depth_limit() {
-                self.report_limit(name);
+                self.report_reference_limit(name);
                 return EvalResult {
                     node: Node::Value(Value::Null),
                     unresolved: true,
@@ -237,36 +237,43 @@ impl Evaluator<'_> {
     }
 
     fn traversal_depth_limit(&self) -> usize {
-        if self.max_traversal_depth == 0 {
-            HARD_DEPTH_CEILING
-        } else {
-            self.max_traversal_depth
-        }
+        effective_depth_limit(self.max_traversal_depth)
     }
 
-    fn report_limit(&mut self, statement_id: &str) {
-        if !self.reported_limit.insert(statement_id.to_owned()) {
+    fn report_limit(&mut self, statement_id: &str, kind: &str, message: String) {
+        if !self.reported_limit.insert(format!("{kind}:{statement_id}")) {
             return;
         }
-        let limit = self.traversal_depth_limit();
         self.diagnostics.push(
-            Diagnostic::new(
-                DiagnosticSource::Parser,
-                codes::LIMIT_EXCEEDED,
-                format!("statement reference nesting exceeds limit of {limit}"),
-            )
-            .with_statement_id(statement_id.to_owned()),
+            Diagnostic::new(DiagnosticSource::Parser, codes::LIMIT_EXCEEDED, message)
+                .with_statement_id(statement_id.to_owned()),
         );
     }
 
+    fn report_reference_limit(&mut self, statement_id: &str) {
+        let limit = self.traversal_depth_limit();
+        let message = if self.max_traversal_depth == 0 {
+            format!("statement reference nesting exceeds stack-safety ceiling of {limit}")
+        } else {
+            format!("statement reference nesting exceeds limit of {limit}")
+        };
+        self.report_limit(statement_id, "reference", message);
+    }
+
     fn eval_expr(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
-        if self.eval_depth >= HARD_DEPTH_CEILING.saturating_mul(2) {
+        if self.eval_depth >= HARD_EVAL_DEPTH_CEILING {
             let statement_id = self
                 .active
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "?".to_owned());
-            self.report_limit(&statement_id);
+            self.report_limit(
+                &statement_id,
+                "evaluation",
+                format!(
+                    "evaluation nesting exceeds stack-safety ceiling of {HARD_EVAL_DEPTH_CEILING}"
+                ),
+            );
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: true,

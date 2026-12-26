@@ -19,8 +19,20 @@ use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
 use crate::value::Object;
 
-/// Hard stack-safety ceiling used even when a host disables the nesting limit.
-pub(super) const HARD_DEPTH_CEILING: usize = 1024;
+/// Inherent stack-safety ceiling used even when a host disables the configured
+/// nesting limit (ADR 0007 amendment).
+pub(super) const HARD_DEPTH_CEILING: usize = 128;
+
+/// Hard ceiling for nested evaluator frames, derived from [`HARD_DEPTH_CEILING`].
+pub(super) const HARD_EVAL_DEPTH_CEILING: usize = HARD_DEPTH_CEILING * 2;
+
+pub(super) fn effective_depth_limit(configured: usize) -> usize {
+    if configured == 0 {
+        HARD_DEPTH_CEILING
+    } else {
+        configured
+    }
+}
 
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
@@ -184,14 +196,16 @@ fn parse_with_inner(source: &str, library: &ValidatedLibrary, limits: &Limits) -
             Err(syntax::ParseError::Syntax) => {}
             Err(syntax::ParseError::NestingDepth { statement_id, span }) => {
                 let mapped = prepared.span(span.start, span.end);
+                let effective = effective_depth_limit(max_nesting_depth);
+                let message = if max_nesting_depth == 0 {
+                    format!("statement nesting exceeds stack-safety ceiling of {effective}")
+                } else {
+                    format!("statement nesting exceeds limit of {effective}")
+                };
                 diagnostics.push(
-                    Diagnostic::new(
-                        DiagnosticSource::Parser,
-                        codes::LIMIT_EXCEEDED,
-                        format!("statement nesting exceeds limit of {max_nesting_depth}"),
-                    )
-                    .with_statement_id(statement_id)
-                    .with_span(mapped),
+                    Diagnostic::new(DiagnosticSource::Parser, codes::LIMIT_EXCEEDED, message)
+                        .with_statement_id(statement_id)
+                        .with_span(mapped),
                 );
             }
         }

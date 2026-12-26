@@ -2,14 +2,20 @@
 //!
 //! [`Limits`] is the single host-configurable configuration type shared by
 //! parsing, streaming, and runtime evaluation. A value of `0` disables the
-//! corresponding limit. Enforcement semantics live with the parser and
-//! runtime that consume this configuration.
+//! corresponding configured limit. The parser and evaluator still enforce an
+//! inherent fixed stack-safety ceiling for nesting and recursion even when
+//! `max_nesting_depth` is `0` (ADR 0007 amendment); violating that ceiling
+//! reports a non-fatal `limit-exceeded` with the effective enforced bound.
+//! Enforcement semantics live with the parser and runtime that consume this
+//! configuration.
 
 /// Safety limits applied to untrusted OpenUI programs.
 ///
 /// Defaults follow ADR 0007: 256 KiB of source, 4,096 statements, nesting
 /// depth 64, 100,000 evaluation steps per revision, and 1,024 bytes per regex
-/// pattern. Setting any field to `0` disables that limit.
+/// pattern. Setting any field to `0` disables that configured limit; nesting
+/// and evaluator traversal still have the inherent stack-safety ceiling
+/// described in the ADR 0007 amendment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -43,7 +49,8 @@ impl Limits {
         self.max_statements
     }
 
-    /// Maximum nesting depth when parsing (`0` disables the limit).
+    /// Maximum nesting depth when parsing (`0` disables the configured limit;
+    /// the inherent stack-safety ceiling still applies).
     pub fn max_nesting_depth(&self) -> usize {
         self.max_nesting_depth
     }
@@ -73,6 +80,9 @@ impl Limits {
     }
 
     /// Returns a copy configured with a new maximum nesting depth.
+    ///
+    /// Setting the depth to `0` disables the configured limit; the inherent
+    /// stack-safety ceiling still applies.
     #[must_use]
     pub fn with_max_nesting_depth(mut self, max_nesting_depth: usize) -> Self {
         self.max_nesting_depth = max_nesting_depth;
