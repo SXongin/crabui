@@ -184,7 +184,9 @@ fn matches_pattern(value: &Value, pattern: &str, limits: &Limits) -> bool {
     if max_bytes > 0 && pattern.len() > max_bytes {
         return false;
     }
-    let translated = translate_ecmascript_pattern(pattern);
+    let Some(translated) = translate_ecmascript_pattern(pattern) else {
+        return false;
+    };
     match regex::RegexBuilder::new(&translated).build() {
         Ok(regex) => regex.is_match(text),
         Err(_) => false,
@@ -193,7 +195,11 @@ fn matches_pattern(value: &Value, pattern: &str, limits: &Limits) -> bool {
 
 const ECMA_SPACE_CLASS: &str = "\\t\\n\\u{000B}\\f\\r \\u{00A0}\\u{1680}\\u{2000}-\\u{200A}\\u{2028}\\u{2029}\\u{202F}\\u{205F}\\u{3000}\\u{FEFF}";
 
-fn translate_ecmascript_pattern(pattern: &str) -> String {
+/// Translates the ECMAScript-compatible pattern subset into Rust regex syntax.
+///
+/// Returns `None` for constructs that cannot be mapped without risking a
+/// silent Rust-regex divergence, so callers fail the field safely.
+fn translate_ecmascript_pattern(pattern: &str) -> Option<String> {
     let characters: Vec<char> = pattern.chars().collect();
     let mut output = String::with_capacity(pattern.len());
     let mut index = 0usize;
@@ -202,29 +208,20 @@ fn translate_ecmascript_pattern(pattern: &str) -> String {
         let character = characters[index];
         if character == '\\' {
             if index + 1 >= characters.len() {
-                output.push('\\');
-                index += 1;
-                continue;
+                return None;
             }
             let escaped = characters[index + 1];
             match escaped {
-                'd' => push_shorthand(&mut output, in_class, "0-9"),
-                'w' => push_shorthand(&mut output, in_class, "0-9A-Za-z_"),
-                's' => push_shorthand(&mut output, in_class, ECMA_SPACE_CLASS),
-                'D' | 'W' | 'S' => {
-                    if in_class {
-                        output.push('\\');
-                        output.push(escaped);
-                    } else {
-                        output.push_str("[^");
-                        match escaped {
-                            'D' => output.push_str("0-9"),
-                            'W' => output.push_str("0-9A-Za-z_"),
-                            _ => output.push_str(ECMA_SPACE_CLASS),
-                        }
-                        output.push(']');
-                    }
-                }
+                'd' => push_shorthand(&mut output, false, "0-9"),
+                'D' => push_shorthand(&mut output, true, "0-9"),
+                'w' => push_shorthand(&mut output, false, "0-9A-Za-z_"),
+                'W' => push_shorthand(&mut output, true, "0-9A-Za-z_"),
+                's' => push_shorthand(&mut output, false, ECMA_SPACE_CLASS),
+                'S' => push_shorthand(&mut output, true, ECMA_SPACE_CLASS),
+                'b' if in_class => output.push_str("\\u{0008}"),
+                'b' => output.push_str("\\b"),
+                'B' if in_class => return None,
+                'B' => output.push_str("\\B"),
                 'u' => {
                     if index + 2 < characters.len() && characters[index + 2] == '{' {
                         output.push_str("\\u");
@@ -244,9 +241,12 @@ fn translate_ecmascript_pattern(pattern: &str) -> String {
                         index += 6;
                         continue;
                     }
-                    output.push_str("\\u");
+                    return None;
                 }
                 '/' => output.push('/'),
+                // Rust-only escapes with different ECMAScript meanings fail
+                // safely instead of silently compiling as Rust syntax.
+                'A' | 'z' | 'a' | 'e' | 'p' | 'P' | 'U' => return None,
                 other => {
                     output.push('\\');
                     output.push(other);
@@ -255,17 +255,41 @@ fn translate_ecmascript_pattern(pattern: &str) -> String {
             index += 2;
             continue;
         }
+        if in_class {
+            match character {
+                ']' => {
+                    in_class = false;
+                    output.push(']');
+                }
+                '[' => output.push_str("\\["),
+                '-' if index + 1 < characters.len() && characters[index + 1] == '-' => {
+                    output.push_str("[-][-]");
+                    index += 2;
+                    continue;
+                }
+                '&' if index + 1 < characters.len() && characters[index + 1] == '&' => {
+                    output.push_str("[&][&]");
+                    index += 2;
+                    continue;
+                }
+                '~' if index + 1 < characters.len() && characters[index + 1] == '~' => {
+                    output.push_str("[~][~]");
+                    index += 2;
+                    continue;
+                }
+                _ => output.push(character),
+            }
+            index += 1;
+            continue;
+        }
         match character {
             '[' => {
                 in_class = true;
                 output.push(character);
             }
-            ']' => {
-                in_class = false;
-                output.push(character);
-            }
-            '.' if !in_class => output.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
-            '(' if !in_class => {
+            ']' => output.push_str("\\]"),
+            '.' => output.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
+            '(' => {
                 if index + 3 < characters.len()
                     && characters[index + 1] == '?'
                     && characters[index + 2] == '<'
@@ -281,17 +305,16 @@ fn translate_ecmascript_pattern(pattern: &str) -> String {
         }
         index += 1;
     }
-    output
+    if in_class { None } else { Some(output) }
 }
 
-fn push_shorthand(output: &mut String, in_class: bool, content: &str) {
-    if in_class {
-        output.push_str(content);
-    } else {
-        output.push('[');
-        output.push_str(content);
-        output.push(']');
+fn push_shorthand(output: &mut String, negated: bool, content: &str) {
+    output.push('[');
+    if negated {
+        output.push('^');
     }
+    output.push_str(content);
+    output.push(']');
 }
 
 fn length_bound(rules: &crate::value::Object, rule: ValidationRule) -> Option<f64> {
@@ -354,7 +377,25 @@ fn ecma_parse_float_is_not_nan(text: &str) -> bool {
 }
 
 fn is_ecma_whitespace(character: char) -> bool {
-    character.is_whitespace() || character == '\u{FEFF}'
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 fn is_email(value: &Value) -> bool {
