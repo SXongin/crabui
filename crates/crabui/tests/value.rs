@@ -256,7 +256,7 @@ fn object_serializes_and_deserializes_in_insertion_order() {
             Value::Number(number(2.0)),
         ]))
     );
-    assert_eq!(format!("{object:?}").contains("Object"), true);
+    assert!(format!("{object:?}").contains("Object"));
 }
 
 #[test]
@@ -295,4 +295,107 @@ fn object_serde_json_conversions_preserve_order_and_check_numbers() {
     let borrowed_map = borrowed.as_object().expect("json object");
     let from_borrowed = Object::try_from(borrowed_map).expect("convert borrowed map");
     assert_eq!(from_borrowed.keys().collect::<Vec<_>>(), vec!["b", "a"]);
+}
+
+#[test]
+fn value_from_f64_collapses_non_finite_inputs_to_null() {
+    assert_eq!(
+        Value::from_f64(2.5),
+        Value::Number(Number::new(2.5).expect("finite"))
+    );
+    assert_eq!(Value::from_f64(f64::NAN), Value::Null);
+    assert_eq!(Value::from_f64(f64::INFINITY), Value::Null);
+    assert_eq!(Value::from_f64(f64::NEG_INFINITY), Value::Null);
+    assert_eq!(
+        Value::from_f64(-0.0),
+        Value::Number(Number::new(0.0).expect("finite"))
+    );
+}
+
+#[test]
+fn value_json_conversion_covers_every_variant_in_order() {
+    let mut nested = Object::new();
+    nested.insert("z", Value::Bool(true));
+    nested.insert(
+        "a",
+        Value::Array(vec![Value::Null, Value::String("text".to_owned())]),
+    );
+
+    let value = Value::Array(vec![
+        Value::Null,
+        Value::Bool(false),
+        Value::Number(number(3.0)),
+        Value::String("hello".to_owned()),
+        Value::Object(nested),
+    ]);
+
+    let json = value.to_json();
+    assert_eq!(
+        serde_json::to_string(&json).expect("serialize json"),
+        r#"[null,false,3,"hello",{"z":true,"a":[null,"text"]}]"#
+    );
+    assert_eq!(Value::from_json(json.clone()).expect("from json"), value);
+    assert_eq!(Value::try_from(&json).expect("try from json ref"), value);
+    let back: serde_json::Value = value.clone().into();
+    assert_eq!(back, json);
+    let borrowed: serde_json::Value = (&value).into();
+    assert_eq!(borrowed, json);
+
+    // Conversion from a borrowed JSON value keeps object key order.
+    let ordered =
+        serde_json::from_str::<serde_json::Value>(r#"{"second":1,"first":2}"#).expect("json");
+    let converted = Value::try_from(&ordered).expect("convert ordered json");
+    let Value::Object(object) = &converted else {
+        panic!("expected object");
+    };
+    assert_eq!(object.keys().collect::<Vec<_>>(), vec!["second", "first"]);
+    assert_eq!(
+        serde_json::to_string(&converted).expect("serialize converted"),
+        r#"{"second":1,"first":2}"#
+    );
+}
+
+#[test]
+fn value_json_conversion_propagates_checked_number_errors() {
+    let unrepresentable = serde_json::json!({"huge": u64::MAX});
+    assert_eq!(
+        Value::from_json(unrepresentable.clone()),
+        Err(JsonError::UnrepresentableNumber)
+    );
+    assert_eq!(
+        Value::try_from(&unrepresentable),
+        Err(JsonError::UnrepresentableNumber)
+    );
+
+    let nested = serde_json::json!([1, {"big": 9007199254740993_u64}]);
+    assert_eq!(
+        Value::from_json(nested),
+        Err(JsonError::UnrepresentableNumber)
+    );
+}
+
+#[test]
+fn value_serialization_is_deterministic_and_deserializes_ordered() {
+    let mut object = Object::new();
+    object.insert("b", Value::Number(number(2.0)));
+    object.insert("a", Value::String("one".to_owned()));
+    let value = Value::Object(object);
+
+    let first = serde_json::to_string(&value).expect("serialize value");
+    let second = serde_json::to_string(&value).expect("serialize value again");
+    assert_eq!(first, second);
+    assert_eq!(first, r#"{"b":2,"a":"one"}"#);
+
+    let parsed: Value =
+        serde_json::from_str(r#"{"b":2,"a":"one","c":[true,null]}"#).expect("deserialize value");
+    let Value::Object(parsed_object) = parsed else {
+        panic!("expected object");
+    };
+    assert_eq!(
+        parsed_object.keys().collect::<Vec<_>>(),
+        vec!["b", "a", "c"]
+    );
+    assert_eq!(parsed_object.get("b"), Some(&Value::Number(number(2.0))));
+
+    assert!(serde_json::from_str::<Value>(r#"{"huge":18446744073709551615}"#).is_err());
 }
