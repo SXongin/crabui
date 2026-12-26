@@ -112,6 +112,63 @@ impl Diagnostic {
         }
     }
 
+    /// Attaches the statement identifier this diagnostic points at.
+    #[must_use]
+    pub fn with_statement_id(mut self, statement_id: impl Into<String>) -> Self {
+        self.statement_id = Some(statement_id.into());
+        self
+    }
+
+    /// Attaches the component name associated with this diagnostic.
+    #[must_use]
+    pub fn with_component(mut self, component: impl Into<String>) -> Self {
+        self.component = Some(component.into());
+        self
+    }
+
+    /// Attaches a prop or JSON Pointer path inside the offending value.
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Attaches a short signature or available-names hint.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// Attaches the tool name for a query or mutation diagnostic.
+    #[must_use]
+    pub fn with_tool_name(mut self, tool_name: impl Into<String>) -> Self {
+        self.tool_name = Some(tool_name.into());
+        self
+    }
+
+    /// Attaches a UTF-8 byte span in the source program.
+    ///
+    /// Spans are Rust-side metadata and are never serialized.
+    #[must_use]
+    pub fn with_span(mut self, span: Span) -> Self {
+        self.span = Some(span);
+        self
+    }
+
+    /// Marks the diagnostic with the given severity.
+    #[must_use]
+    pub fn with_severity(mut self, severity: DiagnosticSeverity) -> Self {
+        self.severity = Some(severity);
+        self
+    }
+
+    /// Marks the diagnostic as a non-fatal warning.
+    #[must_use]
+    pub fn with_warning(self) -> Self {
+        self.with_severity(DiagnosticSeverity::Warning)
+    }
+
     /// Pipeline stage that produced this diagnostic.
     pub fn source(&self) -> DiagnosticSource {
         self.source
