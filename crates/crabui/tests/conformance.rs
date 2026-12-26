@@ -10,7 +10,10 @@ use common::{
     compare_expected_result, discover_area_fixture_ids, discover_fixture_ids, discover_fixtures,
     load_validated_library, load_xfail_manifest, strict_xfail_accounting,
 };
-use crabui::parser::{ComponentInstance, Node, ProgramSnapshot, parse};
+use crabui::parser::{
+    ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot,
+    parse_with_functions,
+};
 use crabui::value::Value as OpenValue;
 use crabui::{DiagnosticSource, ValidatedLibrary};
 use serde_json::{Value, json};
@@ -673,7 +676,22 @@ fn component_to_json(component: &ComponentInstance) -> Value {
     })
 }
 
-fn run_fixture(case: &FixtureCase, library: &ValidatedLibrary) -> ConformanceOutcome {
+fn fixture_functions() -> CustomFunctions {
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", |args: &[OpenValue]| match args {
+        [OpenValue::String(text)] => Ok(OpenValue::String(text.to_uppercase())),
+        _ => Err(CustomFunctionError::new(
+            "Upper expects one string argument",
+        )),
+    });
+    functions
+}
+
+fn run_fixture(
+    case: &FixtureCase,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+) -> ConformanceOutcome {
     if let Some(mismatch) = validation_skeleton_mismatch(case) {
         return ConformanceOutcome::Fail(vec![mismatch]);
     }
@@ -690,7 +708,7 @@ fn run_fixture(case: &FixtureCase, library: &ValidatedLibrary) -> ConformanceOut
         FixtureInput::Input(text) => (text, false),
         FixtureInput::Chunks(chunks) => (chunks.join(""), true),
     };
-    let snapshot = parse(&source, library);
+    let snapshot = parse_with_functions(&source, library, functions);
     let actual = program_summary(&snapshot);
     let mut mismatches = compare_expected_result(&expected, &actual);
     if case.patch().is_some() {
@@ -729,7 +747,10 @@ fn run_area(
 fn run_area_conformance(area: &str) {
     let manifest = load_xfail_manifest();
     let library = load_validated_library();
-    let failures = run_area(area, &manifest, |case| run_fixture(case, &library));
+    let functions = fixture_functions();
+    let failures = run_area(area, &manifest, |case| {
+        run_fixture(case, &library, &functions)
+    });
     if !failures.is_empty() {
         panic!("{area} conformance area failed:\n{}", failures.join("\n"));
     }
@@ -778,9 +799,10 @@ fn streaming_area_conformance() {
 #[test]
 fn program_adapter_reports_deterministic_results_for_every_fixture() {
     let library = load_validated_library();
+    let functions = fixture_functions();
     for case in discover_fixtures() {
-        let first = run_fixture(&case, &library);
-        let second = run_fixture(&case, &library);
+        let first = run_fixture(&case, &library, &functions);
+        let second = run_fixture(&case, &library, &functions);
         assert_eq!(
             first,
             second,

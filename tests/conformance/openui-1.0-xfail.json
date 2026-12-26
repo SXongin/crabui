@@ -55,15 +55,7 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "errors/014-function-literal-args": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "evaluation/001-kind-classify": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "evaluation/010-function-registered": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
