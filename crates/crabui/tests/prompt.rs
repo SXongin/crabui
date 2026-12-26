@@ -769,3 +769,84 @@ fn prompts_contain_no_locale_copy() {
         }
     }
 }
+
+#[test]
+fn multiline_and_control_whitespace_descriptions_stay_on_one_line() {
+    let library = validate(json!({
+        "root": "Card",
+        "schema": {
+            "properties": {
+                "Card": {"$ref": "#/$defs/Card"},
+                "Label": {"$ref": "#/$defs/Label"}
+            },
+            "$defs": {
+                "Card": {
+                    "type": "object",
+                    "description": " Line one\nLine two\r\nLine three\tTabbed   spaced\u{2028}Separator\u{000B}Vertical ",
+                    "properties": {
+                        "title": {"type": "string"}
+                    },
+                    "required": ["title"]
+                },
+                "Label": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"}
+                    },
+                    "required": ["text"]
+                }
+            },
+            "functions": {
+                "Format": {
+                    "description": "First\nSecond\r\nThird",
+                    "params": {
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                        "required": ["value"]
+                    },
+                    "returns": {"type": "string"}
+                }
+            },
+            "actions": {
+                "Copy": {
+                    "description": "Copy\tline\nbreak",
+                    "params": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"]
+                    }
+                }
+            }
+        },
+        "components": {
+            "Card": {"signature": "Card()", "description": "stored\nstale"},
+            "Label": {"signature": "Label(text: string)", "description": "Stored\nfallback description"}
+        },
+        "functions": {
+            "Format": {"signature": "Format()", "description": "stored\nstale"}
+        },
+        "actions": {
+            "Copy": {"signature": "Copy()", "description": "stored\nstale"}
+        }
+    }));
+
+    let prompt = generate_system_prompt(&library, &PromptOptions::default());
+    let expected_lines = [
+        "Card(title: string) — Line one Line two Line three Tabbed spaced Separator Vertical",
+        "Label(text: string) — Stored fallback description",
+        "@Format(value: string) → string — First Second Third",
+        "@Copy(text: string) — Copy line break",
+    ];
+    for expected in expected_lines {
+        assert!(
+            prompt.lines().any(|line| line == expected),
+            "expected one-line entry {expected:?}\n--- prompt ---\n{prompt}"
+        );
+    }
+    for fragment in ["Line two", "Line three", "Second", "line"] {
+        assert!(
+            !prompt.lines().any(|line| line.trim() == fragment),
+            "description fragment {fragment:?} must not appear as its own line"
+        );
+    }
+}

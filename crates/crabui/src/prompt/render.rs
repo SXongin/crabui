@@ -106,10 +106,29 @@ fn syntax_section(library: &ValidatedLibrary, bindings: bool) -> String {
 }
 
 fn format_entry(signature: &str, description: Option<&str>) -> String {
-    match description {
+    match description.map(single_line) {
         Some(description) if !description.is_empty() => format!("{signature} — {description}"),
         _ => signature.to_owned(),
     }
+}
+
+fn single_line(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for character in text.chars() {
+        if character.is_whitespace() || character.is_control() {
+            if !output.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                output.push(' ');
+                pending_space = false;
+            }
+            output.push(character);
+        }
+    }
+    output
 }
 
 fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {

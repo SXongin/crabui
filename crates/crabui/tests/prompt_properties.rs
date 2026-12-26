@@ -6,14 +6,24 @@ use crabui::prompt::{PromptOptions, ToolDescriptor, generate_system_prompt};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
-fn small_text() -> impl Strategy<Value = String> {
+fn text_chunk() -> impl Strategy<Value = String> {
     any::<String>().prop_map(|value| {
         value
             .chars()
             .filter(|character| !character.is_control())
-            .take(16)
+            .take(8)
             .collect()
     })
+}
+
+fn small_text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        text_chunk(),
+        (text_chunk(), text_chunk()).prop_map(|(first, second)| format!("{first}\n{second}")),
+        (text_chunk(), text_chunk()).prop_map(|(first, second)| format!("{first}\r\n\t{second}")),
+        (text_chunk(), text_chunk())
+            .prop_map(|(first, second)| format!("{first}\u{2028}{second}\u{000B}")),
+    ]
 }
 
 #[derive(Debug, Clone)]
