@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crabui::{LibrarySpec, ValidatedLibrary};
 use serde_json::Value;
 
 /// Path of the snapshot relative to the `crabui` crate manifest directory.
@@ -76,6 +77,20 @@ pub fn load_library() -> Value {
 /// Reads the shared snapshot `library.json` as raw text.
 pub fn load_library_text() -> String {
     read_text("library.json")
+}
+
+/// Parses the shared snapshot `library.json` into a lossless `LibrarySpec`.
+pub fn load_library_spec() -> LibrarySpec {
+    let text = load_library_text();
+    LibrarySpec::from_json_str(&text)
+        .unwrap_or_else(|errors| panic!("failed to parse vendored library.json: {errors}"))
+}
+
+/// Loads and validates the shared snapshot `library.json`.
+pub fn load_validated_library() -> ValidatedLibrary {
+    load_library_spec()
+        .validate()
+        .unwrap_or_else(|errors| panic!("failed to validate vendored library.json: {errors}"))
 }
 
 /// A conformance fixture case directory.
