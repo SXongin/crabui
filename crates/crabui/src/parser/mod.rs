@@ -13,6 +13,7 @@ mod evaluated;
 mod lexer;
 mod ops;
 mod source;
+mod stream;
 mod syntax;
 mod validate;
 
@@ -43,6 +44,7 @@ pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,
 };
+pub use stream::{StreamParser, StreamSnapshot};
 
 /// The kind of an OpenUI statement, classified in `language.md` §2.1 order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -270,8 +272,9 @@ fn parse_with_inner(
             state_defaults: Object::new(),
         };
     }
+    let ast_refs: Vec<&syntax::StatementAst> = asts.iter().collect();
     let evaluation = eval::analyze(
-        &asts,
+        &ast_refs,
         library,
         functions,
         max_nesting_depth,
