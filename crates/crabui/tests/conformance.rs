@@ -505,6 +505,49 @@ fn expected_comparison_checks_error_objects_on_listed_structural_fields() {
     );
 }
 
+#[test]
+fn expected_comparison_distinguishes_null_error_object_fields_from_omitted_fields() {
+    let mut null_path_expected = expected_base();
+    null_path_expected["errorObjects"] = json!([
+        {"source": "parser", "code": "missing-required", "path": null}
+    ]);
+    let mut omitted_path_actual = expected_base();
+    omitted_path_actual["errorObjects"] = json!([
+        {"source": "parser", "code": "missing-required"}
+    ]);
+    let mismatches = compare_expected_result(&null_path_expected, &omitted_path_actual);
+    assert!(
+        mismatches
+            .iter()
+            .any(|line| line.starts_with("errorObjects:")),
+        "explicit null path must not match an omitted actual path: {mismatches:?}"
+    );
+
+    let mut explicit_null_actual = expected_base();
+    explicit_null_actual["errorObjects"] = json!([
+        {"source": "parser", "code": "missing-required", "path": null}
+    ]);
+    assert_eq!(
+        compare_expected_result(&null_path_expected, &explicit_null_actual),
+        Vec::<String>::new(),
+        "explicit null path must match an explicit null actual path"
+    );
+
+    let mut omitted_path_expected = expected_base();
+    omitted_path_expected["errorObjects"] = json!([
+        {"source": "parser", "code": "missing-required"}
+    ]);
+    let mut null_path_actual = expected_base();
+    null_path_actual["errorObjects"] = json!([
+        {"source": "parser", "code": "missing-required", "path": null}
+    ]);
+    assert_eq!(
+        compare_expected_result(&omitted_path_expected, &null_path_actual),
+        Vec::<String>::new(),
+        "an omitted expected key is not compared"
+    );
+}
+
 const PLACEHOLDER_PROGRAM_MISMATCH: &str = "program conformance runner is unimplemented in Spec 1";
 const PLACEHOLDER_INTERACTION_MISMATCH: &str =
     "interaction conformance runner is unimplemented in Spec 1";

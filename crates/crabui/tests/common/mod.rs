@@ -402,9 +402,7 @@ fn object_entry_claims(expected: &Value, actual: &Value) -> bool {
     expected.iter().all(|(key, expected_value)| {
         actual
             .get(key)
-            .map_or(expected_value.is_null(), |actual_value| {
-                actual_value == expected_value
-            })
+            .is_some_and(|actual_value| actual_value == expected_value)
     })
 }
 
