@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in CrabUI does not work as expected
+labels: [needs-triage, bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Before you start:
+
+        - Search [existing issues](https://github.com/SXongin/crabui/issues?q=is%3Aissue) — your problem may already be tracked.
+        - Do not open public issues for security vulnerabilities; use private reporting as described in [SECURITY.md](https://github.com/SXongin/crabui/blob/main/SECURITY.md).
+        - **Never paste secrets, tokens, or private data**; redact them from any code, JSON, or logs you include.
+  - type: input
+    id: version
+    attributes:
+      label: CrabUI version
+      description: The crate version and/or commit SHA where you observed the bug.
+      placeholder: "crate version or commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The smallest OpenUI Lang program, Rust snippet, or command that triggers the bug.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened? Paste error output or diagnostics if useful.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Rust version, crate/feature flags, related issues, ...
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed secrets and private data from everything I pasted or attached.
+          required: true
+        - label: This is not a security vulnerability (see SECURITY.md for private reporting).
+          required: true
