@@ -7,9 +7,11 @@
 //! [`message`] module parses and builds the tolerant `]]>openui:` message
 //! protocol. The [`prompt`] module turns a validated library and
 //! [`PromptOptions`] into the deterministic OpenUI 1.0 system prompt.
-//! [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
-//! [`limits`] defines the [`Limits`] safety configuration. Parser, runtime,
-//! and channel modules arrive with later feature specs.
+//! The [`value`] module provides the finite [`Value`], [`Number`], and
+//! insertion-ordered [`Object`] vocabulary with checked `serde_json`
+//! conversions. [`diagnostics`] defines the shared [`Diagnostic`] wire value,
+//! and [`limits`] defines the [`Limits`] safety configuration. Parser,
+//! runtime, and channel modules arrive with later feature specs.
 //!
 //! [OpenUI Lang]: https://github.com/thesysdev/openui
 
@@ -29,6 +31,7 @@ pub use library::{
 pub use limits::Limits;
 pub use message::{Message, build_message, parse_message};
 pub use prompt::{PromptOptions, generate_system_prompt};
+pub use value::{Number, Object, Value};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

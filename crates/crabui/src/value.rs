@@ -242,10 +242,10 @@ fn f64_to_json_number(value: f64) -> Option<serde_json::Number> {
         return Some(serde_json::Number::from(0_u64));
     }
     if value.fract() == 0.0 {
-        if value > 0.0 && value < 18_446_744_073_709_551_616.0 {
+        if (0.0..18_446_744_073_709_551_616.0).contains(&value) {
             return Some(serde_json::Number::from(value as u64));
         }
-        if value < 0.0 && value >= -9_223_372_036_854_775_808.0 {
+        if (-9_223_372_036_854_775_808.0..0.0).contains(&value) {
             return Some(serde_json::Number::from(value as i64));
         }
     }
@@ -284,6 +284,60 @@ pub enum Value {
     Array(Vec<Value>),
     /// Insertion-ordered key/value map.
     Object(Object),
+}
+
+impl Value {
+    /// Creates a numeric value, collapsing non-finite inputs to [`Value::Null`].
+    ///
+    /// OpenUI 1.0 evaluation collapses non-finite numeric results to null
+    /// (ADR 0005), so this constructor mirrors that rule for hosts and
+    /// evaluators constructing values from raw `f64` results.
+    pub fn from_f64(value: f64) -> Self {
+        match Number::new(value) {
+            Some(number) => Self::Number(number),
+            None => Self::Null,
+        }
+    }
+
+    /// Converts a `serde_json` value, checking numbers and preserving object
+    /// key order.
+    pub fn from_json(value: serde_json::Value) -> Result<Self, JsonError> {
+        value_from_json(value)
+    }
+
+    /// Converts this value to a `serde_json` value, preserving object key
+    /// order and encoding integral numbers canonically.
+    pub fn to_json(&self) -> serde_json::Value {
+        value_to_json_ref(self)
+    }
+}
+
+impl TryFrom<serde_json::Value> for Value {
+    type Error = JsonError;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        Self::from_json(value)
+    }
+}
+
+impl TryFrom<&serde_json::Value> for Value {
+    type Error = JsonError;
+
+    fn try_from(value: &serde_json::Value) -> Result<Self, Self::Error> {
+        value_ref_from_json(value)
+    }
+}
+
+impl From<Value> for serde_json::Value {
+    fn from(value: Value) -> Self {
+        value_to_json_ref(&value)
+    }
+}
+
+impl From<&Value> for serde_json::Value {
+    fn from(value: &Value) -> Self {
+        value_to_json_ref(value)
+    }
 }
 
 /// An insertion-ordered map of string keys to [`Value`]s.
