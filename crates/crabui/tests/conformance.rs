@@ -11,7 +11,7 @@ use common::{
     load_validated_library, load_xfail_manifest, strict_xfail_accounting,
 };
 use crabui::parser::{
-    ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot,
+    ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot, StreamParser,
     parse_with_functions,
 };
 use crabui::validation::validate_value;
@@ -555,7 +555,6 @@ fn expected_comparison_distinguishes_null_error_object_fields_from_omitted_field
     );
 }
 
-const STREAMING_UNIMPLEMENTED_MISMATCH: &str = "streaming parser is not implemented yet";
 const EDITING_UNIMPLEMENTED_MISMATCH: &str = "statement merge is not implemented yet";
 const SERIALIZATION_UNIMPLEMENTED_MISMATCH: &str = "canonical serialization is not implemented yet";
 
@@ -760,18 +759,34 @@ fn run_fixture(
             case.id()
         )
     });
-    let (source, streaming) = match input {
-        FixtureInput::Input(text) => (text, false),
-        FixtureInput::Chunks(chunks) => (chunks.join(""), true),
-    };
-    let snapshot = parse_with_functions(&source, library, functions);
-    let actual = program_summary(&snapshot);
-    let mut mismatches = compare_expected_result(&expected, &actual);
+    let mut mismatches = Vec::new();
+    match input {
+        FixtureInput::Input(source) => {
+            let snapshot = parse_with_functions(&source, library, functions);
+            let actual = program_summary(&snapshot);
+            mismatches.extend(compare_expected_result(&expected, &actual));
+        }
+        FixtureInput::Chunks(chunks) => {
+            let joined = chunks.join("");
+            let mut stream = StreamParser::new(library);
+            for chunk in &chunks {
+                stream.push(chunk);
+            }
+            let streamed = stream.finish();
+            let streamed_actual = program_summary(&streamed);
+            for mismatch in compare_expected_result(&expected, &streamed_actual) {
+                mismatches.push(format!("streamed finish: {mismatch}"));
+            }
+
+            let batch = parse_with_functions(&joined, library, functions);
+            let batch_actual = program_summary(&batch);
+            for mismatch in compare_expected_result(&expected, &batch_actual) {
+                mismatches.push(format!("batch parse: {mismatch}"));
+            }
+        }
+    }
     if case.patch().is_some() {
         mismatches.push(format!("{EDITING_UNIMPLEMENTED_MISMATCH}: {}", case.id()));
-    }
-    if streaming {
-        mismatches.push(format!("{STREAMING_UNIMPLEMENTED_MISMATCH}: {}", case.id()));
     }
     if case.id().contains("roundtrip") {
         mismatches.push(format!(
