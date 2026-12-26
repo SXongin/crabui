@@ -1,0 +1,547 @@
+# Codex reviews every non-draft in-repo PR on the two axes from CONTRIBUTING.md
+# "Reviewing" plus an adversarial pass, and approves it when the review finds
+# nothing blocking. That approval is the automated non-author review the
+# `main: review` ruleset needs (ADR 0010).
+#
+# The gate's provider, endpoint, model and secret are repository configuration,
+# not an ADR pin — this comment is the record of the defaults, and the switch
+# lives in repository settings rather than in this file:
+#
+#   vars.GATE_ENDPOINT   overrides the Responses endpoint
+#   vars.GATE_MODEL      overrides the model
+#   secrets.GATE_KEY     the provider key (falls back to OPENCODE_API_KEY)
+#
+# Unset, the defaults are OpenCode Go's Responses-compatible endpoint
+# (`https://opencode.ai/zen/go/v1/responses`, `gpt-6-luna`). Setting the three
+# repository values moves the gate to another provider THAT ACCEPTS A BEARER
+# TOKEN AT A RESPONSES ENDPOINT without a workflow commit — the reason this is
+# a switch and not a hard-coded lane. It is not a universal provider switch: a
+# lane that needs a different extra header is a workflow change.
+#
+# The action's Responses proxy points at the endpoint named by
+# `responses-api-endpoint`, keeping the key inside the proxy process, and runs
+# Codex read-only (`permission-profile: ":read-only"` with the action's default
+# safety strategy). GH_TOKEN stays on the gh steps only — never in the Codex
+# step's environment, where prompt-injected PR content could read it.
+#
+# The credential preflight is the one other consumer of the key: it hands the
+# key to curl through a 0600 config file rather than argv, and its step carries
+# no GH_TOKEN and no untrusted input. The probe sends only what the endpoint
+# needs (a bearer token and the OpenCode Go session header); a lane-specific
+# extra header is a per-provider detail and must not be hard-coded into the
+# shared check.
+#
+# Approval contract: this workflow posts the review itself and records the new
+# comment's ID as a step output; the approve step fetches exactly that comment
+# and approves only when its final line is `CODEX_REVIEW_VERDICT: PASS`.
+# Comment-ID anchoring prevents any other comment from shadowing or forging
+# the verdict.
+#
+# Linked issues: the prompt carries every issue the PR references — the body's
+# closing/ref keywords and the commits' `Refs:` trailers, deduplicated, body
+# references first, capped (`CODEX_MAX_LINKED_ISSUES`). A PR that references
+# nothing, or whose reference cannot be fetched, fails the prompt step before
+# Codex runs: the sandboxed reviewer can fetch nothing itself, and a review
+# that never saw a spec must not look complete. `edited` stays in the trigger
+# types so a body correction that adds a missing reference re-runs the gate by
+# itself, but only when no Codex review has yet been posted for the head: the
+# guard skips any event for a head that already has a review comment, so an
+# unchanged head is never re-reviewed and body edits after a review spend no
+# quota.
+#
+# Robustness: the Codex action is pinned to v1.16. v1.13 and later bound the
+# post-exit output drain and tear their own pipes down, so a surviving
+# descendant cannot keep the step open, and they require `setfacl`, which
+# GitHub's `ubuntu-24.04` image ships. The step is SHA-pinned and Dependabot
+# keeps the pin current. The Codex step stays bounded with its output salvaged
+# through the parser this workflow writes to `$RUNNER_TEMP` (never sourced from
+# the reviewed tree, which may predate it), so a hang cannot discard a finished
+# review.
+#
+# Credential preflight: a dead key must name itself. A minimal Responses call
+# (a 16-token cap, far below a review) before Codex carries the credential's
+# own status, and any non-200 fails with the endpoint, the status and the body.
+# The endpoint's `/v1/models` is unauthenticated, so only a real inference
+# request answers the question. The Go lane also needs an `x-opencode-session`
+# header, which the preflight sends. `GATE_ENDPOINT`/`GATE_MODEL` sit in the
+# job env so the check and the action share one definition.
+#
+# Publication and approval are two tiers: a review whose last line ends with
+# the verdict is published, while approval requires the marker to stand on its
+# own line, so a quoted marker can never approve a change. A same-job retry is
+# impossible: the action's drop-sudo safety strategy removes passwordless sudo,
+# so a second invocation in the job cannot start.
+#
+# Trust model: this is a `pull_request` workflow, so a same-repo PR runs the
+# workflow definition from its merge ref. Same-repo PR authors already have
+# write access (they can edit any workflow); fork PRs get no secrets and are
+# excluded below. If a stricter model is ever needed, moving the trigger to
+# `pull_request_target` is the hardening to evaluate.
+#
+# Requires the repository setting Actions -> General -> "Allow GitHub Actions
+# to create and approve pull requests". `require_last_push_approval` on the
+# `main: review` ruleset means every push must approve the newest commit; the
+# last step skips the approval when the PR head moved mid-run. Draft PRs are
+# skipped, so the draft -> ready flow spends no round on WIP pushes; a push to
+# a ready PR is its new head and triggers one round, cancelling an in-flight
+# run for the old head.
+name: Codex Review
+
+on:
+  pull_request:
+    # `synchronize` so a ready PR's new head always gets its own round (and
+    # cancels an in-flight review of the old head); drafts are skipped by the
+    # job condition. `edited` re-runs only when no review exists for the head.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    # Fork PRs never see secrets, so the model would have no API key to run
+    # with. Dependabot PRs are skipped for the same reason: their runs get no
+    # repository secrets, so `GATE_KEY`/`OPENCODE_API_KEY` would be empty. Drafts
+    # wait for ready_for_review; pushes to a draft are skipped, while a push to
+    # a ready PR runs the gate for its new head. Release PRs are skipped: their
+    # diff is a version bump of code already reviewed on main, and the cut
+    # merges with the admin bypass.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      !startsWith(github.head_ref || '', 'release/')
+    # Pinned below `ubuntu-latest`: the hosted image moved to ubuntu-26.04,
+    # where the action's `drop-sudo` socket ACL dies with `Could not restrict
+    # access to /run/dbus/system_bus_socket` and then `/usr/bin/sudo exited
+    # with code 1` even with `/usr/bin/setfacl` present and `/run` a tmpfs.
+    # ubuntu-24.04 runs the same action, pin and model. Unpin when codex-action
+    # supports 26.04 (track its releases).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      # The provider is configuration, and the switch is repository settings:
+      # set `vars.GATE_ENDPOINT` / `vars.GATE_MODEL` and the `GATE_KEY` secret
+      # to move the gate to another Responses provider that accepts a bearer
+      # token, without editing this file. A provider needing a different extra
+      # header is a workflow change.
+      # The credential check and the Codex step read the same values, so a
+      # switch cannot leave the preflight probing a different endpoint than the
+      # review uses. The defaults are OpenCode Go's endpoint on gpt-6-luna.
+      GATE_ENDPOINT: ${{ vars.GATE_ENDPOINT || 'https://opencode.ai/zen/go/v1/responses' }}
+      GATE_MODEL: ${{ vars.GATE_MODEL || 'gpt-6-luna' }}
+    steps:
+      # A head gets one review. `edited` and `reopened` can fire on a head that
+      # already has a posted review; skipping the model keeps body edits and
+      # reruns from spending another gate round on an unchanged diff. The
+      # approve step still runs against that existing comment, so cancelling a
+      # run after it posted PASS, or retrying a failed approval, can finish the
+      # approval without a new review. Only the bot's own comment with the
+      # exact posted prefix counts: a quoted marker in a human comment, or in
+      # another bot comment, must not suppress the gate.
+      - name: Skip a head that already has a Codex review
+        id: head_review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          existing=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            | jq -r --arg sha "$REVIEWED_SHA" '
+                flatten
+                | map(select(
+                    (.user.login == "github-actions[bot]")
+                    and (.body | startswith("## Codex review\n\n_Reviewed commit: `" + $sha + "`._\n"))
+                  ))
+                | first
+                | .id // empty
+              ')
+          if [ -n "$existing" ]; then
+            echo "::notice title=Codex review skipped::Head $REVIEWED_SHA already has Codex review comment $existing; an unchanged head is never re-reviewed."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "comment_id=$existing" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "comment_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the reviewed head
+        if: steps.head_review.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Review the exact commit the event names, never the mutable branch
+          # ref: a push racing the run must not let the review name a head the
+          # approval step will not match (and the head guard would then skip).
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The gate's scripts are written from THIS workflow, not sourced from the
+      # reviewed tree: the post, approve and prompt steps run against the event
+      # head SHA, a checkout that may predate them, discarding a completed
+      # review. The workflow definition always comes from the merge ref, so the
+      # scripts travel with it.
+      - name: Write the workflow scripts
+        run: |
+          cat > "$RUNNER_TEMP/codex-verdict.sh" <<'VERDICT_SH'
+          # Shared verdict parsing for the Codex review gate.
+          #
+          # One definition of "a complete review" and of the verdict it carries,
+          # used by both the post step (may this review be published?) and the
+          # approve step (which verdict does the published comment end with?).
+          #
+          # A review is COMPLETE when its last non-blank line ends with the
+          # verdict marker. Blank means empty or whitespace-only — grep's
+          # `[[:space:]]` includes `\r`, so a CRLF tail cannot smuggle a line
+          # after the verdict. Markdown emphasis (`**…**`, a code span) around
+          # the value is tolerated because the model emits it that way in
+          # practice; prose may precede the marker on the same line, but
+          # anything after the value except emphasis or whitespace (a period,
+          # more prose) makes the review incomplete.
+          #
+          # Publication and approval deliberately differ: a complete review is
+          # POSTED even when the marker shares its line with prose (nothing a
+          # review says is discarded), but the APPROVE step requires the marker
+          # to stand on its own line (emphasis tolerated), because a review
+          # that merely quotes `…CODEX_REVIEW_VERDICT: PASS` while blocking the
+          # change must never approve it. Approval is fail-closed.
+
+          # The last non-blank line of stdin (empty when there is none).
+          codex_last_line_stdin() {
+            grep -v '^[[:space:]]*$' 2>/dev/null | tail -n 1 || true
+          }
+
+          # The last non-blank line of file $1 (empty when there is none).
+          codex_last_line() {
+            codex_last_line_stdin < "$1"
+          }
+
+          # The PASS/FAIL verdict that line $1 ends with (empty when it carries
+          # none). Used for publication/completeness, never for approval.
+          codex_verdict_of_line() {
+            printf '%s\n' "$1" | sed -nE 's/.*CODEX_REVIEW_VERDICT: (PASS|FAIL)[*`[:space:]]*$/\1/p'
+          }
+
+          # The PASS/FAIL verdict of a line that IS exactly the marker, modulo
+          # markdown emphasis and whitespace (empty otherwise) — the only form
+          # the approve step accepts.
+          codex_strict_verdict_of_line() {
+            printf '%s\n' "$1" | sed -nE 's/^[*`[:space:]]*CODEX_REVIEW_VERDICT: (PASS|FAIL)[*`[:space:]]*$/\1/p'
+          }
+
+          # The verdict file $1 carries on its last non-blank line (empty when
+          # the output is incomplete).
+          codex_verdict_of_file() {
+            codex_verdict_of_line "$(codex_last_line "$1")"
+          }
+
+          # File $1 through its last non-blank line — trailing blank lines
+          # dropped (a CR-only tail included), so the verdict stays the final
+          # line of anything built from this output.
+          codex_trim_trailing_blanks() {
+            awk '{lines[NR]=$0} $0 !~ /^[[:space:]]*$/ {last=NR} END{for (i=1; i<=last; i++) print lines[i]}' "$1"
+          }
+          VERDICT_SH
+          echo "parser written to $RUNNER_TEMP/codex-verdict.sh"
+          cat > "$RUNNER_TEMP/codex-linked-issues.sh" <<'LINKED_ISSUES_SH'
+          # Linked-issue collection for the Codex review gate.
+          #
+          # One definition of which issue references a PR carries (its body's
+          # closing/ref keywords and its commits' `Refs:` trailers), of their
+          # order (body first, first-seen), and of how many the review prompt
+          # embeds.
+
+          # The prompt embeds at most this many issues; further references are
+          # listed by number only, so a reference never disappears silently.
+          : "${CODEX_MAX_LINKED_ISSUES:=8}"
+
+          # The issue numbers stdin references with a closing/ref keyword, in
+          # first-seen order and deduplicated, one per line; nothing when there
+          # is no match. Two shapes count: `Closes #12` in a body and
+          # `Refs: #12` in a commit trailer (the colon is optional).
+          codex_issue_refs_stdin() {
+            grep -oiE '(Closes|Fixes|Resolves|Refs|Part of):? *#[0-9]+' \
+              | grep -oE '[0-9]+' \
+              | awk '!seen[$0]++' || true
+          }
+
+          # The references stdin carries beyond the embed cap, one per line;
+          # the prompt names them without their bodies. Reads plain numbers.
+          codex_issue_refs_overflow_stdin() {
+            tail -n +"$((CODEX_MAX_LINKED_ISSUES + 1))" || true
+          }
+          LINKED_ISSUES_SH
+          echo "linked-issue collector written to $RUNNER_TEMP/codex-linked-issues.sh"
+
+      # The prompt = the committed rubric + this PR's metadata + every linked
+      # issue. References are collected from the PR body's closing/ref keywords
+      # and the commits' `Refs:` trailers, deduplicated, body references first,
+      # capped by the collector. No reference at all, or a reference that cannot
+      # be fetched, fails this step before Codex runs: the reviewer cannot fetch
+      # anything itself, and a review that never saw a spec must not look
+      # complete. GH_TOKEN stays on this step (and the posting steps) only.
+      - name: Build the review prompt
+        if: steps.head_review.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/codex-linked-issues.sh"
+          gh pr view "$PR" --json number,title,body,url,baseRefOid > pr.json
+          base=$(jq -r .baseRefOid pr.json)
+          # The prompt must describe the tree actually checked out, not a head
+          # that moved between checkout and this call.
+          head=$(git rev-parse HEAD)
+          # The body's references come first (its first one is the spec by
+          # convention), then the commits'; `Closes #12` and `Refs: #12` both
+          # count.
+          refs=$( { jq -r '.body // ""' pr.json; git log --format=%B "$base..$head"; } \
+            | codex_issue_refs_stdin )
+          if [ -z "$refs" ]; then
+            echo "::error title=No linked issue::The PR body and commits reference no issue. Add a 'Closes #N' line to the body or a 'Refs: #N' trailer to a commit; the gate re-runs by itself."
+            exit 1
+          fi
+          linked=$(printf '%s\n' "$refs" | head -n "$CODEX_MAX_LINKED_ISSUES")
+          omitted=$(printf '%s\n' "$refs" | codex_issue_refs_overflow_stdin)
+          # Fetch every linked issue before the model runs: a missing or
+          # unfetchable reference fails the step, never a silently spec-less
+          # review.
+          for n in $linked; do
+            if ! gh issue view "$n" --json number,title,body \
+              --jq '"### #" + (.number | tostring) + " " + .title + "\n\n" + (.body // "(empty)")' \
+              > "issue-$n.md" 2> "issue-$n.err"; then
+              echo "::error title=Linked issue unfetchable::gh issue view #$n failed: $(tr '\n' ' ' < "issue-$n.err")"
+              exit 1
+            fi
+          done
+          {
+            cat .github/codex/prompts/review.md
+            echo
+            echo "---"
+            echo
+            echo "# This pull request"
+            echo
+            echo "- Repository: $GITHUB_REPOSITORY"
+            echo "- Number: #$PR"
+            printf -- '- Title: %s\n' "$(jq -r .title pr.json)"
+            printf -- '- URL: %s\n' "$(jq -r .url pr.json)"
+            printf -- '- Base commit: %s\n' "$base"
+            printf -- '- Head commit: %s\n' "$head"
+            printf 'Review the changes with: `git diff %s...%s`.\n' "$base" "$head"
+            echo
+            echo "## PR body"
+            echo
+            jq -r '.body // "(empty)"' pr.json
+            echo
+            echo "## Linked issues"
+            echo
+            echo "Every issue the PR body and commits reference, deduplicated, body references first, capped at $CODEX_MAX_LINKED_ISSUES."
+            for n in $linked; do
+              echo
+              cat "issue-$n.md"
+            done
+            if [ -n "$omitted" ]; then
+              echo
+              echo "Further referenced but not embedded (over the cap): $(printf '#%s ' $omitted)"
+            fi
+          } > codex-prompt.md
+
+      # A dead credential fails here with its own reason: inside the sandboxed
+      # run the action reports its drop-sudo wrapper's exit and the post step
+      # only sees an empty output file. One minimal request, and any status but
+      # 200 names the endpoint, the status and the body.
+      - name: Check the gate credential
+        if: steps.head_review.outputs.skip != 'true'
+        env:
+          GATE_KEY: ${{ secrets.GATE_KEY || secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GATE_KEY:-}" ]; then
+            echo "::error title=Review gate credential::GATE_KEY (or OPENCODE_API_KEY) is empty; set the repository secret."
+            exit 1
+          fi
+          body=$(jq -nc --arg model "$GATE_MODEL" '{model: $model, input: "ping", max_output_tokens: 16}')
+          # The key travels in curl's own config file, never argv, so it is
+          # not readable from the runner's command lines; the file is 0600 and
+          # removed before the step ends.
+          curl_config="$RUNNER_TEMP/codex-gate-curl.conf"
+          (umask 077; printf 'header = "Authorization: Bearer %s"\n' "$GATE_KEY" > "$curl_config")
+          # The trap removes the key file on every exit, a cancellation
+          # included; the explicit removal below only closes the ordinary path
+          # early.
+          trap 'rm -f "$curl_config"' EXIT
+          curl_status=0
+          code=$(curl -sS -o "$RUNNER_TEMP/gate-preflight.json" -w '%{http_code}' \
+            --max-time 30 \
+            -X POST "$GATE_ENDPOINT" \
+            -K "$curl_config" \
+            -H 'Content-Type: application/json' \
+            -H 'x-opencode-session: crabui-codex-gate-preflight' \
+            -d "$body") || curl_status=$?
+          rm -f "$curl_config"
+          # `--write-out` prints the status even when the transfer then breaks,
+          # so a cut response keeps the status it sent; `000` means none
+          # arrived. A broken transfer fails whatever its status: a `200` whose
+          # body never completed is not a healthy credential.
+          if [ "$curl_status" -ne 0 ]; then
+            if [ "$code" = "000" ] || [ -z "$code" ]; then
+              echo "::error title=Review gate unreachable::curl could not reach $GATE_ENDPOINT (exit $curl_status)."
+            else
+              echo "::error title=Review gate credential::HTTP $code from $GATE_ENDPOINT, response cut (curl exit $curl_status): $( (head -c 400 "$RUNNER_TEMP/gate-preflight.json" || true) | tr '\n' ' ')"
+            fi
+            exit 1
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::error title=Review gate credential::HTTP $code from $GATE_ENDPOINT: $( (head -c 400 "$RUNNER_TEMP/gate-preflight.json" || true) | tr '\n' ' ')"
+            exit 1
+          fi
+
+      # Bounded, and salvageable when it does not return: a completed review is
+      # still published if the step is cancelled at its bound; a cut stream (no
+      # verdict) fails the post step instead of being published.
+      - name: Run Codex (read-only)
+        if: steps.head_review.outputs.skip != 'true'
+        id: codex
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        with:
+          openai-api-key: ${{ secrets.GATE_KEY || secrets.OPENCODE_API_KEY }}
+          responses-api-endpoint: ${{ env.GATE_ENDPOINT }}
+          model: ${{ env.GATE_MODEL }}
+          codex-version: 0.160.0
+          permission-profile: ":read-only"
+          prompt-file: codex-prompt.md
+          output-file: codex-output.md
+
+      # Post the review and hand its comment ID to the approve step. The ID
+      # anchors the readback: only this run's comment can decide this run's
+      # approval, so no other comment can shadow or forge the verdict.
+      - name: Post the review as a comment
+        if: steps.head_review.outputs.skip != 'true'
+        id: review-comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_OUTCOME: ${{ steps.codex.outcome }}
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/codex-verdict.sh"
+          if [ ! -s codex-output.md ]; then
+            echo "Codex produced no output." >&2
+            exit 1
+          fi
+          # Publish only a COMPLETE review (the shared parser): its last
+          # non-blank line must end with the verdict marker. A step that hung
+          # after writing the file is salvaged here; a cut stream that stayed
+          # cut fails loudly instead of posting half a review. Trailing blank
+          # lines are trimmed so the verdict stays the comment's final line;
+          # approval then requires the marker on its own line.
+          if [ -z "$(codex_verdict_of_file codex-output.md)" ]; then
+            echo "Codex output is incomplete (its last non-blank line does not end with the verdict); not posting." >&2
+            exit 1
+          fi
+          codex_trim_trailing_blanks codex-output.md > codex-output.trimmed.md
+          mv codex-output.trimmed.md codex-output.md
+          # A review of a commit the PR has moved past is noise on the PR;
+          # refuse it rather than posting a stale comment.
+          reviewed=$(git rev-parse HEAD)
+          if [ "$reviewed" != "$REVIEWED_SHA" ]; then
+            echo "Checked-out head $reviewed is not the event head $REVIEWED_SHA; refusing to publish." >&2
+            exit 1
+          fi
+          current=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+          if [ "$current" != "$reviewed" ]; then
+            echo "PR head moved from $reviewed to $current; not posting a stale review." >&2
+            exit 1
+          fi
+          cat codex-output.md >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '## Codex review'
+            echo
+            printf '_Reviewed commit: `%s`._\n' "$reviewed"
+            if [ "$CODEX_OUTCOME" != "success" ]; then
+              echo
+              echo '_The Codex step did not return; this review was salvaged from the complete output it had already written._'
+            fi
+            echo
+            cat codex-output.md
+          } > comment.md
+          comment_id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            -F body=@comment.md --jq .id)
+          # The head can move between the check above and the POST. Re-check
+          # after posting and remove the stale comment; otherwise a later
+          # event's guard would treat the moved head as already reviewed.
+          current=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+          if [ "$current" != "$reviewed" ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" >/dev/null
+            echo "PR head moved from $reviewed to $current while posting; deleted review comment $comment_id." >&2
+            exit 1
+          fi
+          echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
+
+      # The approve step reads back exactly the comment posted above — or,
+      # when the head guard skipped a re-review, the existing comment the guard
+      # found — so a cancelled or retried run can still finish the approval.
+      # A non-PASS verdict fails this step so `gh pr checks`'s red/green mirrors
+      # the verdict, but posts no review event: GitHub Actions bots may not
+      # request changes, because they cannot dismiss their own review and would
+      # lock the PR. Approval remains the merge gate.
+      - name: Approve when the verdict is clean
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT_ID: ${{ steps.review-comment.outputs.comment_id || steps.head_review.outputs.comment_id }}
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/codex-verdict.sh"
+          # This step also runs on a skipped re-review where checkout did not
+          # happen, so read the head through the explicit API target rather
+          # than requiring a `.git` working tree.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
+          if [ "$head" != "$REVIEWED_SHA" ]; then
+            echo "PR head moved from $REVIEWED_SHA to $head; the run for it decides."
+            exit 0
+          fi
+          # Only a marker that stands on its own line approves (markdown
+          # emphasis tolerated): a review that merely quotes the marker in
+          # prose is published but never approved — approval is fail-closed.
+          body=$(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" --jq '.body // ""')
+          last=$(printf '%s\n' "$body" | codex_last_line_stdin)
+          verdict=$(codex_strict_verdict_of_line "$last")
+          if [ "$verdict" != "PASS" ]; then
+            echo "::error title=Codex review::Verdict: ${verdict:-incomplete}; not approving. The findings are in this run's review comment."
+            exit 1
+          fi
+          existing_approval=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" \
+            | jq -r --arg sha "$REVIEWED_SHA" --arg login "github-actions[bot]" '
+                flatten
+                | map(select(
+                    (.user.login == $login)
+                    and (.state == "APPROVED")
+                    and (.commit_id == $sha)
+                  ))
+                | first
+                | .id // empty
+              ')
+          if [ -n "$existing_approval" ]; then
+            echo "Head $REVIEWED_SHA already has an approving review $existing_approval; nothing to post."
+            exit 0
+          fi
+          # Pin the approval to the reviewed commit, so a push racing this call
+          # cannot land an approval on a commit no review has seen.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+            -f event=APPROVE \
+            -f commit_id="$REVIEWED_SHA" \
+            -f body="Automated review found no blocking findings."

@@ -118,7 +118,8 @@ When a change touches real-binary behavior and a recipe matches in
    its own keyword.
 4. **Open it as a draft, and mark it ready when the code is final.** The Codex
    review gate skips draft PRs, along with forks, Dependabot PRs, and release
-   PRs (ADR 0010).
+   PRs (ADR 0010). A push to a ready PR is a new head and starts a new review
+   round; see *Reviewing* below.
 5. **Wait for required checks and review.** Do not merge until the required CI
    checks pass on the PR head and the maintainer gives the go-ahead. Agents
    never merge.
@@ -133,6 +134,163 @@ When a change touches real-binary behavior and a recipe matches in
    `SXongin/openui` branch `feat/channels-feishu` do not need fork attribution.
    Reviewers confirm this on the PR checklist; there is no custom CI guard for
    v0.1.0.
+
+## Reviewing
+
+Reviews check two axes separately:
+
+- **Spec**: does the diff implement what the originating issue/spec asked for?
+- **Standards**: does it follow `CODING_STANDARDS.md` and the repo conventions?
+
+Flag any place where the diff contradicts an existing ADR explicitly rather than
+silently overriding it.
+
+Every non-draft in-repo PR gets a Codex review, except the skips noted below
+(`.github/workflows/codex-review.yml`, ADR 0010). It runs on `opened`,
+`synchronize`, `reopened`, `ready_for_review` and `edited` — drafts are
+skipped until `ready_for_review`, so convert the PR back to draft before a fix
+push and flip it ready to request the next round (a push to a ready PR is its
+new head and spends one round, cancelling an in-flight older run). It reviews
+the diff read-only on the two axes above plus an adversarial
+correctness/test-adequacy pass (`.github/codex/prompts/review.md`), and — when
+it finds nothing blocking — `github-actions[bot]` approves. The prompt embeds
+every issue the PR references — body keywords and `Refs:` commit trailers,
+deduplicated and capped — fetched before the model runs; a PR with no
+reference, or an unfetchable one, fails the workflow instead of reviewing
+without a spec. A head that already has a Codex review comment is skipped on
+any later event, so `edited` re-runs only when the prior run failed before
+posting a review (for example, a body correction adding a missing reference)
+and an unchanged head is never re-reviewed. The approval is deterministic: the
+workflow posts the review as a comment, records that comment's ID, and the
+approve step reads back exactly that comment and approves only when its final
+line is `CODEX_REVIEW_VERDICT: PASS`, pinned to the reviewed commit. A `FAIL`,
+a missing marker, or prose after the marker never approves, and it fails the
+check, so `gh pr checks`'s green/red mirrors the verdict (red means no
+approval; the check is advisory, the approval is what gates). That approval is
+what satisfies the `main: review` ruleset's required review for solo work. A
+blocking review is a comment with a `FAIL` verdict and no approval, not a
+`request-changes`: Actions bots cannot dismiss their own review and would lock
+the PR. Fork PRs are skipped (no secrets) and Dependabot PRs are skipped (their
+runs get no repository secrets). Release PRs (`release/*`) are skipped too:
+their diff is a version bump of code already reviewed on `main`, and the cut
+merges with the admin bypass. The admin bypass remains for emergencies; the
+bot can never lock the maintainer out. `.github/CODEOWNERS` routes every change
+to `@SXongin`.
+
+**Only blocking findings decide the verdict, and blocking is defined.** The
+prompt carries the definition (`.github/codex/prompts/review.md`, "What blocks
+the merge"): a concrete input, state, or timing the diff newly fails; an unmet
+acceptance criterion of a linked issue the PR closes (`Closes`, `Fixes` or
+`Resolves`, not `Refs`); a regression the PR introduces; or a silent
+contradiction of an accepted ADR. A failure on a changed path whose origin
+cannot be established also blocks; flag only issues the PR introduces, and never
+turn unchanged code into a blocking finding. Pre-existing defects the diff
+neither creates nor makes newly reachable, out-of-scope suggestions, naming and
+style, speculative edge cases, "could add a guard", and tests for impossible
+inputs are non-blocking: the gate lists them under `Backlog (non-blocking)` and
+they never decide the verdict. A change that adds a guard for an input that
+cannot occur is itself a non-blocking finding. The gate reports at most 3
+blocking and 5 non-blocking findings in full per review, lists any held-back
+blocking findings as one-line stubs (`file:line` and one clause), and exempts a
+security or data-loss finding the PR introduces or makes newly reachable,
+marking it `critical` and blocking. A missing or failed part of the review — an
+unreadable diff, or an in-scope claimed criterion (one the diff, the PR
+metadata or the appended issues can decide) that the review could not check —
+is blocking too.
+
+**A ready head the gate reviews is a new review round.** The approval is pinned
+to the reviewed commit and `main: review` requires the last push to be
+approved, so a fix, a rebase, or any later commit needs its own PASS. Batch the
+blocking findings a round raised — and answer each non-blocking one and carry it
+to the PR's deferred list rather than fixing it — re-run the local review at the
+same scope, convert the PR back to draft, push once, then flip it ready to spend
+one new round. A push made while the PR is ready also runs a round for the new
+head (and cancels the in-flight run for the old head). Once the gate passes,
+push again only for a real finding (yours or the user's) or a required rebase
+(draft, push, ready), and wait for that round's PASS; never merge on a stale
+approval. That reviewed head is a new round like any other.
+
+**Gate rounds run autonomously until a stop predicate.** Round 1 is broad
+discovery; every later round verifies the remediation and the paths it directly
+touches, with the author assembling the fix and the gate re-reading the whole
+diff. A round never waits for the user: fix every blocking finding it raised,
+answer every non-blocking one into the dossier, re-run the local review at the
+same scope, and push once. Continue while the work is converging — that is the
+default, not an exception.
+
+Stop and hand the PR over — without waiting — only when one of these predicates
+holds:
+
+- **Design-level** — the finding needs a decision the diff cannot make: a
+  public contract, an accepted ADR, a schema, or behaviour beyond the linked
+  issue's acceptance criteria.
+- **Oscillation** — a finding the PR has already fixed reappears, or the same
+  failure mode (the same rule, not merely the same category) appears at a new
+  site in two consecutive rounds.
+- **Non-convergence** — the blocking count has not fallen across two
+  consecutive rounds, counting only findings the previous fix did not itself
+  introduce; a fix-introduced regression is fixed and does not count as
+  evidence for that round.
+- **Harm** — fixing the finding would leave the code worse than the defect:
+  over-defensive code, a guard for an input that cannot occur, a test for an
+  unreachable state, or deleting or replacing a real design. Record the finding
+  and why the fix would do more harm than the defect.
+- **Backstop** — six gate rounds have been spent. Fix the sixth round's blocking
+  findings in one final push; that verification round is the last — a PASS ends
+  the loop, a FAIL hands the PR over. A round that fixes a `critical` security
+  or data-loss finding does not count toward this number.
+
+A `critical` security or data-loss finding the diff introduces or makes newly
+reachable is fixed and pushed in its own round first; it is never deferred and
+never waived by a stop predicate. Only non-blocking and out-of-scope findings,
+and pre-existing defects the diff neither creates nor makes newly reachable, may
+be deferred, into the PR's dossier — a blocking finding is never deferred.
+Whenever the loop ends — green or handed over — a non-empty deferred list
+becomes a follow-up issue linked from the dossier, a PASS included.
+
+On a stop, write the matched predicate and the remaining findings into the
+dossier, leave the PR at its last head, and notify the user; each further gate
+round, merging with the admin bypass, or closing the PR is theirs to decide,
+never the agent's, and a further round needs a change to the head — an unchanged
+head is never re-reviewed. The backstop counts every gate run that posts a
+review — a non-draft `opened`, a non-draft `synchronize` push, a `reopened`
+run, a `ready_for_review` flip (first or later), or an `edited` run before any
+review exists for the head. A draft push triggers no run, and a head with a
+review comment is skipped on every later event. A run that fails before the
+model (an unfetchable reference, a credential failure) posts none and is not a
+round, and the agent never re-runs the gate on an unchanged head to fish for a
+different verdict. The local review still runs until no blocking finding
+remains.
+
+**The dossier is a PR comment, not the body.** A comment whose first line is
+`<!-- gate-dossier -->` records the rounds spent and the deferred findings; it
+is updated with `gh api --method PATCH` after each round and before stopping. A
+comment does not trigger the gate, so the record never spends a round and cannot
+re-review an approved or handed-over head. The body carries
+`## Deferred findings` only when the linked issue itself defers an acceptance
+criterion, written when the PR opens so the gate can see it.
+
+### Repository operator checklist
+
+The gate's provider settings and the rulesets live in GitHub settings, not in
+this repository. The engineering-baseline PR itself is merged by the maintainer
+because a PR cannot be reviewed by a workflow added in that same PR; the next PR
+exercises the gate end to end. After that merge the operator:
+
+1. Adds the repository secret `GATE_KEY` with a provider API key (the workflow
+   falls back to `OPENCODE_API_KEY` when `GATE_KEY` is unset). Optionally sets
+   repository variables `GATE_ENDPOINT` and `GATE_MODEL` to move the gate to
+   another Responses-compatible provider that accepts a bearer token; left
+   unset, the workflow uses the OpenCode Go defaults
+   (`https://opencode.ai/zen/go/v1/responses`, `gpt-6-luna`).
+2. Enables Actions -> General -> "Allow GitHub Actions to create and approve
+   pull requests", so `github-actions[bot]` can post the approval.
+3. Sets the five required status checks (`Format`, `Check`, `Test (stable)`,
+   `Test (1.85.0)`, `Dependency audit`) on the `main: CI (everyone)` ruleset.
+4. Restores the one-approval `main: review` ruleset requirement now that the
+   gate exists (rebase-only merges, linear history,
+   `require_last_push_approval: true`), keeping the admin bypass for emergencies
+   only.
 
 ## Issue tracker and agent docs
 
