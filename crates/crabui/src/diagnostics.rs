@@ -10,8 +10,8 @@ use serde::Serialize;
 ///
 /// Codes are open strings, not a closed enum: these constants cover every
 /// `language.md` §8.2 code plus the two CrabUI extension codes
-/// ([`LIMIT_EXCEEDED`] and [`VALIDATION_FAILED`]), while callers remain free
-/// to introduce additional code strings.
+/// ([`codes::LIMIT_EXCEEDED`] and [`codes::VALIDATION_FAILED`]), while callers
+/// remain free to introduce additional code strings.
 pub mod codes {
     /// Component not present in the library.
     pub const UNKNOWN_COMPONENT: &str = "unknown-component";
