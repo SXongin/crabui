@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crabui::{LibrarySpec, ValidatedLibrary};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Path of the vendored OpenUI 1.0 snapshot relative to the `crabui` crate
@@ -416,6 +417,43 @@ pub enum XfailIssue {
     Text(String),
 }
 
+/// Raw manifest object preserving duplicate-key rejection during parsing.
+struct RawXfailManifest(BTreeMap<String, Value>);
+
+impl<'de> Deserialize<'de> for RawXfailManifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RawManifestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawManifestVisitor {
+            type Value = RawXfailManifest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object keyed by fixture id")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = BTreeMap::new();
+                while let Some((id, value)) = access.next_entry::<String, Value>()? {
+                    if entries.insert(id.clone(), value).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate xfail manifest fixture id {id:?}"
+                        )));
+                    }
+                }
+                Ok(RawXfailManifest(entries))
+            }
+        }
+
+        deserializer.deserialize_map(RawManifestVisitor)
+    }
+}
+
 /// One entry in the strict xfail manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XfailEntry {
@@ -450,9 +488,17 @@ pub struct XfailManifest {
 impl XfailManifest {
     /// Parses a manifest from JSON text, rejecting malformed entries.
     pub fn parse(input: &str) -> Result<Self, String> {
-        let value: Value = serde_json::from_str(input)
+        let mut deserializer = serde_json::Deserializer::from_str(input);
+        let raw = RawXfailManifest::deserialize(&mut deserializer)
             .map_err(|error| format!("invalid xfail manifest JSON: {error}"))?;
-        Self::from_value(&value)
+        deserializer
+            .end()
+            .map_err(|error| format!("invalid xfail manifest JSON: {error}"))?;
+        let mut object = serde_json::Map::new();
+        for (id, entry) in raw.0 {
+            object.insert(id, entry);
+        }
+        Self::from_value(&Value::Object(object))
     }
 
     /// Builds a manifest from a parsed JSON value, rejecting malformed entries.
