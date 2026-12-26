@@ -11,9 +11,11 @@ fn stream_parser_accumulates_chunks_and_finish_equals_batch_parse() {
     let library = load_validated_library();
     let mut parser = StreamParser::new(&library);
     assert_eq!(parser.source(), "");
+    assert_eq!(parser.accumulated_source(), "");
 
     let first = parser.push("root = Stack([t])\nt = Te");
     assert_eq!(parser.source(), "root = Stack([t])\nt = Te");
+    assert_eq!(parser.accumulated_source(), parser.source());
     assert!(
         first
             .program()
