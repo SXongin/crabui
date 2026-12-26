@@ -138,7 +138,89 @@ pub fn validate_value(value: &Value, rules: &Value, limits: &Limits) -> Validati
     if enabled_flag(object, ValidationRule::Url) && !is_url(value) {
         return ValidationResult::Fail(ValidationRule::Url);
     }
+    if enabled_flag(object, ValidationRule::Numeric) && !is_numeric(value) {
+        return ValidationResult::Fail(ValidationRule::Numeric);
+    }
+    if let Some(minimum) = length_bound(object, ValidationRule::MinLength) {
+        if !length_of(value).is_some_and(|length| length as f64 >= minimum) {
+            return ValidationResult::Fail(ValidationRule::MinLength);
+        }
+    }
+    if let Some(maximum) = length_bound(object, ValidationRule::MaxLength) {
+        if !length_of(value).is_some_and(|length| length as f64 <= maximum) {
+            return ValidationResult::Fail(ValidationRule::MaxLength);
+        }
+    }
+    if let Some(minimum) = number_bound(object, ValidationRule::Min) {
+        if !matches!(value, Value::Number(value) if value.as_f64() >= minimum) {
+            return ValidationResult::Fail(ValidationRule::Min);
+        }
+    }
+    if let Some(maximum) = number_bound(object, ValidationRule::Max) {
+        if !matches!(value, Value::Number(value) if value.as_f64() <= maximum) {
+            return ValidationResult::Fail(ValidationRule::Max);
+        }
+    }
     ValidationResult::Pass
+}
+
+fn length_bound(rules: &crate::value::Object, rule: ValidationRule) -> Option<f64> {
+    let Some(Value::Number(number)) = rules.get(rule.name()) else {
+        return None;
+    };
+    let bound = number.as_f64();
+    (bound >= 0.0 && bound.fract() == 0.0).then_some(bound)
+}
+
+fn number_bound(rules: &crate::value::Object, rule: ValidationRule) -> Option<f64> {
+    match rules.get(rule.name()) {
+        Some(Value::Number(number)) => Some(number.as_f64()),
+        _ => None,
+    }
+}
+
+fn length_of(value: &Value) -> Option<usize> {
+    match value {
+        Value::String(text) => Some(text.chars().count()),
+        Value::Array(items) => Some(items.len()),
+        _ => None,
+    }
+}
+
+fn is_numeric(value: &Value) -> bool {
+    match value {
+        Value::Number(_) => true,
+        Value::String(text) => {
+            !text.trim_matches(is_ecma_whitespace).is_empty() && ecma_parse_float_is_not_nan(text)
+        }
+        _ => false,
+    }
+}
+
+fn ecma_parse_float_is_not_nan(text: &str) -> bool {
+    let trimmed = text.trim_start_matches(is_ecma_whitespace);
+    let unsigned = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if unsigned.starts_with("Infinity") {
+        return true;
+    }
+    let bytes = unsigned.as_bytes();
+    let mut index = 0usize;
+    let mut digits = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        digits += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            digits += 1;
+        }
+    }
+    digits > 0
 }
 
 fn is_ecma_whitespace(character: char) -> bool {
