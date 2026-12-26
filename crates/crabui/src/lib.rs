@@ -4,7 +4,8 @@
 //!
 //! The [`library`] module provides the lossless [`LibrarySpec`] model and
 //! OpenUI 1.0 validation into an opaque [`ValidatedLibrary`] view. The
-//! [`diagnostics`] module defines the shared [`Diagnostic`] wire value, and
+//! [`message`] module parses and builds the tolerant `]]>openui:` message
+//! protocol, [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
 //! [`limits`] defines the [`Limits`] safety configuration. Parser, runtime,
 //! prompt, and channel modules arrive with later feature specs.
 //!
@@ -22,7 +23,7 @@ pub use library::{
     ComponentGroup, LibraryEntry, LibrarySpec, SpecError, SpecErrors, ValidatedLibrary,
 };
 pub use limits::Limits;
-pub use message::{Message, parse_message};
+pub use message::{Message, build_message, parse_message};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
