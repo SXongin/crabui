@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 use crabui::{LibrarySpec, ValidatedLibrary};
 use serde_json::Value;
 
-/// Path of the snapshot relative to the `crabui` crate manifest directory.
+/// Path of the vendored OpenUI 1.0 snapshot relative to the `crabui` crate
+/// manifest directory.
 pub const SNAPSHOT_RELATIVE_DIR: &str = "../../tests/fixtures/openui/1.0";
+
+/// Path of the strict xfail manifest relative to the `crabui` crate manifest
+/// directory.
+pub const XFAIL_MANIFEST_RELATIVE_PATH: &str = "../../tests/conformance/openui-1.0-xfail.json";
 
 /// Fixture areas in the vendored OpenUI 1.0 snapshot, in upstream README order.
 pub const FIXTURE_AREAS: [&str; 8] = [
@@ -28,6 +33,11 @@ pub const FIXTURE_CASE_COUNT: usize = 59;
 /// Returns the path to the vendored OpenUI 1.0 snapshot root.
 pub fn snapshot_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT_RELATIVE_DIR)
+}
+
+/// Returns the path to the checked-in strict xfail manifest.
+pub fn xfail_manifest_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(XFAIL_MANIFEST_RELATIVE_PATH)
 }
 
 /// Joins a snapshot-relative path to the snapshot root.
@@ -537,6 +547,17 @@ fn required_manifest_string(
             "xfail entry for {id:?} field {field:?} must be a string, got {other}"
         )),
     }
+}
+
+/// Loads and strictly parses the checked-in xfail manifest.
+pub fn load_xfail_manifest() -> XfailManifest {
+    let path = xfail_manifest_path();
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("failed to read xfail manifest {}: {error}", path.display())
+    });
+    XfailManifest::parse(&text).unwrap_or_else(|error| {
+        panic!("failed to parse xfail manifest {}: {error}", path.display())
+    })
 }
 
 /// A conformance fixture case directory.

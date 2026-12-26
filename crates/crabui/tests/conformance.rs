@@ -3,7 +3,10 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{XfailIssue, XfailManifest, compare_expected_result};
+use common::{
+    FIXTURE_CASE_COUNT, XfailIssue, XfailManifest, compare_expected_result, discover_fixture_ids,
+    load_xfail_manifest,
+};
 use serde_json::{Value, json};
 
 fn expected_base() -> Value {
@@ -144,6 +147,25 @@ fn xfail_manifest_parser_rejects_unknown_empty_and_malformed_entries() {
         XfailManifest::parse(empty_id).is_err(),
         "empty fixture id must be rejected"
     );
+}
+
+#[test]
+fn xfail_manifest_lists_every_vendored_fixture_at_p1() {
+    let manifest = load_xfail_manifest();
+    let expected_ids = discover_fixture_ids();
+    assert_eq!(expected_ids.len(), FIXTURE_CASE_COUNT);
+    assert_eq!(manifest.len(), FIXTURE_CASE_COUNT);
+    assert_eq!(
+        manifest.ids().collect::<Vec<_>>(),
+        expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    for id in &expected_ids {
+        let entry = manifest
+            .get(id)
+            .unwrap_or_else(|| panic!("xfail manifest is missing {id}"));
+        assert_eq!(entry.milestone(), "P1", "{id}");
+        assert!(!entry.reason().trim().is_empty(), "{id}");
+    }
 }
 
 #[test]
