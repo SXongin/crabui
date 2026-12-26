@@ -471,3 +471,53 @@ fn nesting_depth_limit_drops_only_the_offending_statement() {
             .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
     );
 }
+
+#[test]
+fn statement_boundaries_treat_multiline_ternary_string_branches_as_complete() {
+    let library = load_validated_library();
+    let source = "$n = 0\nroot = Stack([Text(s)])\ns = $n > 0\n  ? \"some\"\n  : \"none\"\nt = Text(\"x\")\n";
+    let snapshot = parse(source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["$n", "root", "s", "t"]
+    );
+    let span = snapshot.statements()[2].span();
+    assert_eq!(
+        &source[span.start()..span.end()],
+        "s = $n > 0\n  ? \"some\"\n  : \"none\""
+    );
+}
+
+#[test]
+fn source_preparation_accepts_host_marker_lines_and_ignores_inline_backticks() {
+    let library = load_validated_library();
+    let marked = "]]>openui:content?library=fixtures%401.0.0\nroot = Stack([t])\nt = Text(\"Hi\")\n]]>openui:context\n{\"x\":1}\n]]>openui:end\n";
+    let snapshot = parse(marked, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "t"]
+    );
+    let root_span = snapshot.statements()[0].span();
+    assert_eq!(
+        &marked[root_span.start()..root_span.end()],
+        "root = Stack([t])"
+    );
+    let might_be_a_fence = "prose with ``` inline backticks\nroot = Stack([])\n";
+    let snapshot = parse(might_be_a_fence, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+}
