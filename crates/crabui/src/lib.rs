@@ -34,8 +34,9 @@ pub use library::{
 pub use limits::Limits;
 pub use message::{Message, build_message, parse_message};
 pub use parser::{
-    ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
-    InstancePath, Node, ProgramSnapshot, StatementKind, StatementSummary, parse, parse_with,
+    ActionCall, Binding, ComponentInstance, CustomFunction, CustomFunctionError, CustomFunctions,
+    EvaluatedAction, EvaluatedProp, EvaluatedTree, InstancePath, Node, ProgramSnapshot,
+    StatementKind, StatementSummary, parse, parse_with,
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
 pub use value::{Number, Object, Value};

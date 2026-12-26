@@ -7,6 +7,7 @@
 
 mod boundary;
 mod builtins;
+mod custom;
 mod eval;
 mod evaluated;
 mod lexer;
@@ -37,6 +38,7 @@ pub(super) fn effective_depth_limit(configured: usize) -> usize {
     }
 }
 
+pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,
