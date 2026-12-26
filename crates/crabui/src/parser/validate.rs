@@ -119,6 +119,9 @@ fn reference_matches(library: &ValidatedLibrary, reference: &str, node: &Node) -
     if name == "ActionExpression" || library.action(name).is_some() {
         return match node {
             Node::Action(_) => true,
+            Node::Array(items) if name == "ActionExpression" => {
+                items.iter().all(|item| matches!(item, Node::Action(_)))
+            }
             Node::Value(OpenValue::Object(_)) if name == "ActionExpression" => true,
             _ => false,
         };

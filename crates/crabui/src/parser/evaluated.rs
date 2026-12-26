@@ -66,6 +66,13 @@ pub struct ActionCall {
 }
 
 impl ActionCall {
+    pub(super) fn new(name: impl Into<String>, args: Vec<Node>) -> Self {
+        Self {
+            name: name.into(),
+            args,
+        }
+    }
+
     /// Action name without its leading `@`.
     pub fn name(&self) -> &str {
         &self.name
@@ -84,6 +91,14 @@ pub struct EvaluatedAction {
 }
 
 impl EvaluatedAction {
+    pub(super) fn new(calls: Vec<ActionCall>) -> Self {
+        Self { calls }
+    }
+
+    pub(super) fn single(call: ActionCall) -> Self {
+        Self { calls: vec![call] }
+    }
+
     /// Action calls in evaluation order.
     pub fn calls(&self) -> &[ActionCall] {
         &self.calls

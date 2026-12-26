@@ -16,4 +16,4 @@ mod validate;
 pub use error::{SpecError, SpecErrors};
 pub use spec::{ComponentGroup, LibraryEntry, LibrarySpec};
 pub use validate::ValidatedLibrary;
-pub(crate) use validate::{ValidatedComponent, ValidatedFunction, ValidatedProp};
+pub(crate) use validate::{ValidatedAction, ValidatedComponent, ValidatedFunction, ValidatedProp};
