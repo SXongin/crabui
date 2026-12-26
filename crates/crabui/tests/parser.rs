@@ -521,3 +521,138 @@ fn source_preparation_accepts_host_marker_lines_and_ignores_inline_backticks() {
         ["root"]
     );
 }
+
+#[test]
+fn reserved_builtin_calls_without_at_parse_as_references_and_drop_arguments() {
+    let library = load_validated_library();
+    for source in [
+        "root = Stack([t])\nt = Count(1)\n",
+        "root = Stack([t])\nt = Count(1, 2,)\n",
+    ] {
+        let snapshot = parse(source, &library);
+        assert_eq!(
+            snapshot
+                .statements()
+                .iter()
+                .map(|statement| statement.name())
+                .collect::<Vec<_>>(),
+            ["root", "t"]
+        );
+        assert_eq!(snapshot.unresolved(), ["Count"]);
+        let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+        assert!(root.children().is_empty());
+        assert_eq!(root.prop("children"), Some(&Node::Array(Vec::new())));
+    }
+}
+
+#[test]
+fn long_prefix_operator_chains_are_depth_capped_without_aborting() {
+    let library = load_validated_library();
+    let mut source = String::from("root = Text(\"ok\")\ns = ");
+    for _ in 0..200_000 {
+        source.push('-');
+    }
+    let snapshot = parse(&source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "Text");
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("limit diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("s"));
+    assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
+    );
+}
+
+#[test]
+fn long_binary_operator_chains_are_depth_capped_without_aborting() {
+    let library = load_validated_library();
+    let mut source = String::from("root = Text(\"ok\")\ns = ");
+    for _ in 0..100_000 {
+        source.push_str("1+");
+    }
+    source.push('1');
+    let snapshot = parse(&source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("limit diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("s"));
+    assert!(snapshot.evaluated_tree().root().is_some());
+}
+
+#[test]
+fn long_statement_reference_chains_evaluate_without_stack_overflow() {
+    let library = load_validated_library();
+    let mut source = String::from("root = Stack([a4094])\n");
+    for index in 0..=4094 {
+        if index == 0 {
+            source.push_str("a0 = Text(\"x\")\n");
+        } else {
+            source.push_str(&format!("a{index} = Stack([a{}])\n", index - 1));
+        }
+    }
+    let snapshot = parse(&source, &library);
+    assert_eq!(snapshot.statements().len(), 4096);
+    assert!(snapshot.evaluated_tree().root().is_some());
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
+    );
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+    );
+}
+
+#[test]
+fn long_postfix_chains_are_depth_capped_without_aborting() {
+    let library = load_validated_library();
+    let mut source = String::from("root = Text(\"ok\")\ns = a");
+    for _ in 0..100_000 {
+        source.push_str(".b");
+    }
+    let snapshot = parse(&source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        .expect("limit diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("s"));
+    assert!(snapshot.evaluated_tree().root().is_some());
+}

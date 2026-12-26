@@ -19,6 +19,9 @@ use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
 use crate::value::Object;
 
+/// Hard stack-safety ceiling used even when a host disables the nesting limit.
+pub(super) const HARD_DEPTH_CEILING: usize = 1024;
+
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,
@@ -210,7 +213,7 @@ fn parse_with_inner(source: &str, library: &ValidatedLibrary, limits: &Limits) -
             state_defaults: Object::new(),
         };
     }
-    let evaluation = eval::analyze(&asts, library);
+    let evaluation = eval::analyze(&asts, library, max_nesting_depth);
     diagnostics.extend(evaluation.diagnostics);
     ProgramSnapshot {
         statements,

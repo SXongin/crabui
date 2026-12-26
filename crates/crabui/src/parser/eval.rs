@@ -6,11 +6,11 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::library::ValidatedLibrary;
 use crate::value::{Object, Value};
 
-use super::StatementKind;
 use super::evaluated::{
     Binding, ComponentInstance, EvaluatedProp, EvaluatedTree, InstancePath, Node,
 };
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
+use super::{HARD_DEPTH_CEILING, StatementKind};
 
 pub(super) struct Evaluation {
     pub(super) entry: Option<String>,
@@ -21,7 +21,11 @@ pub(super) struct Evaluation {
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
-pub(super) fn analyze(asts: &[StatementAst], library: &ValidatedLibrary) -> Evaluation {
+pub(super) fn analyze(
+    asts: &[StatementAst],
+    library: &ValidatedLibrary,
+    max_nesting_depth: usize,
+) -> Evaluation {
     let mut last: HashMap<&str, usize> = HashMap::new();
     for (index, ast) in asts.iter().enumerate() {
         last.insert(ast.name.as_str(), index);
@@ -37,6 +41,9 @@ pub(super) fn analyze(asts: &[StatementAst], library: &ValidatedLibrary) -> Eval
         active: Vec::new(),
         active_set: HashSet::new(),
         diagnostics: Vec::new(),
+        max_traversal_depth: max_nesting_depth,
+        eval_depth: 0,
+        reported_limit: HashSet::new(),
     };
 
     evaluator.collect_static_unresolved();
@@ -146,6 +153,9 @@ struct Evaluator<'a> {
     active: Vec<String>,
     active_set: HashSet<String>,
     diagnostics: Vec<Diagnostic>,
+    max_traversal_depth: usize,
+    eval_depth: usize,
+    reported_limit: HashSet<String>,
 }
 
 impl Evaluator<'_> {
@@ -205,6 +215,13 @@ impl Evaluator<'_> {
                     unresolved: false,
                 };
             }
+            if self.active.len() >= self.traversal_depth_limit() {
+                self.report_limit(name);
+                return EvalResult {
+                    node: Node::Value(Value::Null),
+                    unresolved: true,
+                };
+            }
             let expr = self.asts[index].expr.clone();
             self.push_active(name);
             let result = self.eval_expr(&expr, path.or(Some(name)));
@@ -219,7 +236,49 @@ impl Evaluator<'_> {
         }
     }
 
+    fn traversal_depth_limit(&self) -> usize {
+        if self.max_traversal_depth == 0 {
+            HARD_DEPTH_CEILING
+        } else {
+            self.max_traversal_depth
+        }
+    }
+
+    fn report_limit(&mut self, statement_id: &str) {
+        if !self.reported_limit.insert(statement_id.to_owned()) {
+            return;
+        }
+        let limit = self.traversal_depth_limit();
+        self.diagnostics.push(
+            Diagnostic::new(
+                DiagnosticSource::Parser,
+                codes::LIMIT_EXCEEDED,
+                format!("statement reference nesting exceeds limit of {limit}"),
+            )
+            .with_statement_id(statement_id.to_owned()),
+        );
+    }
+
     fn eval_expr(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+        if self.eval_depth >= HARD_DEPTH_CEILING.saturating_mul(2) {
+            let statement_id = self
+                .active
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "?".to_owned());
+            self.report_limit(&statement_id);
+            return EvalResult {
+                node: Node::Value(Value::Null),
+                unresolved: true,
+            };
+        }
+        self.eval_depth += 1;
+        let result = self.eval_expr_inner(expr, path);
+        self.eval_depth -= 1;
+        result
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
         match expr {
             Expr::Literal(literal) => EvalResult {
                 node: Node::Value(literal_value(literal)),
@@ -373,7 +432,6 @@ impl Evaluator<'_> {
         let instance_path = path.unwrap_or(component.name.as_str());
         let instance_path = InstancePath::from_string(instance_path.to_owned());
         let mut props = Vec::new();
-        let mut children = Vec::new();
         for (index, prop_schema) in component.props.iter().enumerate() {
             let Some(argument) = args.get(index) else {
                 break;
@@ -388,15 +446,9 @@ impl Evaluator<'_> {
             } else {
                 self.eval_expr(argument, Some(&prop_base)).node
             };
-            if prop_schema.name == "children" {
-                if let Node::Array(items) = &value {
-                    children = items.clone();
-                }
-            }
             props.push(EvaluatedProp::new(prop_schema.name.clone(), value));
         }
-        let instance =
-            ComponentInstance::new(instance_path, component.name.clone(), props, children);
+        let instance = ComponentInstance::new(instance_path, component.name.clone(), props);
         EvalResult {
             node: Node::Component(instance),
             unresolved: false,
