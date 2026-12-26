@@ -18,7 +18,8 @@ use super::evaluated::{
 use super::ops;
 use super::syntax::{BinaryOp, CallTarget, Expr, Literal, StatementAst, UnaryOp};
 use super::validate::{
-    available_components_hint, prop_default, schema_matches, signature_hint, value_matches_schema,
+    available_components_hint, prop_default, schema_is_enum_restricted, schema_matches,
+    signature_hint, value_matches_schema,
 };
 use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit};
 
@@ -31,6 +32,25 @@ pub(super) struct Evaluation {
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnalysisStage {
+    Batch,
+    Streaming { pending_index: Option<usize> },
+}
+
+impl AnalysisStage {
+    fn pending_index(self) -> Option<usize> {
+        match self {
+            Self::Batch => None,
+            Self::Streaming { pending_index } => pending_index,
+        }
+    }
+
+    fn is_streaming(self) -> bool {
+        matches!(self, Self::Streaming { .. })
+    }
+}
+
 pub(super) fn analyze<'a>(
     asts: &'a [&'a StatementAst],
     library: &ValidatedLibrary,
@@ -38,6 +58,25 @@ pub(super) fn analyze<'a>(
     max_nesting_depth: usize,
     max_eval_steps: usize,
 ) -> Evaluation {
+    analyze_staged(
+        asts,
+        library,
+        functions,
+        max_nesting_depth,
+        max_eval_steps,
+        AnalysisStage::Batch,
+    )
+}
+
+pub(super) fn analyze_staged<'a>(
+    asts: &'a [&'a StatementAst],
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+    max_nesting_depth: usize,
+    max_eval_steps: usize,
+    stage: AnalysisStage,
+) -> Evaluation {
+    let streaming = stage.is_streaming();
     let mut last: HashMap<&str, usize> = HashMap::new();
     for (index, ast) in asts.iter().enumerate() {
         last.insert(ast.name.as_str(), index);
@@ -61,6 +100,8 @@ pub(super) fn analyze<'a>(
         max_eval_steps,
         eval_steps: 0,
         step_exceeded: false,
+        streaming,
+        pending_index: stage.pending_index(),
     };
 
     evaluator.collect_static_unresolved();
@@ -122,7 +163,7 @@ pub(super) fn analyze<'a>(
         }
         if matches!(result.node, Node::Component(_)) && !result.absent {
             tree = EvaluatedTree::new(Some(result.node));
-            if fallback {
+            if fallback && !streaming {
                 evaluator
                     .diagnostics
                     .push(no_root_diagnostic(true, DiagnosticSource::Parser));
@@ -133,11 +174,13 @@ pub(super) fn analyze<'a>(
             } else {
                 DiagnosticSource::Parser
             };
-            evaluator
-                .diagnostics
-                .push(no_root_diagnostic(false, source));
+            if !streaming {
+                evaluator
+                    .diagnostics
+                    .push(no_root_diagnostic(false, source));
+            }
         }
-    } else {
+    } else if !streaming {
         evaluator
             .diagnostics
             .push(no_root_diagnostic(false, DiagnosticSource::Parser));
@@ -204,6 +247,12 @@ fn is_root_component_call(expr: &Expr, root_component: &str) -> bool {
         Expr::Group(inner) => is_root_component_call(inner, root_component),
         _ => false,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticStage {
+    Immediate,
+    Deferred,
 }
 
 struct EvalResult {
@@ -346,6 +395,8 @@ struct Evaluator<'a> {
     max_eval_steps: usize,
     eval_steps: usize,
     step_exceeded: bool,
+    streaming: bool,
+    pending_index: Option<usize>,
 }
 
 impl Evaluator<'_> {
@@ -380,12 +431,45 @@ impl Evaluator<'_> {
     }
 
     fn push_diagnostic(&mut self, ctx: &EvalContext, diagnostic: Diagnostic) {
+        self.push_diagnostic_staged(ctx, diagnostic, DiagnosticStage::Immediate);
+    }
+
+    fn push_deferred_diagnostic(&mut self, ctx: &EvalContext, diagnostic: Diagnostic) {
+        self.push_diagnostic_staged(ctx, diagnostic, DiagnosticStage::Deferred);
+    }
+
+    fn push_diagnostic_staged(
+        &mut self,
+        ctx: &EvalContext,
+        diagnostic: Diagnostic,
+        stage: DiagnosticStage,
+    ) {
+        if self.streaming {
+            if self.pending_index == Some(ctx.statement_index) {
+                return;
+            }
+            if stage == DiagnosticStage::Deferred {
+                return;
+            }
+        }
         let diagnostic = if diagnostic.statement_id().is_some() {
             diagnostic
         } else {
             diagnostic.with_statement_id(ctx.statement_id.clone())
         };
         self.diagnostics.push(diagnostic);
+    }
+
+    fn suppress_limit_for_statement(&self, statement_id: &str) -> bool {
+        if !self.streaming {
+            return false;
+        }
+        let Some(pending_index) = self.pending_index else {
+            return false;
+        };
+        self.asts
+            .get(pending_index)
+            .is_some_and(|ast| ast.name == statement_id)
     }
 
     fn eval_entry(&mut self, entry: &str) -> EvalResult {
@@ -510,6 +594,9 @@ impl Evaluator<'_> {
     }
 
     fn report_limit(&mut self, statement_id: &str, kind: &str, message: String) {
+        if self.suppress_limit_for_statement(statement_id) {
+            return;
+        }
         if !self.reported_limit.insert(format!("{kind}:{statement_id}")) {
             return;
         }
@@ -1270,7 +1357,7 @@ impl Evaluator<'_> {
         }
 
         if args.len() > function.params.len() {
-            self.push_diagnostic(
+            self.push_deferred_diagnostic(
                 ctx,
                 Diagnostic::new(
                     DiagnosticSource::Parser,
@@ -1327,7 +1414,7 @@ impl Evaluator<'_> {
                 if value_matches_schema(self.library, &function.returns_schema, &value) {
                     Node::Value(value)
                 } else {
-                    self.push_diagnostic(
+                    self.push_deferred_diagnostic(
                         ctx,
                         Diagnostic::new(
                             DiagnosticSource::Runtime,
@@ -1342,7 +1429,7 @@ impl Evaluator<'_> {
                 }
             }
             Ok(Err(error)) => {
-                self.push_diagnostic(
+                self.push_deferred_diagnostic(
                     ctx,
                     Diagnostic::new(
                         DiagnosticSource::Runtime,
@@ -1357,7 +1444,7 @@ impl Evaluator<'_> {
                 ops::null_value()
             }
             Err(_) => {
-                self.push_diagnostic(
+                self.push_deferred_diagnostic(
                     ctx,
                     Diagnostic::new(
                         DiagnosticSource::Runtime,
@@ -1540,7 +1627,7 @@ impl Evaluator<'_> {
         hint: &str,
     ) {
         let path = ctx.error_path.clone();
-        self.push_diagnostic(
+        self.push_deferred_diagnostic(
             ctx,
             Diagnostic::new(source, code, message)
                 .with_path(path)
@@ -1787,17 +1874,19 @@ impl Evaluator<'_> {
                 let default = prop_default(prop);
                 if prop.declared_required {
                     let path = ctx.error_path.clone();
-                    self.push_diagnostic(
-                        ctx,
-                        Diagnostic::new(
-                            DiagnosticSource::Parser,
-                            codes::NULL_REQUIRED,
-                            format!("required field \"{path}\" is null"),
-                        )
-                        .with_component(component.name.clone())
-                        .with_path(path)
-                        .with_hint(hint),
-                    );
+                    if !(self.streaming && result.unresolved) {
+                        self.push_diagnostic(
+                            ctx,
+                            Diagnostic::new(
+                                DiagnosticSource::Parser,
+                                codes::NULL_REQUIRED,
+                                format!("required field \"{path}\" is null"),
+                            )
+                            .with_component(component.name.clone())
+                            .with_path(path)
+                            .with_hint(hint),
+                        );
+                    }
                     if let Some(default) = default {
                         return PropResolution::Keep(default);
                     }
@@ -1814,7 +1903,12 @@ impl Evaluator<'_> {
                     PropResolution::Keep(node)
                 } else {
                     let path = ctx.error_path.clone();
-                    self.push_diagnostic(
+                    let stage = if schema_is_enum_restricted(&prop.schema) {
+                        DiagnosticStage::Deferred
+                    } else {
+                        DiagnosticStage::Immediate
+                    };
+                    self.push_diagnostic_staged(
                         ctx,
                         Diagnostic::new(
                             DiagnosticSource::Parser,
@@ -1824,6 +1918,7 @@ impl Evaluator<'_> {
                         .with_component(component.name.clone())
                         .with_path(path)
                         .with_hint(hint),
+                        stage,
                     );
                     if let Some(default) = prop_default(prop) {
                         PropResolution::Keep(default)
@@ -1869,7 +1964,12 @@ impl Evaluator<'_> {
             } else {
                 let element_ctx = ctx.with_array_element(index);
                 let path = element_ctx.error_path.clone();
-                self.push_diagnostic(
+                let stage = if schema_is_enum_restricted(&items_schema) {
+                    DiagnosticStage::Deferred
+                } else {
+                    DiagnosticStage::Immediate
+                };
+                self.push_diagnostic_staged(
                     &element_ctx,
                     Diagnostic::new(
                         DiagnosticSource::Parser,
@@ -1879,6 +1979,7 @@ impl Evaluator<'_> {
                     .with_component(component.name.clone())
                     .with_path(path)
                     .with_hint(hint),
+                    stage,
                 );
             }
         }

@@ -205,3 +205,134 @@ fn late_fence_reconciles_the_completed_prefix_and_reparses_from_start() {
     );
     assert_eq!(parser.finish(), parse(&joined, &library));
 }
+
+fn diagnostic_codes(snapshot: &crabui::ProgramSnapshot) -> Vec<(String, Option<String>)> {
+    snapshot
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code().to_owned(),
+                diagnostic.statement_id().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn streaming_surfaces_completed_scalar_checks_and_suppresses_pending_failures() {
+    let library = load_validated_library();
+    let mut parser = StreamParser::new(&library);
+
+    let completed = parser.push(
+        "root = Stack([t])\nt = Text(123)\nu = Text(\"pending\")",
+    );
+    let diagnostics = diagnostic_codes(completed.program());
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(code, id)| code == "type-mismatch" && id.as_deref() == Some("t")),
+        "completed scalar type mismatch should surface: {diagnostics:?}"
+    );
+
+    let mut pending_parser = StreamParser::new(&library);
+    let pending = pending_parser.push("root = Stack([t])\nt = Text(123)");
+    let pending_diagnostics = diagnostic_codes(pending.program());
+    assert!(
+        pending_diagnostics.is_empty(),
+        "pending-tail diagnostics must be suppressed: {pending_diagnostics:?}"
+    );
+    let finished = pending_parser.finish();
+    assert!(
+        diagnostic_codes(&finished)
+            .iter()
+            .any(|(code, id)| code == "type-mismatch" && id.as_deref() == Some("t")),
+        "finish reports pending-tail diagnostics: {:?}",
+        diagnostic_codes(&finished)
+    );
+}
+
+#[test]
+fn streaming_defers_enum_function_and_unresolved_required_checks_until_finish() {
+    let library = load_validated_library();
+    let mut parser = StreamParser::new(&library);
+    let snapshot = parser.push(
+        "root = Stack([t, f, m])\nt = Tag(\"x\", \"purple\")\nf = @Upper(1)\nm = Metric(label, 1)\nu = Text(\"pending\")",
+    );
+    let diagnostics = diagnostic_codes(snapshot.program());
+    assert!(
+        diagnostics
+            .iter()
+            .all(|(code, id)| !(code == "type-mismatch" && id.as_deref() == Some("t"))),
+        "enum mismatch must wait for finish: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|(code, id)| !(code == "type-mismatch" && id.as_deref() == Some("f"))),
+        "function literal check must wait for finish: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|(code, id)| !(code == "null-required" && id.as_deref() == Some("m"))),
+        "required error caused only by unresolved reference must wait: {diagnostics:?}"
+    );
+
+    let finished = parser.finish();
+    let finished_diagnostics = diagnostic_codes(&finished);
+    assert!(
+        finished_diagnostics
+            .iter()
+            .any(|(code, id)| code == "type-mismatch" && id.as_deref() == Some("t")),
+        "finish reports enum mismatch: {finished_diagnostics:?}"
+    );
+    assert!(
+        finished_diagnostics
+            .iter()
+            .any(|(code, id)| code == "type-mismatch" && id.as_deref() == Some("f")),
+        "finish reports function check: {finished_diagnostics:?}"
+    );
+    assert!(
+        finished_diagnostics
+            .iter()
+            .any(|(code, id)| code == "null-required" && id.as_deref() == Some("m")),
+        "finish reports unresolved required error: {finished_diagnostics:?}"
+    );
+}
+
+#[test]
+fn streaming_defers_no_root_and_parse_failed_until_finish() {
+    let library = load_validated_library();
+
+    let mut no_root_parser = StreamParser::new(&library);
+    let snapshot = no_root_parser.push("t = Text(\"A\")\nnext = Text(\"B\")");
+    assert!(
+        snapshot
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "no-root"),
+        "no-root waits for finish: {:?}",
+        snapshot.program().diagnostics()
+    );
+    assert!(
+        no_root_parser
+            .finish()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "no-root")
+    );
+
+    let mut prose_parser = StreamParser::new(&library);
+    let prose = prose_parser.push("not a statement\nstill not");
+    assert!(
+        prose.program().diagnostics().is_empty(),
+        "parse-failed waits for finish: {:?}",
+        prose.program().diagnostics()
+    );
+    assert_eq!(
+        diagnostic_codes(&prose_parser.finish()),
+        vec![("parse-failed".to_owned(), None)]
+    );
+}
