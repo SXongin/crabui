@@ -335,6 +335,192 @@ fn first_failing_rule_follows_canonical_order_not_object_order() {
 }
 
 #[test]
+fn pattern_matches_without_flags_and_fails_invalid_patterns_safely() {
+    let pattern = rules([("pattern", Value::String("^[A-Z]{2}\\d{3}$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("AB123".to_owned()), pattern.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("ab123".to_owned()), pattern.clone()),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+    assert_eq!(
+        check(Value::String(String::new()), pattern.clone()),
+        ValidationResult::Pass,
+        "empty values skip pattern checks, even when the pattern is usable"
+    );
+
+    let substring = rules([("pattern", Value::String("b".to_owned()))]);
+    assert_eq!(
+        check(Value::String("abc".to_owned()), substring.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("ac".to_owned()), substring.clone()),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let case_sensitive = rules([("pattern", Value::String("^A$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("a".to_owned()), case_sensitive),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    for invalid_pattern in ["[", "(", "(?<=a)b", "(a)\\1"] {
+        let invalid = rules([("pattern", Value::String(invalid_pattern.to_owned()))]);
+        assert_eq!(
+            check(Value::String("ab".to_owned()), invalid.clone()),
+            ValidationResult::Fail(ValidationRule::Pattern),
+            "{invalid_pattern:?}"
+        );
+        assert_eq!(
+            check(Value::String(String::new()), invalid),
+            ValidationResult::Pass,
+            "empty values skip even invalid pattern rules"
+        );
+    }
+
+    let malformed = rules([("pattern", Value::Bool(true))]);
+    assert_eq!(
+        check(Value::String("anything".to_owned()), malformed.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(check(number(12.0), malformed), ValidationResult::Pass);
+    assert_eq!(
+        check(
+            Value::String("123".to_owned()),
+            rules([("pattern", Value::String("^\\d+$".to_owned()))])
+        ),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(
+            number(123.0),
+            rules([("pattern", Value::String("^\\d+$".to_owned()))])
+        ),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+}
+
+#[test]
+fn pattern_uses_ecmascript_compatible_classes_escapes_and_groups() {
+    let digit = rules([("pattern", Value::String("^\\d+$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("123".to_owned()), digit.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("١٢٣".to_owned()), digit),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "ECMAScript \\d is ASCII digits"
+    );
+
+    let word = rules([("pattern", Value::String("^\\w+$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("abc_1".to_owned()), word.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("é".to_owned()), word),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "ECMAScript \\w is ASCII word characters"
+    );
+
+    let whitespace = rules([("pattern", Value::String("^\\s$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("\u{00A0}".to_owned()), whitespace.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("x".to_owned()), whitespace),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let unicode_escape = rules([("pattern", Value::String("^\\u0041$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("A".to_owned()), unicode_escape),
+        ValidationResult::Pass
+    );
+
+    let slash = rules([("pattern", Value::String("^a\\/b$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("a/b".to_owned()), slash),
+        ValidationResult::Pass
+    );
+
+    let named_group = rules([("pattern", Value::String("^(?<word>[a-z]+)$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("abc".to_owned()), named_group),
+        ValidationResult::Pass
+    );
+
+    let dot = rules([("pattern", Value::String("^.$".to_owned()))]);
+    assert_eq!(
+        check(Value::String("é".to_owned()), dot.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("\n".to_owned()), dot),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+}
+
+#[test]
+fn pattern_size_limit_fails_oversized_patterns_and_zero_disables_it() {
+    let small = rules([("pattern", Value::String("abcdef".to_owned()))]);
+    let five_bytes = Limits::default().with_max_regex_pattern_bytes(5);
+    assert_eq!(
+        validate_value(&Value::String("abcdef".to_owned()), &small, &five_bytes),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+    assert_eq!(
+        validate_value(
+            &Value::String("abcdef".to_owned()),
+            &rules([("pattern", Value::String("abcde".to_owned()))]),
+            &five_bytes
+        ),
+        ValidationResult::Pass
+    );
+    let multibyte = rules([("pattern", Value::String("^é$".to_owned()))]);
+    assert_eq!(
+        validate_value(
+            &Value::String("é".to_owned()),
+            &multibyte,
+            &Limits::default().with_max_regex_pattern_bytes(4)
+        ),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        validate_value(
+            &Value::String("é".to_owned()),
+            &multibyte,
+            &Limits::default().with_max_regex_pattern_bytes(3)
+        ),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "limits are measured in UTF-8 bytes"
+    );
+
+    let long_pattern = format!("^{}$", "a".repeat(1_100));
+    let long = rules([("pattern", Value::String(long_pattern))]);
+    let matching = Value::String("a".repeat(1_100));
+    assert_eq!(
+        validate_value(&matching, &long, &Limits::default()),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "the default 1,024-byte limit rejects oversized patterns"
+    );
+    assert_eq!(
+        validate_value(
+            &matching,
+            &long,
+            &Limits::default().with_max_regex_pattern_bytes(0)
+        ),
+        ValidationResult::Pass,
+        "0 disables the pattern-size limit"
+    );
+}
+
+#[test]
 fn canonical_rules_are_exposed_in_spec_order() {
     assert_eq!(
         ValidationRule::ALL.map(ValidationRule::name),

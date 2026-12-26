@@ -161,7 +161,137 @@ pub fn validate_value(value: &Value, rules: &Value, limits: &Limits) -> Validati
             return ValidationResult::Fail(ValidationRule::Max);
         }
     }
+    if let Some(pattern) = pattern_rule(object) {
+        if !matches_pattern(value, pattern, limits) {
+            return ValidationResult::Fail(ValidationRule::Pattern);
+        }
+    }
     ValidationResult::Pass
+}
+
+fn pattern_rule(rules: &crate::value::Object) -> Option<&str> {
+    match rules.get(ValidationRule::Pattern.name()) {
+        Some(Value::String(pattern)) => Some(pattern.as_str()),
+        _ => None,
+    }
+}
+
+fn matches_pattern(value: &Value, pattern: &str, limits: &Limits) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    let max_bytes = limits.max_regex_pattern_bytes();
+    if max_bytes > 0 && pattern.len() > max_bytes {
+        return false;
+    }
+    let translated = translate_ecmascript_pattern(pattern);
+    match regex::RegexBuilder::new(&translated).build() {
+        Ok(regex) => regex.is_match(text),
+        Err(_) => false,
+    }
+}
+
+const ECMA_SPACE_CLASS: &str = "\\t\\n\\u{000B}\\f\\r \\u{00A0}\\u{1680}\\u{2000}-\\u{200A}\\u{2028}\\u{2029}\\u{202F}\\u{205F}\\u{3000}\\u{FEFF}";
+
+fn translate_ecmascript_pattern(pattern: &str) -> String {
+    let characters: Vec<char> = pattern.chars().collect();
+    let mut output = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\\' {
+            if index + 1 >= characters.len() {
+                output.push('\\');
+                index += 1;
+                continue;
+            }
+            let escaped = characters[index + 1];
+            match escaped {
+                'd' => push_shorthand(&mut output, in_class, "0-9"),
+                'w' => push_shorthand(&mut output, in_class, "0-9A-Za-z_"),
+                's' => push_shorthand(&mut output, in_class, ECMA_SPACE_CLASS),
+                'D' | 'W' | 'S' => {
+                    if in_class {
+                        output.push('\\');
+                        output.push(escaped);
+                    } else {
+                        output.push_str("[^");
+                        match escaped {
+                            'D' => output.push_str("0-9"),
+                            'W' => output.push_str("0-9A-Za-z_"),
+                            _ => output.push_str(ECMA_SPACE_CLASS),
+                        }
+                        output.push(']');
+                    }
+                }
+                'u' => {
+                    if index + 2 < characters.len() && characters[index + 2] == '{' {
+                        output.push_str("\\u");
+                        index += 2;
+                        continue;
+                    }
+                    if index + 5 < characters.len()
+                        && characters[index + 2..index + 6]
+                            .iter()
+                            .all(|character| character.is_ascii_hexdigit())
+                    {
+                        output.push_str("\\u{");
+                        for digit in &characters[index + 2..index + 6] {
+                            output.push(*digit);
+                        }
+                        output.push('}');
+                        index += 6;
+                        continue;
+                    }
+                    output.push_str("\\u");
+                }
+                '/' => output.push('/'),
+                other => {
+                    output.push('\\');
+                    output.push(other);
+                }
+            }
+            index += 2;
+            continue;
+        }
+        match character {
+            '[' => {
+                in_class = true;
+                output.push(character);
+            }
+            ']' => {
+                in_class = false;
+                output.push(character);
+            }
+            '.' if !in_class => output.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
+            '(' if !in_class => {
+                if index + 3 < characters.len()
+                    && characters[index + 1] == '?'
+                    && characters[index + 2] == '<'
+                    && !matches!(characters[index + 3], '=' | '!')
+                {
+                    output.push_str("(?P<");
+                    index += 3;
+                    continue;
+                }
+                output.push(character);
+            }
+            _ => output.push(character),
+        }
+        index += 1;
+    }
+    output
+}
+
+fn push_shorthand(output: &mut String, in_class: bool, content: &str) {
+    if in_class {
+        output.push_str(content);
+    } else {
+        output.push('[');
+        output.push_str(content);
+        output.push(']');
+    }
 }
 
 fn length_bound(rules: &crate::value::Object, rule: ValidationRule) -> Option<f64> {
