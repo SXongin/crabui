@@ -1,5 +1,6 @@
 //! Shared helpers for tests that read the vendored OpenUI 1.0 snapshot.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -91,6 +92,309 @@ pub fn load_validated_library() -> ValidatedLibrary {
     load_library_spec()
         .validate()
         .unwrap_or_else(|errors| panic!("failed to validate vendored library.json: {errors}"))
+}
+
+const REQUIRED_EXPECTED_KEYS: [&str; 5] = ["root", "errors", "unresolved", "orphans", "incomplete"];
+const ALL_EXPECTED_KEYS: [&str; 8] = [
+    "root",
+    "errors",
+    "unresolved",
+    "orphans",
+    "incomplete",
+    "state",
+    "statements",
+    "errorObjects",
+];
+const ERROR_OBJECT_STRUCTURAL_KEYS: [&str; 5] =
+    ["source", "code", "statementId", "component", "path"];
+
+/// Compares an expected conformance result with an actual canonical result.
+///
+/// Returns one human-readable line per mismatch; an empty vector means the
+/// results match. `root` and `incomplete` are compared exactly, `errors` as a
+/// multiset where an expected entry without `statementId` matches any
+/// statement id, `unresolved` and `orphans` as sets, and the optional
+/// `state`, `statements`, and `errorObjects` keys when present in the expected
+/// value. `errorObjects` compares only the structural keys listed by each
+/// expected entry.
+pub fn compare_expected_result(expected: &Value, actual: &Value) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    let Some(expected_object) = expected.as_object() else {
+        return vec![format!(
+            "expected result must be a JSON object, got {expected}"
+        )];
+    };
+    let Some(actual_object) = actual.as_object() else {
+        return vec![format!("actual result must be a JSON object, got {actual}")];
+    };
+
+    for key in REQUIRED_EXPECTED_KEYS {
+        if !expected_object.contains_key(key) {
+            mismatches.push(format!("expected result is missing required key {key:?}"));
+        }
+    }
+    for key in expected_object.keys() {
+        if !ALL_EXPECTED_KEYS.contains(&key.as_str()) {
+            mismatches.push(format!("expected result has unknown key {key:?}"));
+        }
+    }
+
+    if let Some(want) = expected_object.get("root") {
+        match actual_object.get("root") {
+            Some(got) if got == want => {}
+            Some(got) => mismatches.push(format!("root: expected {want}, got {got}")),
+            None => mismatches.push(format!("root: expected {want}, got <missing>")),
+        }
+    }
+
+    if let Some(want) = expected_object.get("errors") {
+        compare_error_entries(want, actual_object.get("errors"), &mut mismatches);
+    }
+
+    if let Some(want) = expected_object.get("unresolved") {
+        compare_string_set(
+            "unresolved",
+            want,
+            actual_object.get("unresolved"),
+            &mut mismatches,
+        );
+    }
+    if let Some(want) = expected_object.get("orphans") {
+        compare_string_set(
+            "orphans",
+            want,
+            actual_object.get("orphans"),
+            &mut mismatches,
+        );
+    }
+
+    if let Some(want) = expected_object.get("incomplete") {
+        if !want.is_boolean() {
+            mismatches.push(format!(
+                "incomplete: expected value must be a boolean, got {want}"
+            ));
+        } else {
+            match actual_object.get("incomplete") {
+                Some(got) if got == want => {}
+                Some(got) => mismatches.push(format!("incomplete: expected {want}, got {got}")),
+                None => mismatches.push(format!("incomplete: expected {want}, got <missing>")),
+            }
+        }
+    }
+
+    if let Some(want) = expected_object.get("state") {
+        if !want.is_object() {
+            mismatches.push(format!(
+                "state: expected value must be an object, got {want}"
+            ));
+        } else {
+            compare_exact_field("state", want, actual_object.get("state"), &mut mismatches);
+        }
+    }
+
+    if let Some(want) = expected_object.get("statements") {
+        if !is_string_array(want) {
+            mismatches.push(format!(
+                "statements: expected value must be an array of strings, got {want}"
+            ));
+        } else {
+            compare_exact_field(
+                "statements",
+                want,
+                actual_object.get("statements"),
+                &mut mismatches,
+            );
+        }
+    }
+
+    if let Some(want) = expected_object.get("errorObjects") {
+        compare_error_objects(want, actual_object.get("errorObjects"), &mut mismatches);
+    }
+
+    mismatches
+}
+
+fn compare_exact_field(
+    label: &str,
+    expected: &Value,
+    actual: Option<&Value>,
+    mismatches: &mut Vec<String>,
+) {
+    match actual {
+        Some(got) if got == expected => {}
+        Some(got) => mismatches.push(format!("{label}: expected {expected}, got {got}")),
+        None => mismatches.push(format!("{label}: expected {expected}, got <missing>")),
+    }
+}
+
+fn is_string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|entries| entries.iter().all(Value::is_string))
+}
+
+fn compare_string_set(
+    label: &str,
+    expected: &Value,
+    actual: Option<&Value>,
+    mismatches: &mut Vec<String>,
+) {
+    let want = match string_set(expected) {
+        Ok(set) => set,
+        Err(message) => {
+            mismatches.push(format!("{label}: expected {message}"));
+            return;
+        }
+    };
+    let Some(actual) = actual else {
+        mismatches.push(format!("{label}: expected {expected}, got <missing>"));
+        return;
+    };
+    let got = match string_set(actual) {
+        Ok(set) => set,
+        Err(message) => {
+            mismatches.push(format!("{label}: actual {message}"));
+            return;
+        }
+    };
+    if want != got {
+        mismatches.push(format!("{label}: expected {expected}, got {actual}"));
+    }
+}
+
+fn string_set(value: &Value) -> Result<BTreeSet<&str>, String> {
+    let Some(entries) = value.as_array() else {
+        return Err(format!("value must be an array of strings, got {value}"));
+    };
+    let mut set = BTreeSet::new();
+    for entry in entries {
+        let Some(text) = entry.as_str() else {
+            return Err(format!("value must contain only strings, got {value}"));
+        };
+        set.insert(text);
+    }
+    Ok(set)
+}
+
+fn object_entries<'a>(
+    value: &'a Value,
+    label: &str,
+    side: &str,
+    mismatches: &mut Vec<String>,
+) -> Option<&'a [Value]> {
+    let Some(entries) = value.as_array() else {
+        mismatches.push(format!(
+            "{label}: {side} value must be an array, got {value}"
+        ));
+        return None;
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.is_object() {
+            mismatches.push(format!(
+                "{label}: {side} entry {index} must be an object, got {entry}"
+            ));
+            return None;
+        }
+    }
+    Some(entries.as_slice())
+}
+
+fn compare_error_entries(expected: &Value, actual: Option<&Value>, mismatches: &mut Vec<String>) {
+    let Some(expected_entries) = object_entries(expected, "errors", "expected", mismatches) else {
+        return;
+    };
+    let Some(actual) = actual else {
+        mismatches.push(format!("errors: expected {expected}, got <missing>"));
+        return;
+    };
+    let Some(actual_entries) = object_entries(actual, "errors", "actual", mismatches) else {
+        return;
+    };
+    claim_object_entries("errors", expected_entries, actual_entries, true, mismatches);
+}
+
+fn compare_error_objects(expected: &Value, actual: Option<&Value>, mismatches: &mut Vec<String>) {
+    let Some(expected_entries) = object_entries(expected, "errorObjects", "expected", mismatches)
+    else {
+        return;
+    };
+    let mut invalid_expected = false;
+    for (index, entry) in expected_entries.iter().enumerate() {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        for key in object.keys() {
+            if !ERROR_OBJECT_STRUCTURAL_KEYS.contains(&key.as_str()) {
+                mismatches.push(format!(
+                    "errorObjects: expected entry {index} has non-structural key {key:?}"
+                ));
+                invalid_expected = true;
+            }
+        }
+    }
+    if invalid_expected {
+        return;
+    }
+    let Some(actual) = actual else {
+        mismatches.push(format!("errorObjects: expected {expected}, got <missing>"));
+        return;
+    };
+    let Some(actual_entries) = object_entries(actual, "errorObjects", "actual", mismatches) else {
+        return;
+    };
+    claim_object_entries(
+        "errorObjects",
+        expected_entries,
+        actual_entries,
+        false,
+        mismatches,
+    );
+}
+
+fn claim_object_entries(
+    label: &str,
+    expected_entries: &[Value],
+    actual_entries: &[Value],
+    require_all_actual_claimed: bool,
+    mismatches: &mut Vec<String>,
+) {
+    let mut expected_order: Vec<&Value> = expected_entries.iter().collect();
+    expected_order.sort_by(|left, right| object_key_count(right).cmp(&object_key_count(left)));
+    let mut pool: Vec<&Value> = actual_entries.iter().collect();
+    for expected_entry in expected_order {
+        if let Some(index) = pool
+            .iter()
+            .position(|actual_entry| object_entry_claims(expected_entry, actual_entry))
+        {
+            pool.remove(index);
+        } else {
+            mismatches.push(format!(
+                "{label}: expected {expected_entry} did not match any actual entry"
+            ));
+        }
+    }
+    if require_all_actual_claimed {
+        for leftover in pool {
+            mismatches.push(format!("{label}: unexpected actual entry {leftover}"));
+        }
+    }
+}
+
+fn object_key_count(value: &Value) -> usize {
+    value.as_object().map_or(0, |object| object.len())
+}
+
+fn object_entry_claims(expected: &Value, actual: &Value) -> bool {
+    let (Some(expected), Some(actual)) = (expected.as_object(), actual.as_object()) else {
+        return false;
+    };
+    expected.iter().all(|(key, expected_value)| {
+        actual
+            .get(key)
+            .map_or(expected_value.is_null(), |actual_value| {
+                actual_value == expected_value
+            })
+    })
 }
 
 /// A conformance fixture case directory.
