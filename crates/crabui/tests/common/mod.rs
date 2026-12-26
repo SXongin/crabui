@@ -549,6 +549,77 @@ fn required_manifest_string(
     }
 }
 
+/// Outcome reported by a conformance fixture runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConformanceOutcome {
+    /// The fixture matched its expected result.
+    Pass,
+    /// The fixture failed with one or more mismatch lines.
+    Fail(Vec<String>),
+}
+
+/// Applies strict xfail accounting to one fixture outcome.
+fn xfail_accounting_failures(
+    id: &str,
+    outcome: &ConformanceOutcome,
+    manifest: &XfailManifest,
+) -> Vec<String> {
+    match (outcome, manifest.get(id)) {
+        (ConformanceOutcome::Pass, Some(entry)) => vec![format!(
+            "unexpected pass for xfailed fixture {id} (milestone {}): {}",
+            entry.milestone(),
+            entry.reason()
+        )],
+        (ConformanceOutcome::Pass, None) => Vec::new(),
+        (ConformanceOutcome::Fail(_), Some(_)) => Vec::new(),
+        (ConformanceOutcome::Fail(mismatches), None) => {
+            let mut failures = vec![format!("{id}: failed without an xfail entry")];
+            failures.extend(mismatches.iter().map(|line| format!("{id}: {line}")));
+            failures
+        }
+    }
+}
+
+/// Runs strict xfail accounting over discovered fixtures and their outcomes.
+///
+/// Returns deterministic failure lines for stale manifest ids, fixtures that
+/// were not visited, failing fixtures without an xfail entry, and xfailed
+/// fixtures whose runner reported a pass. An empty vector means the strict
+/// accounting passed.
+pub fn strict_xfail_accounting(
+    fixture_ids: &[String],
+    outcomes: &BTreeMap<String, ConformanceOutcome>,
+    manifest: &XfailManifest,
+) -> Vec<String> {
+    let discovered: BTreeSet<&str> = fixture_ids.iter().map(String::as_str).collect();
+    let mut failures = Vec::new();
+
+    for id in manifest.ids() {
+        if !discovered.contains(id) {
+            failures.push(format!(
+                "stale xfail manifest id {id}: not present in the fixture snapshot"
+            ));
+        }
+    }
+
+    for id in fixture_ids {
+        match outcomes.get(id) {
+            Some(outcome) => failures.extend(xfail_accounting_failures(id, outcome, manifest)),
+            None => failures.push(format!("fixture {id} was not visited")),
+        }
+    }
+
+    for id in outcomes.keys() {
+        if !discovered.contains(id.as_str()) {
+            failures.push(format!(
+                "fixture {id} was visited but is not present in the fixture snapshot"
+            ));
+        }
+    }
+
+    failures
+}
+
 /// Loads and strictly parses the checked-in xfail manifest.
 pub fn load_xfail_manifest() -> XfailManifest {
     let path = xfail_manifest_path();

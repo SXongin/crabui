@@ -3,9 +3,11 @@
 #[allow(dead_code)]
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{
-    FIXTURE_CASE_COUNT, XfailIssue, XfailManifest, compare_expected_result, discover_fixture_ids,
-    load_xfail_manifest,
+    ConformanceOutcome, FIXTURE_CASE_COUNT, XfailIssue, XfailManifest, compare_expected_result,
+    discover_fixture_ids, load_xfail_manifest, strict_xfail_accounting,
 };
 use serde_json::{Value, json};
 
@@ -166,6 +168,82 @@ fn xfail_manifest_lists_every_vendored_fixture_at_p1() {
         assert_eq!(entry.milestone(), "P1", "{id}");
         assert!(!entry.reason().trim().is_empty(), "{id}");
     }
+}
+
+#[test]
+fn strict_xfail_accounting_accepts_all_failing_xfailed_fixtures() {
+    let manifest = load_xfail_manifest();
+    let ids = discover_fixture_ids();
+    let outcomes: BTreeMap<String, ConformanceOutcome> = ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                ConformanceOutcome::Fail(vec![format!("unimplemented runner for {id}")]),
+            )
+        })
+        .collect();
+    let failures = strict_xfail_accounting(&ids, &outcomes, &manifest);
+    assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
+}
+
+#[test]
+fn strict_xfail_accounting_rejects_stale_unvisited_and_unexpected_pass() {
+    let ids = vec!["actions/001-several-actions".to_owned()];
+    let failing = BTreeMap::from([(
+        "actions/001-several-actions".to_owned(),
+        ConformanceOutcome::Fail(vec!["mismatch".to_owned()]),
+    )]);
+    let passing = BTreeMap::from([(
+        "actions/001-several-actions".to_owned(),
+        ConformanceOutcome::Pass,
+    )]);
+
+    let manifest = XfailManifest::parse(
+        r#"{
+            "actions/001-several-actions": {"reason": "r", "milestone": "P1"},
+            "actions/999-stale": {"reason": "r", "milestone": "P1"}
+        }"#,
+    )
+    .expect("stale manifest");
+    let failures = strict_xfail_accounting(&ids, &failing, &manifest);
+    assert!(
+        failures
+            .iter()
+            .any(|line| line.contains("stale xfail manifest id actions/999-stale")),
+        "stale manifest id must fail: {failures:#?}"
+    );
+
+    let manifest =
+        XfailManifest::parse(r#"{"actions/001-several-actions":{"reason":"r","milestone":"P1"}}"#)
+            .expect("one-entry manifest");
+    let failures = strict_xfail_accounting(&ids, &BTreeMap::new(), &manifest);
+    assert!(
+        failures
+            .iter()
+            .any(|line| line.contains("fixture actions/001-several-actions was not visited")),
+        "unvisited fixture must fail: {failures:#?}"
+    );
+
+    let failures = strict_xfail_accounting(&ids, &passing, &manifest);
+    assert!(
+        failures.iter().any(|line| line.contains("unexpected pass")),
+        "xfailed fixture that passes must fail: {failures:#?}"
+    );
+
+    let failures = strict_xfail_accounting(&ids, &failing, &XfailManifest::default());
+    assert!(
+        failures
+            .iter()
+            .any(|line| line.contains("failed without an xfail entry")),
+        "failing fixture without xfail must fail: {failures:#?}"
+    );
+
+    let failures = strict_xfail_accounting(&ids, &passing, &XfailManifest::default());
+    assert!(
+        failures.is_empty(),
+        "passing fixture without xfail is allowed: {failures:#?}"
+    );
 }
 
 #[test]
