@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crabui::value::{JsonError, Number};
+use crabui::value::{JsonError, Number, Object, Value};
 
 #[test]
 fn number_rejects_non_finite_values() {
@@ -112,4 +112,187 @@ fn json_error_is_a_standard_error_with_deterministic_message() {
         non_finite.to_string(),
         "number is not finite and cannot be represented"
     );
+}
+
+fn number(value: f64) -> Number {
+    Number::new(value).expect("finite test number")
+}
+
+#[test]
+fn object_preserves_insertion_order_and_map_operations() {
+    let mut object = Object::new();
+    assert!(object.is_empty());
+    assert_eq!(object.len(), 0);
+    assert_eq!(object.get("missing"), None);
+
+    assert_eq!(object.insert("b", Value::Bool(true)), None);
+    assert_eq!(object.insert("a", Value::Number(number(1.0))), None);
+    assert_eq!(object.insert("c", Value::Null), None);
+    assert!(!object.is_empty());
+    assert_eq!(object.len(), 3);
+
+    // Overwriting keeps the original insertion position and returns the old value.
+    assert_eq!(
+        object.insert("b", Value::Bool(false)),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        object
+            .iter()
+            .map(|(key, value)| (key, value.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("b", Value::Bool(false)),
+            ("a", Value::Number(number(1.0))),
+            ("c", Value::Null),
+        ]
+    );
+    assert_eq!(object.keys().collect::<Vec<_>>(), vec!["b", "a", "c"]);
+    assert_eq!(
+        object.values().cloned().collect::<Vec<_>>(),
+        vec![Value::Bool(false), Value::Number(number(1.0)), Value::Null,]
+    );
+    assert!(object.contains_key("a"));
+    assert!(!object.contains_key("missing"));
+
+    *object.get_mut("a").expect("present key") = Value::String("updated".to_owned());
+    assert_eq!(object.get("a"), Some(&Value::String("updated".to_owned())));
+
+    // Removing keeps the order of the remaining entries.
+    assert_eq!(object.remove("b"), Some(Value::Bool(false)));
+    assert_eq!(object.remove("b"), None);
+    assert_eq!(object.keys().collect::<Vec<_>>(), vec!["a", "c"]);
+
+    let mut with_capacity = Object::with_capacity(4);
+    with_capacity.insert("only", Value::Null);
+    assert_eq!(with_capacity.len(), 1);
+    with_capacity.clear();
+    assert!(with_capacity.is_empty());
+}
+
+#[test]
+fn object_iterates_by_value_and_reference_and_extends_in_order() {
+    let object: Object = [
+        ("second", Value::Number(number(2.0))),
+        ("first", Value::Number(number(1.0))),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+    assert_eq!(object.keys().collect::<Vec<_>>(), vec!["second", "first"]);
+
+    let mut iterated = Vec::new();
+    for (key, value) in &object {
+        iterated.push((key.to_owned(), value.clone()));
+    }
+    assert_eq!(iterated.len(), 2);
+    assert_eq!(iterated[0].0, "second");
+    assert_eq!(iterated[1].0, "first");
+
+    let mut mutable = object.clone();
+    for (key, value) in &mut mutable {
+        if key == "first" {
+            *value = Value::Null;
+        }
+    }
+    assert_eq!(mutable.get("first"), Some(&Value::Null));
+
+    let mut extended = Object::default();
+    extended.extend([
+        ("b".to_owned(), Value::Number(number(1.0))),
+        ("a".to_owned(), Value::Number(number(2.0))),
+        ("b".to_owned(), Value::Number(number(3.0))),
+    ]);
+    assert_eq!(extended.keys().collect::<Vec<_>>(), vec!["b", "a"]);
+    assert_eq!(extended.get("b"), Some(&Value::Number(number(3.0))));
+
+    let owned = object.clone().into_iter().collect::<Vec<_>>();
+    assert_eq!(owned[0].0, "second");
+    assert_eq!(owned[1].0, "first");
+}
+
+#[test]
+fn object_equality_is_order_sensitive() {
+    let build = |entries: &[(&str, Value)]| {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone()))
+            .collect::<Object>()
+    };
+
+    let first = build(&[("a", Value::Number(number(1.0))), ("b", Value::Null)]);
+    let same_order = build(&[("a", Value::Number(number(1.0))), ("b", Value::Null)]);
+    let reversed = build(&[("b", Value::Null), ("a", Value::Number(number(1.0)))]);
+    let different_value = build(&[("a", Value::Number(number(2.0))), ("b", Value::Null)]);
+
+    assert_eq!(first, same_order);
+    assert_ne!(first, reversed);
+    assert_ne!(first, different_value);
+    assert_ne!(first, Object::new());
+    assert_eq!(Object::default(), Object::new());
+}
+
+#[test]
+fn object_serializes_and_deserializes_in_insertion_order() {
+    let mut object = Object::new();
+    object.insert("b", Value::Number(number(2.0)));
+    object.insert("a", Value::String("one".to_owned()));
+    object.insert("nested", Value::Object(Object::new()));
+
+    assert_eq!(
+        serde_json::to_string(&object).expect("serialize object"),
+        r#"{"b":2,"a":"one","nested":{}}"#
+    );
+
+    let parsed: Object =
+        serde_json::from_str(r#"{"z":true,"a":null,"m":[1,2]}"#).expect("deserialize object");
+    assert_eq!(parsed.keys().collect::<Vec<_>>(), vec!["z", "a", "m"]);
+    assert_eq!(parsed.get("z"), Some(&Value::Bool(true)));
+    assert_eq!(parsed.get("a"), Some(&Value::Null));
+    assert_eq!(
+        parsed.get("m"),
+        Some(&Value::Array(vec![
+            Value::Number(number(1.0)),
+            Value::Number(number(2.0)),
+        ]))
+    );
+    assert_eq!(format!("{object:?}").contains("Object"), true);
+}
+
+#[test]
+fn object_serde_json_conversions_preserve_order_and_check_numbers() {
+    let mut object = Object::new();
+    object.insert("second", Value::Number(number(2.0)));
+    object.insert("first", Value::Number(number(1.0)));
+
+    let map = object.to_json();
+    assert_eq!(map.keys().collect::<Vec<_>>(), vec!["second", "first"]);
+    assert_eq!(
+        serde_json::to_string(&map).expect("serialize map"),
+        r#"{"second":2,"first":1}"#
+    );
+
+    let converted: Object = map.clone().try_into().expect("convert map");
+    assert_eq!(converted, object);
+
+    let from_inherent = Object::from_json(map).expect("convert map");
+    assert_eq!(from_inherent, object);
+
+    let from_map: serde_json::Map<String, serde_json::Value> = object.clone().into();
+    assert_eq!(from_map.keys().collect::<Vec<_>>(), vec!["second", "first"]);
+
+    let mut bad_map = serde_json::Map::new();
+    bad_map.insert(
+        "huge".to_owned(),
+        serde_json::Value::Number(serde_json::Number::from(u64::MAX)),
+    );
+    assert_eq!(
+        Object::try_from(bad_map),
+        Err(JsonError::UnrepresentableNumber)
+    );
+
+    let borrowed = serde_json::json!({"b": 1, "a": 2});
+    let borrowed_map = borrowed.as_object().expect("json object");
+    let from_borrowed = Object::try_from(borrowed_map).expect("convert borrowed map");
+    assert_eq!(from_borrowed.keys().collect::<Vec<_>>(), vec!["b", "a"]);
 }
