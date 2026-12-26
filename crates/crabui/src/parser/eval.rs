@@ -957,11 +957,211 @@ impl Evaluator<'_> {
 
     fn eval_custom_action(
         &mut self,
-        _action: &ValidatedAction,
-        _args: &[Expr],
-        _ctx: &EvalContext,
+        action: &ValidatedAction,
+        args: &[Expr],
+        ctx: &EvalContext,
     ) -> EvalResult {
-        no_action(false)
+        let hint = signature_hint(&action.name, &action.params);
+        let mut resolved: Vec<Option<Value>> = Vec::with_capacity(action.params.len());
+        let mut unresolved = false;
+        let mut call_valid = true;
+
+        for (index, param) in action.params.iter().enumerate() {
+            let param_ctx = ctx.with_error_segment(&param.name);
+            let default = function_param_default(param);
+            let slot = match args.get(index) {
+                None => {
+                    if param.declared_required {
+                        let path = param_ctx.error_path.clone();
+                        self.report_function_arg(
+                            &param_ctx,
+                            DiagnosticSource::Parser,
+                            codes::MISSING_REQUIRED,
+                            format!("missing required argument \"{path}\" for @{}", action.name),
+                            &hint,
+                        );
+                        call_valid = false;
+                    }
+                    default
+                }
+                Some(argument) => {
+                    let literal = is_literal_argument(argument);
+                    let result = self.eval_value_position(argument, &param_ctx);
+                    unresolved |= result.unresolved;
+                    if self.step_exceeded {
+                        return step_exceeded_action();
+                    }
+                    if result.absent {
+                        if param.declared_required {
+                            let path = param_ctx.error_path.clone();
+                            self.report_function_arg(
+                                &param_ctx,
+                                DiagnosticSource::Parser,
+                                codes::MISSING_REQUIRED,
+                                format!(
+                                    "missing required argument \"{path}\" for @{}",
+                                    action.name
+                                ),
+                                &hint,
+                            );
+                            call_valid = false;
+                        }
+                        default
+                    } else if is_null_node(&result.node) {
+                        if param.declared_required {
+                            let path = param_ctx.error_path.clone();
+                            if literal {
+                                self.report_function_arg(
+                                    &param_ctx,
+                                    DiagnosticSource::Parser,
+                                    codes::NULL_REQUIRED,
+                                    format!("required argument \"{path}\" is null"),
+                                    &hint,
+                                );
+                            } else if default.is_some() {
+                                self.report_function_arg(
+                                    &param_ctx,
+                                    DiagnosticSource::Runtime,
+                                    codes::RUNTIME_ERROR,
+                                    format!("required argument \"{path}\" is null"),
+                                    &hint,
+                                );
+                            }
+                            call_valid = false;
+                            None
+                        } else {
+                            default
+                        }
+                    } else if schema_matches(self.library, &param.schema, &result.node) {
+                        match self.validate_action_array_items(
+                            param,
+                            &hint,
+                            result.node,
+                            literal,
+                            &param_ctx,
+                        ) {
+                            Some(node) => match node.to_plain_value() {
+                                Some(value) => Some(value),
+                                None => {
+                                    let path = param_ctx.error_path.clone();
+                                    let (source, code) = if literal {
+                                        (DiagnosticSource::Parser, codes::TYPE_MISMATCH)
+                                    } else {
+                                        (DiagnosticSource::Runtime, codes::RUNTIME_ERROR)
+                                    };
+                                    self.report_function_arg(
+                                        &param_ctx,
+                                        source,
+                                        code,
+                                        format!("argument \"{path}\" does not match schema"),
+                                        &hint,
+                                    );
+                                    call_valid = false;
+                                    None
+                                }
+                            },
+                            None => {
+                                call_valid = false;
+                                None
+                            }
+                        }
+                    } else {
+                        let path = param_ctx.error_path.clone();
+                        let (source, code) = if literal {
+                            (DiagnosticSource::Parser, codes::TYPE_MISMATCH)
+                        } else {
+                            (DiagnosticSource::Runtime, codes::RUNTIME_ERROR)
+                        };
+                        self.report_function_arg(
+                            &param_ctx,
+                            source,
+                            code,
+                            format!("argument \"{path}\" does not match schema"),
+                            &hint,
+                        );
+                        call_valid = false;
+                        None
+                    }
+                }
+            };
+            resolved.push(slot);
+        }
+        if self.step_exceeded {
+            return step_exceeded_action();
+        }
+        if !call_valid {
+            return no_action(unresolved);
+        }
+
+        while matches!(resolved.last(), Some(None)) {
+            resolved.pop();
+        }
+        let call_args = resolved
+            .into_iter()
+            .map(|slot| Node::Value(slot.unwrap_or(Value::Null)))
+            .collect();
+        EvalResult {
+            node: Node::Action(EvaluatedAction::single(ActionCall::new(
+                action.name.clone(),
+                call_args,
+            ))),
+            unresolved,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    fn validate_action_array_items(
+        &mut self,
+        param: &ValidatedProp,
+        hint: &str,
+        node: Node,
+        literal: bool,
+        ctx: &EvalContext,
+    ) -> Option<Node> {
+        let Some(items_schema) = param
+            .schema
+            .as_object()
+            .and_then(|object| object.get("items"))
+            .cloned()
+        else {
+            return Some(node);
+        };
+        let elements = match node {
+            Node::Array(items) => items,
+            Node::Value(Value::Array(items)) => items.into_iter().map(Node::Value).collect(),
+            other => return Some(other),
+        };
+        let mut kept = Vec::with_capacity(elements.len());
+        let mut valid = true;
+        for (index, element) in elements.into_iter().enumerate() {
+            if matches!(&element, Node::Value(Value::Null)) {
+                kept.push(element);
+                continue;
+            }
+            if schema_matches(self.library, &items_schema, &element)
+                && element.to_plain_value().is_some()
+            {
+                kept.push(element);
+            } else {
+                valid = false;
+                let item_ctx = ctx.with_error_array_element(index);
+                let path = item_ctx.error_path.clone();
+                let (source, code) = if literal {
+                    (DiagnosticSource::Parser, codes::TYPE_MISMATCH)
+                } else {
+                    (DiagnosticSource::Runtime, codes::RUNTIME_ERROR)
+                };
+                self.report_function_arg(
+                    &item_ctx,
+                    source,
+                    code,
+                    format!("array item \"{path}\" does not match schema"),
+                    hint,
+                );
+            }
+        }
+        if valid { Some(Node::Array(kept)) } else { None }
     }
 
     fn eval_custom_function(
