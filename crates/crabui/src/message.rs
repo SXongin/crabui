@@ -327,3 +327,139 @@ fn hex_value(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Splits a streaming message source into the stable prefix and a trailing
+/// partial marker line that must be held back (`prompt.md` §7.3).
+///
+/// The held-back tail is either a trailing incomplete line that is a prefix of
+/// or starts with `]]>openui:`, or a trailing mid-line suffix that could still
+/// become a `]]>openui:content` marker line. A newline releases the line, and
+/// a line without a potential marker is returned unchanged. The later
+/// streaming message parser (Spec 2) reuses this helper; Spec 1 adds no public
+/// streaming API.
+#[allow(dead_code)]
+fn split_marker_holdback(source: &str) -> (&str, &str) {
+    let line_start = match source.rfind('\n') {
+        Some(index) => index + 1,
+        None => 0,
+    };
+    let tail = &source[line_start..];
+    if tail.is_empty() {
+        return (source, "");
+    }
+    if MARKER_PREFIX.starts_with(tail) || tail.starts_with(MARKER_PREFIX) {
+        return (&source[..line_start], tail);
+    }
+
+    let mut search_end = tail.len();
+    while search_end > 0 {
+        let Some(relative) = tail[..search_end].rfind("]]>") else {
+            break;
+        };
+        let suffix = &tail[relative..];
+        if is_potential_midline_content_marker(suffix) {
+            let held_start = line_start + relative;
+            return (&source[..held_start], &source[held_start..]);
+        }
+        if relative == 0 {
+            break;
+        }
+        search_end = relative;
+    }
+    (source, "")
+}
+
+fn is_potential_midline_content_marker(suffix: &str) -> bool {
+    if !suffix.starts_with("]]>") {
+        return false;
+    }
+    let complete = "]]>openui:content";
+    if complete.starts_with(suffix) {
+        return true;
+    }
+    match suffix.strip_prefix(complete) {
+        Some(remainder) => remainder.is_empty() || remainder.starts_with('?'),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_marker_holdback;
+
+    fn assert_holdback(source: &str, expected_kept: &str, expected_held: &str) {
+        let (kept, held) = split_marker_holdback(source);
+        assert_eq!(
+            (kept, held),
+            (expected_kept, expected_held),
+            "source: {source:?}"
+        );
+    }
+
+    #[test]
+    fn holds_back_partial_marker_prefixes() {
+        assert_holdback("", "", "");
+        assert_holdback("]]", "", "]]");
+        assert_holdback("]]>open", "", "]]>open");
+        assert_holdback("]]>openui:", "", "]]>openui:");
+        assert_holdback("hello\n]]", "hello\n", "]]");
+        assert_holdback("hello\n]]>open", "hello\n", "]]>open");
+        assert_holdback("plain text", "plain text", "");
+        assert_holdback("hello\n", "hello\n", "");
+    }
+
+    #[test]
+    fn holds_back_incomplete_marker_and_unknown_lines() {
+        assert_holdback("]]>openui:content", "", "]]>openui:content");
+        assert_holdback("hello\n]]>openui:end", "hello\n", "]]>openui:end");
+        assert_holdback(
+            "hello\n]]>openui:content?v=2",
+            "hello\n",
+            "]]>openui:content?v=2",
+        );
+        assert_holdback("abc\n]]>openui:future?x=1", "abc\n", "]]>openui:future?x=1");
+    }
+
+    #[test]
+    fn releases_markers_after_newline() {
+        assert_holdback("]]>openui:end\n", "]]>openui:end\n", "");
+        assert_holdback(
+            "hello\n]]>openui:content?v=2\nroot = B()",
+            "hello\n]]>openui:content?v=2\nroot = B()",
+            "",
+        );
+        assert_holdback("abc\n]]>openui:future\n", "abc\n]]>openui:future\n", "");
+    }
+
+    #[test]
+    fn holds_back_partial_mid_line_content_markers() {
+        assert_holdback("root = A(\"Broken]]>", "root = A(\"Broken", "]]>");
+        assert_holdback(
+            "root = A(\"Broken]]>openui:con",
+            "root = A(\"Broken",
+            "]]>openui:con",
+        );
+        assert_holdback(
+            "root = A(\"Broken]]>openui:content",
+            "root = A(\"Broken",
+            "]]>openui:content",
+        );
+        assert_holdback(
+            "root = A(\"Broken]]>openui:content?v=2",
+            "root = A(\"Broken",
+            "]]>openui:content?v=2",
+        );
+        assert_holdback(
+            "root = A(\"Broken]]>openui:content?v=2\nroot = B()",
+            "root = A(\"Broken]]>openui:content?v=2\nroot = B()",
+            "",
+        );
+    }
+
+    #[test]
+    fn ignores_non_marker_text_and_mid_line_non_content_markers() {
+        assert_holdback("abc]]>openui:end", "abc]]>openui:end", "");
+        assert_holdback("abc]]>openui:contentx", "abc]]>openui:contentx", "");
+        assert_holdback("abc]]]x", "abc]]]x", "");
+    }
+}
