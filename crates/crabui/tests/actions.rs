@@ -145,6 +145,70 @@ $late = 4
     );
 }
 
+#[test]
+fn query_and_mutation_references_use_pre_result_defaults() {
+    let library = load_validated_library();
+    let source = r#"$status = "open"
+root = Stack([Table([Col("v", [tickets, mutation])])])
+tickets = Query("listTickets", {status: $status}, {label: $status, rows: [{id: 1}]})
+mutation = Mutation("createTicket", {title: "Bug"})
+"#;
+    let snapshot = parse(source, &library);
+    assert!(
+        snapshot.diagnostics().is_empty(),
+        "query and mutation references must be quiet: {:?}",
+        snapshot.diagnostics()
+    );
+
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let table = as_component(&root.children()[0]);
+    let columns = match table.prop("columns").expect("columns prop") {
+        Node::Array(columns) => columns,
+        other => panic!("expected columns array, got {other:?}"),
+    };
+    let col = as_component(&columns[0]);
+    let data = match col.prop("data").expect("data prop") {
+        Node::Array(items) => items,
+        other => panic!("expected data array, got {other:?}"),
+    };
+    assert_eq!(data.len(), 2);
+
+    let query_default = match &data[0] {
+        Node::Value(Value::Object(object)) => object,
+        other => panic!("expected query defaults object, got {other:?}"),
+    };
+    assert_eq!(
+        query_default.get("label"),
+        Some(&Value::String("open".to_owned()))
+    );
+    let rows = match query_default.get("rows") {
+        Some(Value::Array(rows)) => rows,
+        other => panic!("expected query default rows array, got {other:?}"),
+    };
+    assert_eq!(rows.len(), 1);
+    let row = match &rows[0] {
+        Value::Object(row) => row,
+        other => panic!("expected row object, got {other:?}"),
+    };
+    assert_eq!(
+        row.get("id"),
+        Some(&Value::Number(Number::new(1.0).expect("finite")))
+    );
+
+    let mutation_default = match &data[1] {
+        Node::Value(Value::Object(object)) => object,
+        other => panic!("expected mutation default object, got {other:?}"),
+    };
+    let keys: Vec<&str> = mutation_default.keys().collect();
+    assert_eq!(keys, ["status", "data", "error"]);
+    assert_eq!(
+        mutation_default.get("status"),
+        Some(&Value::String("idle".to_owned()))
+    );
+    assert_eq!(mutation_default.get("data"), Some(&Value::Null));
+    assert_eq!(mutation_default.get("error"), Some(&Value::Null));
+}
+
 fn library_with_notify_action() -> ValidatedLibrary {
     let text = load_library_text();
     let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
