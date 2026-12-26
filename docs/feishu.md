@@ -78,6 +78,8 @@ Notes:
 
 ## Interaction model
 
+> Refined and superseded where conflicting by [`docs/adr/0008-feishu-channel-runtime-callbacks-host-boundary.md`](adr/0008-feishu-channel-runtime-callbacks-host-boundary.md).
+
 `card.action.trigger` callback → normalized `Interaction`:
 
 ```rust
@@ -85,55 +87,67 @@ Notes:
 struct Interaction {
     action_id: Option<String>,
     value: Option<Value>,
-    patch: Option<Map<String, Value>>, // form submit batch
+    patch: Option<Object>, // form submit field-name batch
 }
 ```
 
-Decode rules (match TS reference; test with captured callbacks):
+Decode rules (refined in ADR 0008; strict `CallbackError` on malformed input):
 
-- **Button click** → `{ actionId }` from `event.action.value.actionId`.
-- **Standalone Select** → `{ actionId, value }` from `event.action.option`
-  (and `value.actionId`).
-- **Standalone input** → `{ actionId, value }` from `event.action.input_value`
-  (coerce number when `value.kind == "number"`).
-- **Form submit** → `{ actionId: form_id, patch }`:
-  - `form_value` keys are field names (no `$`); decoder restores `$` and coerces
-    numeric fields using the stored `FormSpec`.
+- **Envelope**: accept the whole callback, `{event:{action}}`, or
+  `{action}`; prefer `event.action`; tolerate extra fields.
+- **Button click** → `{ action_id }` from `action.value` string or
+  `{actionId}`.
+- **Standalone Select** → `{ action_id, value }` from `action.option` (value
+  is the option string).
+- **Standalone input** → `{ action_id, value }` from `action.input_value`;
+  when `action.value.kind == "number"`, coerce with the reference number
+  syntax, keeping the raw string if unparseable.
+- **Form submit** → `{ action_id: form_id, patch }` only when `action.form_value`
+  is an object:
+  - `form_value` keys are field names (no `$`); patch keys stay field names
+    (matching core `SubmitForm`), not `$variables`.
   - Feishu may omit the submit button's `value`; fall back to the submit
-    button's `name` (= form id).
-  - If `form_value` is absent, the host may pass `form_spec` so the decoder can
-    use `fields[].target` to build the patch.
+    button's `name` (= form id). Missing form id is a `CallbackError`.
+  - Match the form id to its `FormSpec`: filter patch keys to declared fields,
+    coerce numeric fields, drop invalid numeric values (keep current); when no
+    `FormSpec` matches, pass field-name keys through without coercion.
+  - Absent `form_value` does not fabricate a patch.
 
-Interaction application (deterministic, no model call):
+Interaction application (deterministic, no model call; host keeps the live
+`FeishuSession` in memory and persists `MessageRecord { source, state }`):
 
-1. Load `{ source, state }` for the message (host store).
-2. Merge `patch` into `$state` first.
-3. Resolve `action_id` to:
-   - button/action plan: run `@Set`, `@Reset`, `@Run` steps (queries/mutations
-     via host effects), custom actions;
-   - bound input/select: set its target variable to `value` (or patch value);
-   - form id: merge patch, then run the form's on-submit action plan.
-4. Re-evaluate and compile the card.
-5. Host updates the same message in place; save the new `{ source, state }`.
+1. `apply_interaction` routes: `patch` present → `SubmitForm` (action id must
+   resolve to a served form instance path); else `value` present →
+   `FieldChange`; else `TriggerAction`.
+2. Core applies the command: `FieldChange` updates the bound field;
+   `SubmitForm` stores field-name values, validates, then runs the form's
+   on-submit action plan; `TriggerAction` runs its action plan.
+3. Re-evaluate and compile the card; return `RenderResult` with the updated
+   record, effects/events, diagnostics, and forms.
+4. Host updates the same message in place; saves the new `MessageRecord`.
 
 `apply_interaction` is the single primitive; `apply_action` and `submit_form`
-are sugar. Preview renders must be quiet (no tool calls; incomplete lines
-dropped) and debounced by the host/stream helper.
+are sugar. Malformed host interactions (both `value` and `patch`, missing or
+unparseable id/path, missing field value) return the unchanged card with a
+one-shot `runtime-error` diagnostic. Preview renders are quiet (no tool calls;
+effects/events empty; interactions rejected) and debounced by the host.
 
 ## Streaming / updates
 
-- **Preview**: render complete-line prefixes of the accumulating OpenUI Lang
-  program; host edits the message with the partial card (debounced, e.g.
-  ~500ms-1s). Preview engine runs without tool calls and ignores partial syntax
-  errors.
-- **Final**: full render with live Query data; host replaces/patches the same
-  card; persist `{source, state}`.
+- **Preview**: `FeishuSession` Streaming mode renders the accumulating
+  snapshot (pending tail implicitly closed, pending diagnostics suppressed) on
+  each `push_source`; host edits the message with the partial card (debounced,
+  e.g. ~500ms-1s) and may skip unchanged cards. No last-newline cut and no
+  timer/async helper in the crate.
+- **Final**: `finish_source` promotes to Ready, runs live Queries, and returns
+  the final card; host replaces/patches the same card and persists
+  `MessageRecord {source, state}`.
 - Update mechanisms owned by host (three tiers):
   1. full message update (`PATCH /open-apis/im/v1/messages/:message_id`) or
      CardKit entity replacement;
   2. CardKit component-level add/update/delete/props updates (stable
      `element_id` enables this);
-  3. CardKit streaming text updates (typewriter).
+  3. streaming text updates (typewriter).
 - Native CardKit `streaming_mode` conflicts with card callback updates: card in
   streaming mode cannot be updated directly from a card callback. The first
   version intentionally does not use CardKit streaming; partial-preview via
@@ -144,23 +158,32 @@ dropped) and debounced by the host/stream helper.
 
 Documented/observed limits to validate or keep in mind:
 
-- Single card: **≤ 200 elements/components**; truncate or paginate/fold
-  (`collapsible_panel`) beyond that rather than emitting invalid cards.
+- Single card: **≤ 200 elements/components**; renderer silently truncates the
+  body at 200 and validator rejects over-limit cards.
 - **≤ 5 tables** and **≤ 5 charts** per card.
 - Card JSON 2.0 requires Feishu client **≥ 7.20**.
-- Card size limit per Feishu docs (~30 KB serialized); keep cards compact.
+- Card size limit: compact serialized UTF-8 JSON **≤ 30,000 bytes**.
 - Callback must be acknowledged within **3 seconds**; host must ack then patch.
-- Globally unique `name` values across the card; reject duplicates.
-- No iframe / arbitrary HTML/JS inside cards; don't design components needing
-  it. Native images require uploaded `img_key`; arbitrary URLs are markdown
+- Globally unique non-empty `name` values across the card; validator rejects
+  duplicates.
+- No iframe / arbitrary HTML/JS inside cards; tag whitelist rejects unknown
+  tags. Native images require uploaded `img_key`; arbitrary URLs are markdown
   links.
 - Cards can be updated for 14 days (CardKit entity); streaming operations rate
   limits per Feishu docs (e.g. 10 ops/sec/card).
 
-Validator (`validate_feishu`) should check at least: schema/envelope keys,
-allowed `tag` whitelist, unique names, form nesting/submit rules, table/chart
-limits, element count, element_id constraints, table/chart structural limits
-per Feishu docs.
+Validator (`validate_feishu`) checks the ADR 0008 structural contract:
+schema/envelope shapes (`streaming_mode: true` rejected), tag whitelist, unique
+names, form top-level/nesting/submit rules, element/table/chart counts, table
+`page_size` and column/row consistency, chart spec type, non-empty unique
+`element_id` ≤20 chars, and the 30,000-byte compact size limit. Renderer caps
+are silent and deterministic; empty body/error/notification defaults use
+neutral `…` rather than hardcoded English error copy, while the reference's
+non-error optional-label fallbacks (`Submit`, `Select`, `Pick a date`, `Value`,
+`Enter a value`, `image`, `Column N`) remain when the model omits a label.
+Generated-name collisions return the neutral `…` fallback card plus a
+non-fatal `render-error` diagnostic instead of emitting duplicate names.
+Fallback notification text is exposed through `FeishuCard::fallback_text()`.
 
 ## Testing requirements
 
