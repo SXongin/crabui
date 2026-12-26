@@ -12,6 +12,7 @@
 
 pub mod diagnostics;
 pub mod library;
+pub mod limits;
 
 pub use library::{
     ComponentGroup, LibraryEntry, LibrarySpec, SpecError, SpecErrors, ValidatedLibrary,
