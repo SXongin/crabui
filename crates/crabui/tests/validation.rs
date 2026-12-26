@@ -521,6 +521,185 @@ fn pattern_size_limit_fails_oversized_patterns_and_zero_disables_it() {
 }
 
 #[test]
+fn class_shorthands_follow_ecmascript_complement_semantics() {
+    let non_digit = rules([("pattern", Value::String("[\\D]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("٣".to_owned()), non_digit.clone()),
+        ValidationResult::Pass,
+        "ECMAScript [\\D] matches non-ASCII digits"
+    );
+    assert_eq!(
+        check(Value::String("5".to_owned()), non_digit),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let non_space = rules([("pattern", Value::String("[\\S]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("\u{FEFF}".to_owned()), non_space.clone()),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "ECMAScript \\s includes U+FEFF, so [\\S] must not match it"
+    );
+    assert_eq!(
+        check(Value::String("\u{0085}".to_owned()), non_space.clone()),
+        ValidationResult::Pass,
+        "ECMAScript \\s excludes U+0085, so [\\S] matches it"
+    );
+    assert_eq!(
+        check(Value::String("x".to_owned()), non_space),
+        ValidationResult::Pass
+    );
+
+    let non_word = rules([("pattern", Value::String("[\\W]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("é".to_owned()), non_word.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("_".to_owned()), non_word),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let mixed = rules([("pattern", Value::String("[\\dA-F]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("5".to_owned()), mixed.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("B".to_owned()), mixed.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("G".to_owned()), mixed),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let only_ascii_digits = rules([("pattern", Value::String("[^\\D]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("5".to_owned()), only_ascii_digits.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("٣".to_owned()), only_ascii_digits),
+        ValidationResult::Fail(ValidationRule::Pattern),
+        "negating [\\D] yields ASCII digits"
+    );
+}
+
+#[test]
+fn class_literals_and_rust_only_syntax_do_not_take_rust_meaning() {
+    let literal_open = rules([("pattern", Value::String("[[]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("[".to_owned()), literal_open.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("a".to_owned()), literal_open),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let nested = rules([("pattern", Value::String("[[a]]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("[]".to_owned()), nested.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("a]".to_owned()), nested.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("a".to_owned()), nested),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let posix_looking = rules([("pattern", Value::String("[[:alpha:]]".to_owned()))]);
+    assert_eq!(
+        check(Value::String("[]".to_owned()), posix_looking.clone()),
+        ValidationResult::Pass,
+        "ECMAScript reads nesting [ and first ] as class syntax, not POSIX"
+    );
+    assert_eq!(
+        check(Value::String("a]".to_owned()), posix_looking.clone()),
+        ValidationResult::Pass
+    );
+    assert_eq!(
+        check(Value::String("a".to_owned()), posix_looking),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let double_hyphen = rules([("pattern", Value::String("[a--b]".to_owned()))]);
+    for valid in ["a", "-", "b"] {
+        assert_eq!(
+            check(Value::String(valid.to_owned()), double_hyphen.clone()),
+            ValidationResult::Pass,
+            "{valid:?} must match ECMAScript [a--b]"
+        );
+    }
+    assert_eq!(
+        check(Value::String("c".to_owned()), double_hyphen),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let double_ampersand = rules([("pattern", Value::String("[a&&b]".to_owned()))]);
+    for valid in ["a", "&", "b"] {
+        assert_eq!(
+            check(Value::String(valid.to_owned()), double_ampersand.clone()),
+            ValidationResult::Pass,
+            "{valid:?} must match ECMAScript [a&&b]"
+        );
+    }
+    assert_eq!(
+        check(Value::String("c".to_owned()), double_ampersand),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let double_tilde = rules([("pattern", Value::String("[a~~b]".to_owned()))]);
+    for valid in ["a", "~", "b"] {
+        assert_eq!(
+            check(Value::String(valid.to_owned()), double_tilde.clone()),
+            ValidationResult::Pass,
+            "{valid:?} must match ECMAScript [a~~b]"
+        );
+    }
+    assert_eq!(
+        check(Value::String("c".to_owned()), double_tilde),
+        ValidationResult::Fail(ValidationRule::Pattern)
+    );
+
+    let outside_close = rules([("pattern", Value::String("a]b".to_owned()))]);
+    assert_eq!(
+        check(Value::String("a]b".to_owned()), outside_close),
+        ValidationResult::Pass
+    );
+}
+
+#[test]
+fn ecmascript_whitespace_excludes_u0085_for_email_and_numeric() {
+    let email = rules([("email", Value::Bool(true))]);
+    assert_eq!(
+        check(Value::String("a\u{0085}@b.co".to_owned()), email.clone()),
+        ValidationResult::Pass,
+        "U+0085 is not ECMAScript whitespace in the email shape regex"
+    );
+    assert_eq!(
+        check(Value::String("a\u{00A0}@b.co".to_owned()), email),
+        ValidationResult::Fail(ValidationRule::Email),
+        "U+00A0 is ECMAScript whitespace"
+    );
+
+    let numeric = rules([("numeric", Value::Bool(true))]);
+    assert_eq!(
+        check(Value::String(" \u{0085}12".to_owned()), numeric.clone()),
+        ValidationResult::Fail(ValidationRule::Numeric),
+        "parseFloat does not trim U+0085"
+    );
+    assert_eq!(
+        check(Value::String(" \u{FEFF}12".to_owned()), numeric),
+        ValidationResult::Pass,
+        "parseFloat trims ECMAScript whitespace including FEFF"
+    );
+}
+
+#[test]
 fn canonical_rules_are_exposed_in_spec_order() {
     assert_eq!(
         ValidationRule::ALL.map(ValidationRule::name),
