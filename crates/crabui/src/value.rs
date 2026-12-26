@@ -26,7 +26,9 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use serde::de::{self, Deserializer, Visitor};
+use indexmap::IndexMap;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 
 /// Failure converting between OpenUI values and JSON numbers or values.
@@ -248,4 +250,568 @@ fn f64_to_json_number(value: f64) -> Option<serde_json::Number> {
         }
     }
     serde_json::Number::from_f64(value)
+}
+
+/// A plain-data OpenUI value.
+///
+/// `Value` is the finite value vocabulary shared by evaluation, state, tool
+/// payloads, and host APIs. Component instances, action expressions, and
+/// bindings are evaluator internals and never appear as `Value` variants.
+///
+/// ```
+/// use crabui::value::{Number, Object, Value};
+///
+/// let mut object = Object::new();
+/// object.insert("count", Value::Number(Number::new(2.0).expect("finite")));
+/// let value = Value::Object(object);
+/// assert_eq!(
+///     serde_json::to_string(&value).expect("serialize value"),
+///     r#"{"count":2}"#
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Value {
+    /// JSON-like null.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// Finite numeric value.
+    Number(Number),
+    /// UTF-8 string value.
+    String(String),
+    /// Ordered sequence of values.
+    Array(Vec<Value>),
+    /// Insertion-ordered key/value map.
+    Object(Object),
+}
+
+/// An insertion-ordered map of string keys to [`Value`]s.
+///
+/// `Object` preserves insertion order for iteration and serialization, keeps
+/// the position of an existing key when its value is overwritten, and hides
+/// its backing map implementation. Equality compares keys and values in
+/// insertion order.
+///
+/// ```
+/// use crabui::value::{Number, Object, Value};
+///
+/// let mut object = Object::new();
+/// object.insert("b", Value::Number(Number::new(2.0).expect("finite")));
+/// object.insert("a", Value::Number(Number::new(1.0).expect("finite")));
+/// assert_eq!(object.keys().collect::<Vec<_>>(), vec!["b", "a"]);
+/// assert_eq!(
+///     serde_json::to_string(&object).expect("serialize object"),
+///     r#"{"b":2,"a":1}"#
+/// );
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Object {
+    entries: IndexMap<String, Value>,
+}
+
+impl Object {
+    /// Creates an empty object.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty object with room for at least `capacity` entries.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: IndexMap::with_capacity(capacity),
+        }
+    }
+
+    /// Number of entries in the object.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the object has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` when `key` is present.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Gets the value for `key`.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.entries.get(key)
+    }
+
+    /// Gets a mutable reference to the value for `key`.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.entries.get_mut(key)
+    }
+
+    /// Inserts a key/value pair, returning any replaced value.
+    ///
+    /// Overwriting an existing key keeps its original insertion position.
+    pub fn insert(&mut self, key: impl Into<String>, value: Value) -> Option<Value> {
+        self.entries.insert(key.into(), value)
+    }
+
+    /// Removes `key`, preserving the order of remaining entries.
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        self.entries.shift_remove(key)
+    }
+
+    /// Removes every entry.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Iterates over entries in insertion order.
+    pub fn iter(&self) -> Iter<'_> {
+        Iter {
+            inner: self.entries.iter(),
+        }
+    }
+
+    /// Iterates mutably over entries in insertion order.
+    pub fn iter_mut(&mut self) -> IterMut<'_> {
+        IterMut {
+            inner: self.entries.iter_mut(),
+        }
+    }
+
+    /// Iterates over keys in insertion order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Iterates over values in insertion order.
+    pub fn values(&self) -> impl Iterator<Item = &Value> + '_ {
+        self.entries.values()
+    }
+
+    /// Converts a `serde_json` map into an object, checking every value.
+    pub fn from_json(map: serde_json::Map<String, serde_json::Value>) -> Result<Self, JsonError> {
+        let mut object = Self::with_capacity(map.len());
+        for (key, value) in map {
+            object.insert(key, value_from_json(value)?);
+        }
+        Ok(object)
+    }
+
+    /// Converts this object to a `serde_json` map in insertion order.
+    pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(self.len());
+        for (key, value) in self.iter() {
+            map.insert(key.to_owned(), value_to_json_ref(value));
+        }
+        map
+    }
+}
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self.iter().zip(other.iter()).all(
+                |((left_key, left_value), (right_key, right_value))| {
+                    left_key == right_key && left_value == right_value
+                },
+            )
+    }
+}
+
+impl Eq for Object {}
+
+impl FromIterator<(String, Value)> for Object {
+    fn from_iter<T: IntoIterator<Item = (String, Value)>>(iter: T) -> Self {
+        let mut object = Self::new();
+        object.extend(iter);
+        object
+    }
+}
+
+impl Extend<(String, Value)> for Object {
+    fn extend<T: IntoIterator<Item = (String, Value)>>(&mut self, iter: T) {
+        for (key, value) in iter {
+            self.insert(key, value);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Object {
+    type Item = (&'a str, &'a Value);
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Object {
+    type Item = (&'a str, &'a mut Value);
+    type IntoIter = IterMut<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl IntoIterator for Object {
+    type Item = (String, Value);
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        IntoIter {
+            inner: self.entries.into_iter(),
+        }
+    }
+}
+
+/// Iterator over borrowed [`Object`] entries in insertion order.
+#[derive(Debug)]
+pub struct Iter<'a> {
+    inner: indexmap::map::Iter<'a, String, Value>,
+}
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = (&'a str, &'a Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(key, value)| (key.as_str(), value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for Iter<'_> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl DoubleEndedIterator for Iter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next_back()
+            .map(|(key, value)| (key.as_str(), value))
+    }
+}
+
+impl std::iter::FusedIterator for Iter<'_> {}
+
+/// Iterator over mutable borrowed [`Object`] entries in insertion order.
+#[derive(Debug)]
+pub struct IterMut<'a> {
+    inner: indexmap::map::IterMut<'a, String, Value>,
+}
+
+impl<'a> Iterator for IterMut<'a> {
+    type Item = (&'a str, &'a mut Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(key, value)| (key.as_str(), value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for IterMut<'_> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl DoubleEndedIterator for IterMut<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next_back()
+            .map(|(key, value)| (key.as_str(), value))
+    }
+}
+
+impl std::iter::FusedIterator for IterMut<'_> {}
+
+/// Iterator over owned [`Object`] entries in insertion order.
+#[derive(Debug)]
+pub struct IntoIter {
+    inner: indexmap::map::IntoIter<String, Value>,
+}
+
+impl Iterator for IntoIter {
+    type Item = (String, Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for IntoIter {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl DoubleEndedIterator for IntoIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl std::iter::FusedIterator for IntoIter {}
+
+impl Serialize for Object {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (key, value) in self.iter() {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Object {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = Object;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of string keys to OpenUI values")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut object = Object::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                    object.insert(key, value);
+                }
+                Ok(object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Number(value) => value.serialize(serializer),
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Array(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(value)?;
+                }
+                sequence.end()
+            }
+            Self::Object(object) => object.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ValueVisitor;
+
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = Value;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an OpenUI value")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Value::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Value::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Value::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                f64_from_i64(value)
+                    .map(|value| Value::Number(Number(value)))
+                    .ok_or_else(|| E::custom(JsonError::UnrepresentableNumber))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                f64_from_u64(value)
+                    .map(|value| Value::Number(Number(value)))
+                    .ok_or_else(|| E::custom(JsonError::UnrepresentableNumber))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Number::new(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom(JsonError::NonFiniteNumber))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Value::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Value::String(value))
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+                while let Some(value) = sequence.next_element::<Value>()? {
+                    values.push(value);
+                }
+                Ok(Value::Array(values))
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut object = Object::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                    object.insert(key, value);
+                }
+                Ok(Value::Object(object))
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+fn value_from_json(value: serde_json::Value) -> Result<Value, JsonError> {
+    match value {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(value) => Ok(Value::Bool(value)),
+        serde_json::Value::Number(value) => Number::from_json(value).map(Value::Number),
+        serde_json::Value::String(value) => Ok(Value::String(value)),
+        serde_json::Value::Array(values) => values
+            .into_iter()
+            .map(value_from_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        serde_json::Value::Object(map) => Object::from_json(map).map(Value::Object),
+    }
+}
+
+fn value_ref_from_json(value: &serde_json::Value) -> Result<Value, JsonError> {
+    match value {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(value) => Ok(Value::Bool(*value)),
+        serde_json::Value::Number(value) => Number::try_from(value.clone()).map(Value::Number),
+        serde_json::Value::String(value) => Ok(Value::String(value.clone())),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .map(value_ref_from_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        serde_json::Value::Object(map) => Object::try_from(map).map(Value::Object),
+    }
+}
+
+fn value_to_json_ref(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(value) => serde_json::Value::Bool(*value),
+        Value::Number(value) => serde_json::Value::Number(value.to_json()),
+        Value::String(value) => serde_json::Value::String(value.clone()),
+        Value::Array(values) => {
+            serde_json::Value::Array(values.iter().map(value_to_json_ref).collect())
+        }
+        Value::Object(object) => serde_json::Value::Object(object.to_json()),
+    }
+}
+
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for Object {
+    type Error = JsonError;
+
+    fn try_from(map: serde_json::Map<String, serde_json::Value>) -> Result<Self, Self::Error> {
+        Self::from_json(map)
+    }
+}
+
+impl TryFrom<&serde_json::Map<String, serde_json::Value>> for Object {
+    type Error = JsonError;
+
+    fn try_from(map: &serde_json::Map<String, serde_json::Value>) -> Result<Self, Self::Error> {
+        let mut object = Self::with_capacity(map.len());
+        for (key, value) in map {
+            object.insert(key.clone(), value_ref_from_json(value)?);
+        }
+        Ok(object)
+    }
+}
+
+impl From<Object> for serde_json::Map<String, serde_json::Value> {
+    fn from(object: Object) -> Self {
+        object.to_json()
+    }
+}
+
+impl From<&Object> for serde_json::Map<String, serde_json::Value> {
+    fn from(object: &Object) -> Self {
+        object.to_json()
+    }
 }
