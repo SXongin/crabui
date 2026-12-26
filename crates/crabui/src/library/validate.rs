@@ -365,23 +365,29 @@ impl<'a> Validator<'a> {
                     );
                     continue;
                 };
-                if let Some(reference) = property_obj.get("$ref") {
-                    let ref_path = child_path(&path, "$ref");
-                    match reference.as_str() {
-                        Some(text) if text == format!("#/$defs/{name}") => {}
-                        Some(text) => self.push_error(
-                            "invalid-schema",
-                            ref_path,
-                            format!(
-                                "schema.properties.{name} must reference \"#/$defs/{name}\", found \"{text}\"."
-                            ),
+                let ref_path = child_path(&path, "$ref");
+                let expected_ref = format!("#/$defs/{name}");
+                match property_obj.get("$ref") {
+                    Some(Value::String(text)) if text == &expected_ref => {}
+                    Some(Value::String(text)) => self.push_error(
+                        "invalid-schema",
+                        ref_path,
+                        format!(
+                            "schema.properties.{name} must reference \"{expected_ref}\", found \"{text}\"."
                         ),
-                        None => self.push_error(
-                            "invalid-schema",
-                            ref_path,
-                            "schema properties $ref must be a string.".to_owned(),
+                    ),
+                    Some(_) => self.push_error(
+                        "invalid-schema",
+                        ref_path,
+                        "schema properties $ref must be a string.".to_owned(),
+                    ),
+                    None => self.push_error(
+                        "invalid-schema",
+                        ref_path,
+                        format!(
+                            "schema.properties.{name} must be a $ref to \"{expected_ref}\"."
                         ),
-                    }
+                    ),
                 }
             }
         }
@@ -921,8 +927,8 @@ impl<'a> Validator<'a> {
         reference: &str,
         path: &str,
         defs: Option<&Map<String, Value>>,
-        _component_names: &HashSet<String>,
-        _action_names: &HashSet<String>,
+        component_names: &HashSet<String>,
+        action_names: &HashSet<String>,
     ) {
         let Some(name) = parse_ref_name(reference) else {
             self.push_error(
@@ -939,7 +945,17 @@ impl<'a> Validator<'a> {
                     path.to_owned(),
                     format!("Reference \"{reference}\" does not resolve to a schema in $defs."),
                 );
+                return;
             }
+        }
+        if !component_names.contains(name) && !action_names.contains(name) {
+            self.push_error(
+                "invalid-schema",
+                path.to_owned(),
+                format!(
+                    "Reference \"{reference}\" must target a component or action, but \"{name}\" is neither."
+                ),
+            );
         }
     }
 
