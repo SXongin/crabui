@@ -15,12 +15,14 @@
 pub mod diagnostics;
 pub mod library;
 pub mod limits;
+pub mod message;
 
 pub use diagnostics::{Diagnostic, DiagnosticSource};
 pub use library::{
     ComponentGroup, LibraryEntry, LibrarySpec, SpecError, SpecErrors, ValidatedLibrary,
 };
 pub use limits::Limits;
+pub use message::{Message, parse_message};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
