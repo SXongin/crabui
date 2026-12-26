@@ -225,12 +225,22 @@ fn parse_with_inner(
     let mut statements = Vec::new();
     let mut asts = Vec::new();
     let mut diagnostics = Vec::new();
-    for chunk in scan.chunks {
-        match syntax::parse_statement(&prepared.text, chunk.start, chunk.end, max_nesting_depth) {
-            Ok((mut summary, ast)) => {
+    let chunk_count = scan.chunks.len();
+    for (index, chunk) in scan.chunks.into_iter().enumerate() {
+        let allow_implicit_close =
+            index + 1 == chunk_count && chunk.end == prepared.text.len();
+        match parse_chunk(
+            &prepared.text,
+            chunk.start,
+            chunk.end,
+            max_nesting_depth,
+            allow_implicit_close,
+        ) {
+            Ok(parsed) => {
+                let mut summary = parsed.summary;
                 summary.span = prepared.span(summary.span.start, summary.span.end);
                 statements.push(summary);
-                asts.push(ast);
+                asts.push(parsed.ast);
                 if max_statements > 0 && statements.len() > max_statements {
                     return fatal_limit_snapshot(
                         format!("statement count exceeds limit of {max_statements}"),
@@ -238,8 +248,8 @@ fn parse_with_inner(
                     );
                 }
             }
-            Err(syntax::ParseError::Syntax) => {}
-            Err(syntax::ParseError::NestingDepth { statement_id, span }) => {
+            Err(ChunkParseError::Syntax) => {}
+            Err(ChunkParseError::NestingDepth { statement_id, span }) => {
                 let mapped = prepared.span(span.start, span.end);
                 let effective = effective_depth_limit(max_nesting_depth);
                 let message = if max_nesting_depth == 0 {
@@ -290,6 +300,61 @@ fn parse_with_inner(
         incomplete: scan.incomplete,
         evaluated_tree: evaluation.tree,
         state_defaults: evaluation.state_defaults,
+    }
+}
+
+pub(in crate::parser) struct ParsedChunk {
+    pub(super) summary: StatementSummary,
+    pub(super) ast: syntax::StatementAst,
+}
+
+pub(in crate::parser) enum ChunkParseError {
+    Syntax,
+    NestingDepth { statement_id: String, span: Span },
+}
+
+pub(in crate::parser) fn parse_chunk(
+    prepared_text: &str,
+    start: usize,
+    end: usize,
+    max_nesting_depth: usize,
+    allow_implicit_close: bool,
+) -> Result<ParsedChunk, ChunkParseError> {
+    if allow_implicit_close {
+        let slice = &prepared_text[start..end];
+        let closing = boundary::implicit_close(slice);
+        if closing.needed {
+            let closed = format!("{slice}{}", closing.suffix);
+            let original_len = slice.len();
+            match syntax::parse_statement(&closed, 0, closed.len(), max_nesting_depth) {
+                Ok((mut summary, mut ast)) => {
+                    let clamp = |span: Span| {
+                        let span_end = span.end.min(original_len);
+                        let span_start = span.start.min(span_end);
+                        Span::new(start + span_start, start + span_end)
+                    };
+                    summary.span = clamp(summary.span);
+                    ast.span = clamp(ast.span);
+                    return Ok(ParsedChunk { summary, ast });
+                }
+                Err(syntax::ParseError::Syntax) => return Err(ChunkParseError::Syntax),
+                Err(syntax::ParseError::NestingDepth { statement_id, span }) => {
+                    let span_end = span.end.min(original_len);
+                    let span_start = span.start.min(span_end);
+                    return Err(ChunkParseError::NestingDepth {
+                        statement_id,
+                        span: Span::new(start + span_start, start + span_end),
+                    });
+                }
+            }
+        }
+    }
+    match syntax::parse_statement(prepared_text, start, end, max_nesting_depth) {
+        Ok((summary, ast)) => Ok(ParsedChunk { summary, ast }),
+        Err(syntax::ParseError::Syntax) => Err(ChunkParseError::Syntax),
+        Err(syntax::ParseError::NestingDepth { statement_id, span }) => {
+            Err(ChunkParseError::NestingDepth { statement_id, span })
+        }
     }
 }
 

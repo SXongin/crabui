@@ -25,7 +25,7 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
     let bytes = text.as_bytes();
     let mut chunks = Vec::new();
     let mut chunk_start = 0usize;
-    let mut depth = 0usize;
+    let mut stack: Vec<u8> = Vec::new();
     let mut quote: Option<u8> = None;
     let mut escaped = false;
     let mut ternaries: Vec<TernaryFrame> = Vec::new();
@@ -47,7 +47,7 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
         }
 
         if byte == b'\n' {
-            if depth == 0 {
+            if stack.is_empty() {
                 while matches!(
                     ternaries.last(),
                     Some(TernaryFrame::AwaitElse { has_token: true })
@@ -71,7 +71,7 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
             continue;
         }
 
-        if depth == 0 && !byte.is_ascii_whitespace() && byte != b'?' && byte != b':' {
+        if stack.is_empty() && !byte.is_ascii_whitespace() && byte != b'?' && byte != b':' {
             if let Some(TernaryFrame::AwaitElse { has_token }) = ternaries.last_mut() {
                 *has_token = true;
             }
@@ -84,7 +84,7 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
             continue;
         }
 
-        if depth == 0 {
+        if stack.is_empty() {
             if byte == b'?' {
                 ternaries.push(TernaryFrame::AwaitColon);
                 index += 1;
@@ -108,8 +108,8 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
         }
 
         match byte {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'(' | b'[' | b'{' => stack.push(byte),
+            b')' | b']' | b'}' => pop_matching(&mut stack, byte),
             _ => {}
         }
         index += 1;
@@ -124,7 +124,83 @@ pub(super) fn scan(text: &str) -> BoundaryScan {
 
     BoundaryScan {
         chunks,
-        incomplete: quote.is_some() || depth > 0,
+        incomplete: quote.is_some() || !stack.is_empty(),
+    }
+}
+
+/// Suffix needed to implicitly close an incomplete pending tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ImplicitClose {
+    pub(super) suffix: String,
+    pub(super) needed: bool,
+}
+
+/// Computes the implicit closing suffix for a pending tail (`language.md` §4.2).
+///
+/// An unterminated string is closed first, adding a backslash when the tail
+/// ends mid-escape; unclosed brackets are then closed in reverse order.
+/// Mismatched closing brackets are skipped and leave the bracket stack alone.
+pub(super) fn implicit_close(text: &str) -> ImplicitClose {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\n' || escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => {
+                quote = Some(byte);
+                escaped = false;
+            }
+            b'(' | b'[' | b'{' => stack.push(byte),
+            b')' | b']' | b'}' => pop_matching(&mut stack, byte),
+            _ => {}
+        }
+        index += 1;
+    }
+
+    let mut suffix = String::new();
+    if let Some(active) = quote {
+        if escaped {
+            suffix.push('\\');
+        }
+        suffix.push(char::from(active));
+    }
+    for open in stack.iter().rev() {
+        suffix.push(char::from(match open {
+            b'(' => b')',
+            b'[' => b']',
+            _ => b'}',
+        }));
+    }
+    ImplicitClose {
+        needed: quote.is_some() || !stack.is_empty(),
+        suffix,
+    }
+}
+
+fn pop_matching(stack: &mut Vec<u8>, close: u8) {
+    let matches = match close {
+        b')' => Some(b'('),
+        b']' => Some(b'['),
+        b'}' => Some(b'{'),
+        _ => None,
+    };
+    if matches.is_some_and(|open| stack.last() == Some(&open)) {
+        stack.pop();
     }
 }
 
