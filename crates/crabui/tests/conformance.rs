@@ -136,6 +136,14 @@ fn xfail_manifest_parser_rejects_unknown_empty_and_malformed_entries() {
             "entry is not an object",
             r#"{"actions/001-several-actions":"unimplemented"}"#,
         ),
+        (
+            "duplicate fixture id",
+            r#"{
+                "actions/001-several-actions": {"reason": "r", "milestone": "P1"},
+                "actions/001-several-actions": {"reason": "again", "milestone": "P1"}
+            }"#,
+        ),
+        ("malformed JSON", "{"),
         ("top-level array", "[]"),
     ];
 
