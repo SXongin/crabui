@@ -37,7 +37,11 @@ pub fn generate_system_prompt(library: &ValidatedLibrary, options: &PromptOption
 
     let show_functions = show_builtins || !library.functions().is_empty();
     if show_functions {
-        parts.push(functions_section(library, show_builtins));
+        parts.push(functions_section(
+            library,
+            show_builtins,
+            effective_bindings,
+        ));
     }
 
     if effective_tool_calls {
@@ -131,6 +135,42 @@ fn single_line(text: &str) -> String {
     output
 }
 
+fn entry_signature<'a, I>(
+    stored_signature: &str,
+    name: &str,
+    props: I,
+    returns: Option<&str>,
+    bindings: bool,
+) -> String
+where
+    I: Iterator<Item = (&'a str, bool, &'a str, bool)>,
+{
+    if bindings {
+        return stored_signature.to_owned();
+    }
+    let params = props
+        .map(|(prop_name, required, type_str, bound)| {
+            let rendered_type = if bound {
+                type_str
+                    .strip_prefix("$binding<")
+                    .and_then(|inner| inner.strip_suffix('>'))
+                    .unwrap_or(type_str)
+            } else {
+                type_str
+            };
+            format!(
+                "{prop_name}{}: {rendered_type}",
+                if required { "" } else { "?" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    match returns {
+        Some(returns) => format!("{name}({params}) → {returns}"),
+        None => format!("{name}({params})"),
+    }
+}
+
 fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
     let mut lines = vec![
         "## Component Signatures".to_owned(),
@@ -159,10 +199,21 @@ fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
     if groups.is_empty() {
         lines.push(String::new());
         for component in library.components() {
-            lines.push(format_entry(
+            let signature = entry_signature(
                 &component.signature,
-                component.description.as_deref(),
-            ));
+                &component.name,
+                component.props.iter().map(|prop| {
+                    (
+                        prop.name.as_str(),
+                        prop.required,
+                        prop.type_str.as_str(),
+                        prop.binding,
+                    )
+                }),
+                None,
+                bindings,
+            );
+            lines.push(format_entry(&signature, component.description.as_deref()));
         }
         return lines.join("\n");
     }
@@ -182,10 +233,21 @@ fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
         lines.push(format!("### {}", group.name));
         for (component, assignment) in library.components().iter().zip(&assignments) {
             if *assignment == Some(group_index) {
-                lines.push(format_entry(
+                let signature = entry_signature(
                     &component.signature,
-                    component.description.as_deref(),
-                ));
+                    &component.name,
+                    component.props.iter().map(|prop| {
+                        (
+                            prop.name.as_str(),
+                            prop.required,
+                            prop.type_str.as_str(),
+                            prop.binding,
+                        )
+                    }),
+                    None,
+                    bindings,
+                );
+                lines.push(format_entry(&signature, component.description.as_deref()));
             }
         }
         if let Some(notes) = &group.notes {
@@ -201,17 +263,28 @@ fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
         lines.push("### Other".to_owned());
         for (component, assignment) in library.components().iter().zip(&assignments) {
             if assignment.is_none() {
-                lines.push(format_entry(
+                let signature = entry_signature(
                     &component.signature,
-                    component.description.as_deref(),
-                ));
+                    &component.name,
+                    component.props.iter().map(|prop| {
+                        (
+                            prop.name.as_str(),
+                            prop.required,
+                            prop.type_str.as_str(),
+                            prop.binding,
+                        )
+                    }),
+                    None,
+                    bindings,
+                );
+                lines.push(format_entry(&signature, component.description.as_deref()));
             }
         }
     }
     lines.join("\n")
 }
 
-fn functions_section(library: &ValidatedLibrary, show_builtins: bool) -> String {
+fn functions_section(library: &ValidatedLibrary, show_builtins: bool, bindings: bool) -> String {
     let mut lines = Vec::new();
     if show_builtins {
         lines.push("## Built-in Functions".to_owned());
@@ -256,8 +329,22 @@ fn functions_section(library: &ValidatedLibrary, show_builtins: bool) -> String 
         }
         lines.push(String::new());
         for function in library.functions() {
+            let signature = entry_signature(
+                &function.signature,
+                &function.name,
+                function.params.iter().map(|param| {
+                    (
+                        param.name.as_str(),
+                        param.required,
+                        param.type_str.as_str(),
+                        param.binding,
+                    )
+                }),
+                Some(function.returns_type.as_str()),
+                bindings,
+            );
             lines.push(format_entry(
-                &format!("@{}", function.signature),
+                &format!("@{signature}"),
                 function.description.as_deref(),
             ));
         }
@@ -499,8 +586,22 @@ fn action_section(library: &ValidatedLibrary, tool_calls: bool, bindings: bool) 
         );
     }
     for action in library.actions() {
+        let signature = entry_signature(
+            &action.signature,
+            &action.name,
+            action.params.iter().map(|param| {
+                (
+                    param.name.as_str(),
+                    param.required,
+                    param.type_str.as_str(),
+                    param.binding,
+                )
+            }),
+            None,
+            bindings,
+        );
         lines.push(format_entry(
-            &format!("@{}", action.signature),
+            &format!("@{signature}"),
             action.description.as_deref(),
         ));
     }
