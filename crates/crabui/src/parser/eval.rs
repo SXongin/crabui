@@ -27,6 +27,7 @@ pub(super) fn analyze(
     asts: &[StatementAst],
     library: &ValidatedLibrary,
     max_nesting_depth: usize,
+    max_eval_steps: usize,
 ) -> Evaluation {
     let mut last: HashMap<&str, usize> = HashMap::new();
     for (index, ast) in asts.iter().enumerate() {
@@ -47,6 +48,9 @@ pub(super) fn analyze(
         eval_depth: 0,
         reported_limit: HashSet::new(),
         loop_bindings: Vec::new(),
+        max_eval_steps,
+        eval_steps: 0,
+        step_exceeded: false,
     };
 
     evaluator.collect_static_unresolved();
@@ -54,9 +58,15 @@ pub(super) fn analyze(
     for ast in asts {
         if ast.kind == StatementKind::State {
             let result = evaluator.eval_expr(&ast.expr, None);
+            if evaluator.step_exceeded {
+                break;
+            }
             let value = result.node.to_plain_value().unwrap_or(Value::Null);
             evaluator.state.insert(ast.name.clone(), value);
         }
+    }
+    if evaluator.step_exceeded {
+        return eval_step_failure(max_eval_steps);
     }
 
     let mut fallback = false;
@@ -85,6 +95,9 @@ pub(super) fn analyze(
     let mut tree = EvaluatedTree::new(None);
     if let Some(entry_name) = &entry {
         let result = evaluator.eval_entry(entry_name);
+        if evaluator.step_exceeded {
+            return eval_step_failure(max_eval_steps);
+        }
         if let Node::Component(_) = result.node {
             tree = EvaluatedTree::new(Some(result.node));
             if fallback {
@@ -146,6 +159,21 @@ struct EvalResult {
     unresolved: bool,
 }
 
+fn eval_step_failure(limit: usize) -> Evaluation {
+    Evaluation {
+        entry: None,
+        unresolved: Vec::new(),
+        orphans: Vec::new(),
+        tree: EvaluatedTree::default(),
+        state_defaults: Object::new(),
+        diagnostics: vec![Diagnostic::new(
+            DiagnosticSource::Parser,
+            codes::LIMIT_EXCEEDED,
+            format!("evaluation exceeds limit of {limit} steps"),
+        )],
+    }
+}
+
 struct Evaluator<'a> {
     asts: &'a [StatementAst],
     last: HashMap<&'a str, usize>,
@@ -160,6 +188,9 @@ struct Evaluator<'a> {
     eval_depth: usize,
     reported_limit: HashSet<String>,
     loop_bindings: Vec<(String, Node)>,
+    max_eval_steps: usize,
+    eval_steps: usize,
+    step_exceeded: bool,
 }
 
 impl Evaluator<'_> {
@@ -228,7 +259,9 @@ impl Evaluator<'_> {
             }
             let expr = self.asts[index].expr.clone();
             self.push_active(name);
+            let saved_bindings = std::mem::take(&mut self.loop_bindings);
             let result = self.eval_expr(&expr, path.or(Some(name)));
+            self.loop_bindings = saved_bindings;
             self.pop_active(name);
             result
         } else {
@@ -264,7 +297,28 @@ impl Evaluator<'_> {
         self.report_limit(statement_id, "reference", message);
     }
 
+    fn charge_step(&mut self) -> bool {
+        if self.step_exceeded {
+            return false;
+        }
+        if self.max_eval_steps == 0 {
+            return true;
+        }
+        if self.eval_steps >= self.max_eval_steps {
+            self.step_exceeded = true;
+            return false;
+        }
+        self.eval_steps = self.eval_steps.saturating_add(1);
+        true
+    }
+
     fn eval_expr(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+        if !self.charge_step() {
+            return EvalResult {
+                node: ops::null_value(),
+                unresolved: true,
+            };
+        }
         if self.eval_depth >= HARD_EVAL_DEPTH_CEILING {
             let statement_id = self
                 .active
@@ -494,47 +548,53 @@ impl Evaluator<'_> {
             unresolved |= result.unresolved;
             evaluated.push(result.node);
         }
-        let mut charge = || true;
-        let node = builtins::call(name, &evaluated, &mut charge);
+        let node = {
+            let mut charge = || self.charge_step();
+            builtins::call(name, &evaluated, &mut charge)
+        };
+        if self.step_exceeded {
+            return EvalResult {
+                node: ops::null_value(),
+                unresolved: true,
+            };
+        }
         EvalResult { node, unresolved }
     }
 
     fn eval_each(&mut self, args: &[Expr], path: Option<&str>) -> EvalResult {
-        let array_result = match args.first() {
-            Some(expression) => self.eval_expr(expression, path),
-            None => EvalResult {
-                node: ops::null_value(),
+        if args.len() < 3 {
+            return EvalResult {
+                node: Node::Array(Vec::new()),
                 unresolved: false,
-            },
-        };
-        let var_result = match args.get(1) {
-            Some(expression) => self.eval_expr(expression, path),
-            None => EvalResult {
-                node: ops::null_value(),
-                unresolved: false,
-            },
-        };
-        let unresolved = array_result.unresolved || var_result.unresolved;
+            };
+        }
+        let array_result = self.eval_expr(&args[0], path);
+        let unresolved = array_result.unresolved;
         let Some(items) = ops::array_items(&array_result.node) else {
             return EvalResult {
                 node: Node::Array(Vec::new()),
                 unresolved,
             };
         };
-        let var_name = ops::to_string_coerced(&var_result.node);
-        let template = args.get(2);
+        let Some(var_name) = each_var_name(&args[1]) else {
+            return EvalResult {
+                node: Node::Array(Vec::new()),
+                unresolved,
+            };
+        };
+        let template = &args[2];
         let mut output = Vec::with_capacity(items.len());
         for (index, item) in items.into_iter().enumerate() {
+            if !self.charge_step() {
+                break;
+            }
             let element_path = path.map(|base| format!("{base}[{index}]"));
             self.loop_bindings.push((var_name.clone(), item));
-            let result = match template {
-                Some(expression) => self.eval_expr(expression, element_path.as_deref()),
-                None => EvalResult {
-                    node: ops::null_value(),
-                    unresolved: false,
-                },
-            };
+            let result = self.eval_expr(template, element_path.as_deref());
             self.loop_bindings.pop();
+            if self.step_exceeded {
+                break;
+            }
             if result.unresolved {
                 continue;
             }
@@ -653,6 +713,15 @@ impl Evaluator<'_> {
             }
         }
         orphans
+    }
+}
+
+fn each_var_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(Literal::String(name)) => Some(name.clone()),
+        Expr::Reference { name, .. } => Some(name.clone()),
+        Expr::Group(inner) => each_var_name(inner),
+        _ => None,
     }
 }
 

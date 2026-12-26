@@ -30,27 +30,23 @@ pub(super) fn is_builtin(name: &str) -> bool {
     )
 }
 
-pub(super) fn call(name: &str, args: &[Node], charge: &mut impl FnMut() -> bool) -> Node {
+pub(super) fn call(name: &str, args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
     match name {
         "Count" => count(args),
         "First" => first_or_last(args, false),
         "Last" => first_or_last(args, true),
-        "Sum" => aggregate(args, Aggregate::Sum),
-        "Avg" => aggregate(args, Aggregate::Average),
-        "Min" => aggregate(args, Aggregate::Min),
-        "Max" => aggregate(args, Aggregate::Max),
-        "Filter" => filter(args, charge),
-        "Sort" => sort(args, charge),
-        "Round" => round(args),
-        "Abs" => ops::number_value(to_number_arg(args, 0).abs()),
-        "Floor" => ops::number_value(to_number_arg(args, 0).floor()),
-        "Ceil" => ops::number_value(to_number_arg(args, 0).ceil()),
+        "Sum" => aggregate(args, Aggregate::Sum, charge),
+        "Avg" => aggregate(args, Aggregate::Average, charge),
+        "Min" => aggregate(args, Aggregate::Min, charge),
+        "Max" => aggregate(args, Aggregate::Max, charge),
+        "Filter" => filter(args, &mut *charge),
+        "Sort" => sort(args, &mut *charge),
+        "Round" => round(args, charge),
+        "Abs" => elementwise(args.first(), charge, |value| value.abs()),
+        "Floor" => elementwise(args.first(), charge, |value| value.floor()),
+        "Ceil" => elementwise(args.first(), charge, |value| value.ceil()),
         _ => ops::null_value(),
     }
-}
-
-fn to_number_arg(args: &[Node], index: usize) -> f64 {
-    args.get(index).map(ops::to_number).unwrap_or(0.0)
 }
 
 fn string_arg(args: &[Node], index: usize) -> String {
@@ -82,7 +78,7 @@ enum Aggregate {
     Max,
 }
 
-fn aggregate(args: &[Node], kind: Aggregate) -> Node {
+fn aggregate(args: &[Node], kind: Aggregate, charge: &mut dyn FnMut() -> bool) -> Node {
     let Some(items) = args.first().and_then(ops::array_items) else {
         return ops::number_value(0.0);
     };
@@ -92,7 +88,6 @@ fn aggregate(args: &[Node], kind: Aggregate) -> Node {
     let first = ops::to_number(&items[0]);
     let mut total = first;
     let mut best = first;
-    let charge = || true;
     for item in &items[1..] {
         if !charge() {
             break;
@@ -120,21 +115,17 @@ fn aggregate(args: &[Node], kind: Aggregate) -> Node {
     }
 }
 
-fn filter(args: &[Node], charge: &mut impl FnMut() -> bool) -> Node {
+fn filter(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
     let Some(items) = args.first().and_then(ops::array_items) else {
         return Node::Array(Vec::new());
     };
     let field = string_arg(args, 1);
     let null = ops::null_value();
-    let (op, value) = if args.len() >= 4 {
-        let op = match args.get(2) {
-            None | Some(Node::Value(Value::Null)) => "==".to_owned(),
-            Some(node) => ops::to_string_coerced(node),
-        };
-        (op, args.get(3).unwrap_or(&null))
-    } else {
-        ("==".to_owned(), args.get(2).unwrap_or(&null))
+    let op = match args.get(2) {
+        None | Some(Node::Value(Value::Null)) => "==".to_owned(),
+        Some(node) => ops::to_string_coerced(node),
     };
+    let value = args.get(3).unwrap_or(&null);
     let mut kept = Vec::new();
     for item in items {
         if !charge() {
@@ -166,7 +157,7 @@ struct SortEntry {
     text: String,
 }
 
-fn sort(args: &[Node], charge: &mut impl FnMut() -> bool) -> Node {
+fn sort(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
     let Some(items) = args.first().and_then(ops::array_items) else {
         return args.first().cloned().unwrap_or_else(ops::null_value);
     };
@@ -208,38 +199,49 @@ fn sort(args: &[Node], charge: &mut impl FnMut() -> bool) -> Node {
     Node::Array(entries.into_iter().map(|entry| entry.item).collect())
 }
 
-fn round(args: &[Node]) -> Node {
-    let value = to_number_arg(args, 0);
-    let decimals = if args.len() > 1 {
-        let decimals = ops::to_number(&args[1]);
-        if decimals.is_finite() {
-            decimals.trunc()
-        } else {
-            0.0
-        }
-    } else {
-        0.0
+fn round(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
+    let decimals = match args.get(1) {
+        None | Some(Node::Value(Value::Null)) => 0.0,
+        Some(node) => ops::to_number(node),
     };
-    if !value.is_finite() || decimals == 0.0 {
-        return ops::number_value(if value.is_finite() {
-            js_round(value)
-        } else {
-            value
-        });
+    if decimals.is_finite() && decimals > 308.0 {
+        return elementwise(args.first(), charge, |value| value);
     }
-    if decimals > 308.0 {
-        return ops::number_value(value);
+    if decimals.is_finite() && decimals < -308.0 {
+        return elementwise(args.first(), charge, |_| 0.0);
     }
-    if decimals < -308.0 {
-        return ops::number_value(0.0);
-    }
-    if decimals > 0.0 {
-        let factor = 10_f64.powf(decimals);
-        ops::number_value(js_round(value * factor) / factor)
+    let factor = if decimals.is_finite() {
+        10_f64.powf(decimals)
     } else {
-        let factor = 10_f64.powf(-decimals);
-        ops::number_value(js_round(value / factor) * factor)
+        1.0
+    };
+    if !factor.is_finite() || factor == 0.0 {
+        return elementwise(args.first(), charge, |value| value);
     }
+    elementwise(args.first(), charge, |value| {
+        js_round(value * factor) / factor
+    })
+}
+
+fn elementwise(
+    node: Option<&Node>,
+    charge: &mut dyn FnMut() -> bool,
+    map: impl Fn(f64) -> f64 + Copy,
+) -> Node {
+    let Some(node) = node else {
+        return ops::number_value(map(0.0));
+    };
+    if let Some(items) = ops::array_items(node) {
+        let mut mapped = Vec::with_capacity(items.len());
+        for item in items {
+            if !charge() {
+                break;
+            }
+            mapped.push(elementwise(Some(&item), charge, map));
+        }
+        return Node::Array(mapped);
+    }
+    ops::number_value(map(ops::to_number(node)))
 }
 
 fn js_round(value: f64) -> f64 {
