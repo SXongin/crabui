@@ -233,11 +233,20 @@ fn end_semantics_and_text_after_end() {
             content: "hello".to_owned(),
             context: None,
             attributes: Vec::new(),
-            ended: true,
+            ended: false,
         },
     );
     assert_parsed(
         "]]>openui:end",
+        Message {
+            content: String::new(),
+            context: None,
+            attributes: Vec::new(),
+            ended: false,
+        },
+    );
+    assert_parsed(
+        "]]>openui:content\n]]>openui:end",
         Message {
             content: String::new(),
             context: None,
