@@ -1,7 +1,5 @@
 //! Prompt text rendering.
 
-use std::collections::HashSet;
-
 use serde_json::{Map, Value};
 
 use super::options::{PromptOptions, ToolDescriptor};
@@ -43,7 +41,10 @@ pub fn generate_system_prompt(library: &ValidatedLibrary, options: &PromptOption
     }
 
     if effective_tool_calls {
-        parts.push(queries_section(effective_bindings));
+        parts.push(queries_section(
+            effective_bindings,
+            !options.tools.is_empty(),
+        ));
         if !options.tools.is_empty() {
             parts.push(tools_section(&options.tools));
         }
@@ -123,6 +124,12 @@ fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
                 .to_owned(),
         );
     }
+    if has_action_expression(library) {
+        lines.push(
+            "Props typed `ActionExpression` accept any action step; see the Actions section."
+                .to_owned(),
+        );
+    }
     if has_restricted_action_slot(library) {
         lines.push(
             "Action props written as `@Name | @Name` accept only the listed actions.".to_owned(),
@@ -141,15 +148,21 @@ fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
         return lines.join("\n");
     }
 
-    let mut emitted: HashSet<&str> = HashSet::new();
-    for group in groups {
+    let assignments: Vec<Option<usize>> = library
+        .components()
+        .iter()
+        .map(|component| {
+            groups
+                .iter()
+                .position(|group| group.components.iter().any(|name| name == &component.name))
+        })
+        .collect();
+
+    for (group_index, group) in groups.iter().enumerate() {
         lines.push(String::new());
         lines.push(format!("### {}", group.name));
-        for name in &group.components {
-            if !emitted.insert(name.as_str()) {
-                continue;
-            }
-            if let Some(component) = library.component(name) {
+        for (component, assignment) in library.components().iter().zip(&assignments) {
+            if *assignment == Some(group_index) {
                 lines.push(format_entry(
                     &component.signature,
                     component.description.as_deref(),
@@ -163,17 +176,12 @@ fn component_section(library: &ValidatedLibrary, bindings: bool) -> String {
         }
     }
 
-    let ungrouped: Vec<&str> = library
-        .components()
-        .iter()
-        .map(|component| component.name.as_str())
-        .filter(|name| !emitted.contains(name))
-        .collect();
-    if !ungrouped.is_empty() {
+    let ungrouped = assignments.iter().any(Option::is_none);
+    if ungrouped {
         lines.push(String::new());
         lines.push("### Other".to_owned());
-        for name in ungrouped {
-            if let Some(component) = library.component(name) {
+        for (component, assignment) in library.components().iter().zip(&assignments) {
+            if assignment.is_none() {
                 lines.push(format_entry(
                     &component.signature,
                     component.description.as_deref(),
@@ -238,7 +246,7 @@ fn functions_section(library: &ValidatedLibrary, show_builtins: bool) -> String 
     lines.join("\n")
 }
 
-fn queries_section(bindings: bool) -> String {
+fn queries_section(bindings: bool, has_tools: bool) -> String {
     let mut lines = vec![
         "## Queries and Mutations".to_owned(),
         String::new(),
@@ -250,10 +258,17 @@ fn queries_section(bindings: bool) -> String {
             "Query and Mutation argument objects may reference `$name` state variables; a query re-fetches when one of those variables changes.".to_owned(),
         );
     }
-    lines.push(
-        "Use only the tool names listed in the tools section; never invent a tool name. Use Query for reads and Mutation for writes instead of hardcoding tool results."
-            .to_owned(),
-    );
+    if has_tools {
+        lines.push(
+            "Use only the tool names listed in the tools section; never invent a tool name. Use Query for reads and Mutation for writes instead of hardcoding tool results."
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "Never invent a tool name. Use Query for reads and Mutation for writes instead of hardcoding tool results."
+                .to_owned(),
+        );
+    }
     lines.join("\n")
 }
 
@@ -264,7 +279,11 @@ fn tools_section(tools: &[ToolDescriptor]) -> String {
         "Use these tool names in Query and Mutation calls:".to_owned(),
     ];
     for tool in tools {
-        lines.push(format!("- {}", tool_signature(tool)));
+        if tool.input_schema.is_none() && tool.output_schema.is_none() {
+            lines.push(format!("- {}", tool.name));
+        } else {
+            lines.push(format!("- {}", tool_signature(tool)));
+        }
         if let Some(description) = &tool.description {
             if !description.is_empty() {
                 lines.push(format!("  {description}"));
@@ -532,9 +551,15 @@ fn has_restricted_action_slot(library: &ValidatedLibrary) -> bool {
         .any(|component| component.signature.contains('@'))
 }
 
+fn has_action_expression(library: &ValidatedLibrary) -> bool {
+    library
+        .components()
+        .iter()
+        .any(|component| component.signature.contains("ActionExpression"))
+}
+
 fn has_action_surface(library: &ValidatedLibrary) -> bool {
     !library.actions().is_empty()
-        || library.components().iter().any(|component| {
-            component.signature.contains('@') || component.signature.contains("ActionExpression")
-        })
+        || has_action_expression(library)
+        || has_restricted_action_slot(library)
 }
