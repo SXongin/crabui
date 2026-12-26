@@ -176,10 +176,10 @@ fn build_params(mut props: Vec<PropData>) -> (Value, String) {
         if prop.declared_required && !prop.has_default {
             required.push(Value::String(name.clone()));
         }
-        if prop.has_default
-            && let Some(schema) = prop.schema.as_object_mut()
-        {
-            schema.insert("default".to_owned(), Value::String("d".to_owned()));
+        if prop.has_default {
+            if let Some(schema) = prop.schema.as_object_mut() {
+                schema.insert("default".to_owned(), Value::String("d".to_owned()));
+            }
         }
         properties.insert(name.clone(), prop.schema);
         signature_parts.push(format!("{name}: number"));
@@ -217,10 +217,10 @@ fn build_valid_spec(data: SpecData) -> Value {
             if prop.declared_required && !prop.has_default {
                 required.push(Value::String(prop_name.clone()));
             }
-            if prop.has_default
-                && let Some(schema) = prop.schema.as_object_mut()
-            {
-                schema.insert("default".to_owned(), Value::String("d".to_owned()));
+            if prop.has_default {
+                if let Some(schema) = prop.schema.as_object_mut() {
+                    schema.insert("default".to_owned(), Value::String("d".to_owned()));
+                }
             }
             properties.insert(prop_name.clone(), prop.schema);
             let stale_type = if prop.binding {

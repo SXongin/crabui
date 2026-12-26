@@ -242,14 +242,14 @@ impl<'a> Validator<'a> {
     fn validate_all(&mut self) {
         self.validate_stored_names();
 
-        if let Some(root) = self.spec.root()
-            && self.spec.component(root).is_none()
-        {
-            self.push_error(
-                "missing-component",
-                "/root".to_owned(),
-                format!("Root component \"{root}\" is not defined in components."),
-            );
+        if let Some(root) = self.spec.root() {
+            if self.spec.component(root).is_none() {
+                self.push_error(
+                    "missing-component",
+                    "/root".to_owned(),
+                    format!("Root component \"{root}\" is not defined in components."),
+                );
+            }
         }
 
         if let Some(groups) = self.spec.component_groups() {
@@ -502,23 +502,23 @@ impl<'a> Validator<'a> {
             );
             return;
         };
-        if let Some(type_value) = def_obj.get("type")
-            && type_value.as_str() != Some("object")
-        {
-            self.push_error(
-                "invalid-schema",
-                child_path(path, "type"),
-                format!("Component schema \"{name}\" must have type \"object\"."),
-            );
+        if let Some(type_value) = def_obj.get("type") {
+            if type_value.as_str() != Some("object") {
+                self.push_error(
+                    "invalid-schema",
+                    child_path(path, "type"),
+                    format!("Component schema \"{name}\" must have type \"object\"."),
+                );
+            }
         }
-        if let Some(description) = def_obj.get("description")
-            && !description.is_string()
-        {
-            self.push_error(
-                "invalid-schema",
-                child_path(path, "description"),
-                format!("Component schema \"{name}\" description must be a string."),
-            );
+        if let Some(description) = def_obj.get("description") {
+            if !description.is_string() {
+                self.push_error(
+                    "invalid-schema",
+                    child_path(path, "description"),
+                    format!("Component schema \"{name}\" description must be a string."),
+                );
+            }
         }
         self.validate_properties_and_required(def_obj, path, &format!("component \"{name}\""));
         self.walk_schema_refs(def_value, path, defs, component_names, action_names);
@@ -655,14 +655,14 @@ impl<'a> Validator<'a> {
                 );
                 continue;
             };
-            if let Some(description) = entry_obj.get("description")
-                && !description.is_string()
-            {
-                self.push_error(
-                    "invalid-schema",
-                    child_path(&path, "description"),
-                    format!("schema.functions.{name} description must be a string."),
-                );
+            if let Some(description) = entry_obj.get("description") {
+                if !description.is_string() {
+                    self.push_error(
+                        "invalid-schema",
+                        child_path(&path, "description"),
+                        format!("schema.functions.{name} description must be a string."),
+                    );
+                }
             }
             self.validate_params_section(
                 entry_obj,
@@ -740,14 +740,14 @@ impl<'a> Validator<'a> {
                 );
                 continue;
             };
-            if let Some(description) = entry_obj.get("description")
-                && !description.is_string()
-            {
-                self.push_error(
-                    "invalid-schema",
-                    child_path(&path, "description"),
-                    format!("schema.actions.{name} description must be a string."),
-                );
+            if let Some(description) = entry_obj.get("description") {
+                if !description.is_string() {
+                    self.push_error(
+                        "invalid-schema",
+                        child_path(&path, "description"),
+                        format!("schema.actions.{name} description must be a string."),
+                    );
+                }
             }
             self.validate_params_section(
                 entry_obj,
@@ -772,14 +772,14 @@ impl<'a> Validator<'a> {
         let params_path = child_path(owner_path, "params");
         match entry_obj.get("params") {
             Some(Value::Object(params_obj)) => {
-                if let Some(type_value) = params_obj.get("type")
-                    && type_value.as_str() != Some("object")
-                {
-                    self.push_error(
-                        "invalid-schema",
-                        child_path(&params_path, "type"),
-                        format!("{owner} must have type \"object\"."),
-                    );
+                if let Some(type_value) = params_obj.get("type") {
+                    if type_value.as_str() != Some("object") {
+                        self.push_error(
+                            "invalid-schema",
+                            child_path(&params_path, "type"),
+                            format!("{owner} must have type \"object\"."),
+                        );
+                    }
                 }
                 self.validate_properties_and_required(params_obj, &params_path, owner);
                 let params_value = entry_obj.get("params").expect("checked above");
@@ -932,14 +932,14 @@ impl<'a> Validator<'a> {
             );
             return;
         };
-        if let Some(defs) = defs
-            && !defs.contains_key(name)
-        {
-            self.push_error(
-                "invalid-schema",
-                path.to_owned(),
-                format!("Reference \"{reference}\" does not resolve to a schema in $defs."),
-            );
+        if let Some(defs) = defs {
+            if !defs.contains_key(name) {
+                self.push_error(
+                    "invalid-schema",
+                    path.to_owned(),
+                    format!("Reference \"{reference}\" does not resolve to a schema in $defs."),
+                );
+            }
         }
     }
 
@@ -1545,21 +1545,21 @@ fn schema_is_union(schema: &Value) -> bool {
         return false;
     };
     for keyword in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(options)) = object.get(keyword)
-            && options.len() > 1
-        {
+        if let Some(Value::Array(options)) = object.get(keyword) {
+            if options.len() > 1 {
+                return true;
+            }
+        }
+    }
+    if let Some(Value::Array(types)) = object.get("type") {
+        if types.len() > 1 {
             return true;
         }
     }
-    if let Some(Value::Array(types)) = object.get("type")
-        && types.len() > 1
-    {
-        return true;
-    }
-    if let Some(Value::Array(values)) = object.get("enum")
-        && values.len() > 1
-    {
-        return true;
+    if let Some(Value::Array(values)) = object.get("enum") {
+        if values.len() > 1 {
+            return true;
+        }
     }
     false
 }
@@ -1582,10 +1582,10 @@ fn collect_action_refs(schema: &Value, context: &SignatureContext<'_>, output: &
         .get("$ref")
         .and_then(Value::as_str)
         .and_then(parse_ref_name)
-        && context.action_names.contains(name)
-        && !output.iter().any(|existing| existing == name)
     {
-        output.push(name.to_owned());
+        if context.action_names.contains(name) && !output.iter().any(|existing| existing == name) {
+            output.push(name.to_owned());
+        }
     }
     for keyword in ["anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(options)) = object.get(keyword) {

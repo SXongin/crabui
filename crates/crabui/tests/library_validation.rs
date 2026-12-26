@@ -461,6 +461,23 @@ fn validation_enforces_required_before_optional_in_props_and_params() {
 }
 
 #[test]
+fn required_prop_with_default_renders_as_optional() {
+    let mut value = valid_base_spec();
+    schema_mut(&mut value)["$defs"]["Button"]["properties"] = json!({
+        "label": {"type": "string"},
+        "withDefault": {"type": "string", "default": "fallback"},
+        "optional": {"type": "boolean"}
+    });
+    schema_mut(&mut value)["$defs"]["Button"]["required"] = json!(["label", "withDefault"]);
+    value["components"]["Button"]["signature"] = json!("Button()");
+    let validated = validate(value).expect("default counts as optional for order and signature");
+    assert_eq!(
+        validated.component_signature("Button"),
+        Some("Button(label: string, withDefault?: string, optional?: boolean)")
+    );
+}
+
+#[test]
 fn validation_reports_schema_shape_and_entry_mismatches() {
     let non_object =
         validate(json!({"schema": [], "components": {}})).expect_err("schema must be an object");
