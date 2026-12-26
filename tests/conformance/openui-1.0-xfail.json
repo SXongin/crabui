@@ -59,10 +59,6 @@
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
-  "errors/002-unknown-function-null": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "errors/005-shape-missing-required-metric": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
@@ -80,10 +76,6 @@
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },
   "errors/009-excess-args-dropped": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "errors/010-inline-reserved-array": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"
   },

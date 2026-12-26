@@ -43,6 +43,7 @@ pub(super) fn analyze(
         unresolved_set: HashSet::new(),
         active: Vec::new(),
         active_set: HashSet::new(),
+        current_statements: Vec::new(),
         diagnostics: Vec::new(),
         max_traversal_depth: max_nesting_depth,
         eval_depth: 0,
@@ -57,7 +58,9 @@ pub(super) fn analyze(
 
     for ast in asts {
         if ast.kind == StatementKind::State {
+            evaluator.enter_statement(&ast.name);
             let result = evaluator.eval_expr(&ast.expr, None);
+            evaluator.leave_statement();
             if evaluator.step_exceeded {
                 break;
             }
@@ -157,6 +160,7 @@ fn is_root_component_call(expr: &Expr, root_component: &str) -> bool {
 struct EvalResult {
     node: Node,
     unresolved: bool,
+    absent: bool,
 }
 
 fn eval_step_failure(limit: usize) -> Evaluation {
@@ -183,6 +187,7 @@ struct Evaluator<'a> {
     unresolved_set: HashSet<String>,
     active: Vec<String>,
     active_set: HashSet<String>,
+    current_statements: Vec<String>,
     diagnostics: Vec<Diagnostic>,
     max_traversal_depth: usize,
     eval_depth: usize,
@@ -221,11 +226,14 @@ impl Evaluator<'_> {
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: true,
+                absent: false,
             };
         };
         let expr = self.asts[index].expr.clone();
         self.push_active(entry);
+        self.enter_statement(entry);
         let result = self.eval_expr(&expr, Some(entry));
+        self.leave_statement();
         self.pop_active(entry);
         result
     }
@@ -240,6 +248,21 @@ impl Evaluator<'_> {
         self.active_set.remove(name);
     }
 
+    fn enter_statement(&mut self, name: &str) {
+        self.current_statements.push(name.to_owned());
+    }
+
+    fn leave_statement(&mut self) {
+        self.current_statements.pop();
+    }
+
+    fn current_statement_id(&self) -> String {
+        self.current_statements
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "?".to_owned())
+    }
+
     fn eval_statement_reference(&mut self, name: &str, path: Option<&str>) -> EvalResult {
         if let Some(&index) = self.last.get(name) {
             if self.asts[index].kind == StatementKind::Query
@@ -248,6 +271,7 @@ impl Evaluator<'_> {
                 return EvalResult {
                     node: Node::Value(Value::Null),
                     unresolved: false,
+                    absent: false,
                 };
             }
             if self.active.len() >= self.traversal_depth_limit() {
@@ -255,13 +279,16 @@ impl Evaluator<'_> {
                 return EvalResult {
                     node: Node::Value(Value::Null),
                     unresolved: true,
+                    absent: false,
                 };
             }
             let expr = self.asts[index].expr.clone();
             self.push_active(name);
+            self.enter_statement(name);
             let saved_bindings = std::mem::take(&mut self.loop_bindings);
             let result = self.eval_expr(&expr, path.or(Some(name)));
             self.loop_bindings = saved_bindings;
+            self.leave_statement();
             self.pop_active(name);
             result
         } else {
@@ -269,6 +296,7 @@ impl Evaluator<'_> {
             EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: true,
+                absent: false,
             }
         }
     }
@@ -317,6 +345,7 @@ impl Evaluator<'_> {
             return EvalResult {
                 node: ops::null_value(),
                 unresolved: true,
+                absent: false,
             };
         }
         if self.eval_depth >= HARD_EVAL_DEPTH_CEILING {
@@ -335,6 +364,7 @@ impl Evaluator<'_> {
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: true,
+                absent: false,
             };
         }
         self.eval_depth += 1;
@@ -348,12 +378,14 @@ impl Evaluator<'_> {
             Expr::Literal(literal) => EvalResult {
                 node: Node::Value(literal_value(literal)),
                 unresolved: false,
+                absent: false,
             },
             Expr::Reference { name, .. } => {
                 if let Some(node) = self.lookup_loop_binding(name) {
                     EvalResult {
                         node: node.clone(),
                         unresolved: false,
+                        absent: false,
                     }
                 } else if let Some(state_name) = name.strip_prefix('$') {
                     let key = format!("${state_name}");
@@ -364,12 +396,14 @@ impl Evaluator<'_> {
                     EvalResult {
                         node: Node::Value(value),
                         unresolved: false,
+                        absent: false,
                     }
                 } else if self.active_set.contains(name) {
                     self.push_unresolved(name);
                     EvalResult {
                         node: Node::Value(Value::Null),
                         unresolved: true,
+                        absent: false,
                     }
                 } else {
                     self.eval_statement_reference(name, path)
@@ -380,6 +414,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node: Node::Binding(Binding::new(name.clone())),
                     unresolved: false,
+                    absent: false,
                 }
             }
             Expr::Array(items) => {
@@ -387,6 +422,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node: Node::Array(nodes),
                     unresolved: false,
+                    absent: false,
                 }
             }
             Expr::Object(entries) => {
@@ -410,6 +446,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node,
                     unresolved: false,
+                    absent: false,
                 }
             }
             Expr::Call { target, args, .. } => self.eval_call(target, args, path),
@@ -423,6 +460,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node,
                     unresolved: inner.unresolved,
+                    absent: false,
                 }
             }
             Expr::Binary {
@@ -479,6 +517,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node,
                     unresolved: left_result.unresolved || right_result.unresolved,
+                    absent: false,
                 }
             }
             Expr::Ternary {
@@ -498,6 +537,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node: ops::member(&result.node, field),
                     unresolved: result.unresolved,
+                    absent: false,
                 }
             }
             Expr::Index { object, index } => {
@@ -506,6 +546,7 @@ impl Evaluator<'_> {
                 EvalResult {
                     node: ops::index(&object_result.node, &index_result.node),
                     unresolved: object_result.unresolved || index_result.unresolved,
+                    absent: false,
                 }
             }
         }
@@ -515,13 +556,43 @@ impl Evaluator<'_> {
         let mut nodes = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             let element_path = path.map(|base| format!("{base}[{index}]"));
-            let result = self.eval_expr(item, element_path.as_deref());
-            if result.unresolved {
+            let result = self.eval_value_position(item, element_path.as_deref());
+            if result.unresolved || result.absent {
                 continue;
             }
             nodes.push(result.node);
         }
         nodes
+    }
+
+    fn eval_value_position(&mut self, expr: &Expr, path: Option<&str>) -> EvalResult {
+        let mut inner = expr;
+        while let Expr::Group(grouped) = inner {
+            inner = grouped;
+        }
+        if let Expr::Call {
+            target: CallTarget::Component(name),
+            ..
+        } = inner
+        {
+            if name == "Query" || name == "Mutation" {
+                let statement_id = self.current_statement_id();
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        DiagnosticSource::Parser,
+                        codes::INLINE_RESERVED,
+                        format!("{name} is only valid as the whole right side of a statement"),
+                    )
+                    .with_statement_id(statement_id),
+                );
+                return EvalResult {
+                    node: Node::Value(Value::Null),
+                    unresolved: false,
+                    absent: true,
+                };
+            }
+        }
+        self.eval_expr(expr, path)
     }
 
     fn eval_call(&mut self, target: &CallTarget, args: &[Expr], path: Option<&str>) -> EvalResult {
@@ -536,9 +607,30 @@ impl Evaluator<'_> {
             return self.eval_each(args, path);
         }
         if !builtins::is_builtin(name) {
+            if is_action_name(name)
+                || self.library.action(name).is_some()
+                || self.library.function(name).is_some()
+            {
+                return EvalResult {
+                    node: Node::Value(Value::Null),
+                    unresolved: false,
+                    absent: false,
+                };
+            }
+            let statement_id = self.current_statement_id();
+            self.diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticSource::Parser,
+                    codes::UNKNOWN_FUNCTION,
+                    format!("Unknown function @{name}"),
+                )
+                .with_statement_id(statement_id)
+                .with_hint(self.available_function_names_hint()),
+            );
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: false,
+                absent: false,
             };
         }
         let mut evaluated = Vec::with_capacity(args.len());
@@ -556,9 +648,14 @@ impl Evaluator<'_> {
             return EvalResult {
                 node: ops::null_value(),
                 unresolved: true,
+                absent: false,
             };
         }
-        EvalResult { node, unresolved }
+        EvalResult {
+            node,
+            unresolved,
+            absent: false,
+        }
     }
 
     fn eval_each(&mut self, args: &[Expr], path: Option<&str>) -> EvalResult {
@@ -566,6 +663,7 @@ impl Evaluator<'_> {
             return EvalResult {
                 node: Node::Array(Vec::new()),
                 unresolved: false,
+                absent: false,
             };
         }
         let array_result = self.eval_expr(&args[0], path);
@@ -574,12 +672,14 @@ impl Evaluator<'_> {
             return EvalResult {
                 node: Node::Array(Vec::new()),
                 unresolved,
+                absent: false,
             };
         };
         let Some(var_name) = each_var_name(&args[1]) else {
             return EvalResult {
                 node: Node::Array(Vec::new()),
                 unresolved,
+                absent: false,
             };
         };
         let template = &args[2];
@@ -603,6 +703,7 @@ impl Evaluator<'_> {
         EvalResult {
             node: Node::Array(output),
             unresolved,
+            absent: false,
         }
     }
 
@@ -614,17 +715,36 @@ impl Evaluator<'_> {
             .map(|(_, node)| node)
     }
 
+    fn available_function_names_hint(&self) -> String {
+        let mut names: Vec<String> = builtins::BUILTIN_NAMES
+            .iter()
+            .map(|name| format!("@{name}"))
+            .collect();
+        for function in self.library.functions() {
+            names.push(format!("@{}", function.name));
+        }
+        for action in self.library.actions() {
+            names.push(format!("@{}", action.name));
+        }
+        for action in ["Set", "Reset", "Run", "ToAssistant", "OpenUrl"] {
+            names.push(format!("@{action}"));
+        }
+        format!("Available functions: {}", names.join(", "))
+    }
+
     fn eval_component_call(&mut self, name: &str, args: &[Expr], path: Option<&str>) -> EvalResult {
         if name == "Query" || name == "Mutation" || name == "Action" {
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: false,
+                absent: false,
             };
         }
         let Some(component) = self.library.component(name).cloned() else {
             return EvalResult {
                 node: Node::Value(Value::Null),
                 unresolved: false,
+                absent: false,
             };
         };
         let instance_path = path.unwrap_or(component.name.as_str());
@@ -639,10 +759,10 @@ impl Evaluator<'_> {
                 if let Some(binding) = binding_target(argument) {
                     Node::Binding(Binding::new(binding))
                 } else {
-                    self.eval_expr(argument, Some(&prop_base)).node
+                    self.eval_value_position(argument, Some(&prop_base)).node
                 }
             } else {
-                self.eval_expr(argument, Some(&prop_base)).node
+                self.eval_value_position(argument, Some(&prop_base)).node
             };
             props.push(EvaluatedProp::new(prop_schema.name.clone(), value));
         }
@@ -650,6 +770,7 @@ impl Evaluator<'_> {
         EvalResult {
             node: Node::Component(instance),
             unresolved: false,
+            absent: false,
         }
     }
 
@@ -714,6 +835,10 @@ impl Evaluator<'_> {
         }
         orphans
     }
+}
+
+fn is_action_name(name: &str) -> bool {
+    matches!(name, "Set" | "Reset" | "Run" | "ToAssistant" | "OpenUrl")
 }
 
 fn each_var_name(expr: &Expr) -> Option<String> {

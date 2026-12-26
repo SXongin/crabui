@@ -10,24 +10,14 @@ use crate::value::Value;
 use super::evaluated::Node;
 use super::ops;
 
+/// Built-in function names in spec order.
+pub(super) const BUILTIN_NAMES: [&str; 14] = [
+    "Count", "First", "Last", "Sum", "Avg", "Min", "Max", "Filter", "Sort", "Round", "Abs",
+    "Floor", "Ceil", "Each",
+];
+
 pub(super) fn is_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "Count"
-            | "First"
-            | "Last"
-            | "Sum"
-            | "Avg"
-            | "Min"
-            | "Max"
-            | "Filter"
-            | "Sort"
-            | "Round"
-            | "Abs"
-            | "Floor"
-            | "Ceil"
-            | "Each"
-    )
+    BUILTIN_NAMES.contains(&name)
 }
 
 pub(super) fn call(name: &str, args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
