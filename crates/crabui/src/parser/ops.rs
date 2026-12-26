@@ -81,7 +81,7 @@ pub(super) fn loose_equal(left: &Node, right: &Node) -> bool {
         (LooseTag::Bool, LooseTag::Bool) => bool_value(left) == bool_value(right),
         (LooseTag::Number, LooseTag::Number) => number_value_of(left) == number_value_of(right),
         (LooseTag::String, LooseTag::String) => string_value_of(left) == string_value_of(right),
-        (LooseTag::Object, LooseTag::Object) => left == right,
+        (LooseTag::Object, LooseTag::Object) => false,
         (LooseTag::Bool, _) => loose_equal(
             &number_value(if bool_value(left) { 1.0 } else { 0.0 }),
             right,
@@ -241,28 +241,13 @@ pub(super) fn to_number(node: &Node) -> f64 {
             }
             Value::Number(number) => number.as_f64(),
             Value::String(value) => parse_ecma_number(value).unwrap_or(0.0),
-            Value::Array(items) => {
-                let joined = items
-                    .iter()
-                    .map(|value| match value {
-                        Value::Null => String::new(),
-                        other => value_to_coerced_string(other),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                parse_ecma_number(&joined).unwrap_or(0.0)
-            }
-            Value::Object(_) => 0.0,
+            Value::Array(_) | Value::Object(_) => 0.0,
         },
-        Node::Array(items) => {
-            let joined = items
-                .iter()
-                .map(null_as_empty_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            parse_ecma_number(&joined).unwrap_or(0.0)
-        }
-        Node::Object(_) | Node::Component(_) | Node::Binding(_) | Node::Action(_) => 0.0,
+        Node::Array(_)
+        | Node::Object(_)
+        | Node::Component(_)
+        | Node::Binding(_)
+        | Node::Action(_) => 0.0,
     }
 }
 
@@ -474,20 +459,16 @@ pub(super) fn index(node: &Node, index_node: &Node) -> Node {
                 .map_or_else(null_value, Node::Value)
         }
         Node::Object(entries) => {
-            let Some(key) = string_key(index_node) else {
-                return null_value();
-            };
+            let key = to_string_coerced(index_node);
             entries
                 .iter()
-                .find(|(entry_key, _)| entry_key == key)
+                .find(|(entry_key, _)| *entry_key == key)
                 .map_or_else(null_value, |(_, value)| value.clone())
         }
         Node::Value(Value::Object(object)) => {
-            let Some(key) = string_key(index_node) else {
-                return null_value();
-            };
+            let key = to_string_coerced(index_node);
             object
-                .get(key)
+                .get(&key)
                 .cloned()
                 .map_or_else(null_value, Node::Value)
         }
@@ -535,10 +516,7 @@ fn is_null_node(node: &Node) -> bool {
 }
 
 fn array_index_number(node: &Node) -> Option<usize> {
-    let Node::Value(Value::Number(number)) = node else {
-        return None;
-    };
-    let value = number.as_f64();
+    let value = to_number(node);
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
         return None;
     }
@@ -557,13 +535,6 @@ fn parse_array_index_field(field: &str) -> Option<usize> {
         return None;
     }
     field.parse::<usize>().ok()
-}
-
-fn string_key(node: &Node) -> Option<&str> {
-    match node {
-        Node::Value(Value::String(value)) => Some(value.as_str()),
-        _ => None,
-    }
 }
 
 /// Extracts owned node elements when `node` is an array value.
@@ -592,7 +563,7 @@ pub(super) fn get_path(node: &Node, field: &str) -> Node {
 pub(super) fn sort_numeric(node: &Node) -> Option<f64> {
     match node {
         Node::Value(Value::Number(number)) => Some(number.as_f64()),
-        Node::Value(Value::String(value)) => parse_ecma_number(value),
+        Node::Value(Value::String(value)) if !value.is_empty() => parse_ecma_number(value),
         _ => None,
     }
 }

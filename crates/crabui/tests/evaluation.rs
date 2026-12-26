@@ -314,13 +314,14 @@ fn member_and_index_edge_cases_return_null_without_panics() {
     let library = load_validated_library();
     let source = r#"root = Stack([Table([c])])
 arr = [10, 20]
-o = {k: "v"}
+o = {k: "v", 0: "zero"}
 nothing = null
 c = Col("c", [
   arr[1],
   arr[1.5],
   arr[-1],
   arr["0"],
+  arr["abc"],
   arr[5],
   o["missing"],
   o[0],
@@ -340,10 +341,11 @@ c = Col("c", [
             number(20.0),
             Node::Value(Value::Null),
             Node::Value(Value::Null),
+            number(10.0),
+            number(10.0),
             Node::Value(Value::Null),
             Node::Value(Value::Null),
-            Node::Value(Value::Null),
-            Node::Value(Value::Null),
+            Node::Value(Value::String("zero".to_owned())),
             Node::Value(Value::String("v".to_owned())),
             Node::Value(Value::Null),
             Node::Value(Value::Null),
@@ -390,6 +392,10 @@ fn builtin_aggregates_and_numeric_helpers_follow_spec() {
             "@Floor(-2.1)",
             "@Ceil(2.1)",
             "@Ceil(-2.9)",
+            "@Round([1.25, 1.5], 1)",
+            "@Abs([-1, 2, [-3]])",
+            "@Floor([1.9, -1.1])",
+            "@Ceil([1.1, -1.9])",
         ],
         &library,
     );
@@ -424,6 +430,14 @@ fn builtin_aggregates_and_numeric_helpers_follow_spec() {
             number(-3.0),
             number(3.0),
             number(-2.0),
+            Node::Array(vec![number(1.3), number(1.5)]),
+            Node::Array(vec![
+                number(1.0),
+                number(2.0),
+                Node::Array(vec![number(3.0)]),
+            ]),
+            Node::Array(vec![number(1.0), number(-2.0)]),
+            Node::Array(vec![number(2.0), number(-1.0)]),
         ]
     );
 }
@@ -445,6 +459,7 @@ c = Col("c", [
   @Filter(rows, "customer.name", "contains", "a").customer.name,
   @Filter(rows, "status", null, "open").name,
   @Filter(rows, "status", "bogus", "open").name,
+  @Filter(rows, "status", "open").name,
   @Filter("x", "status", "==", "open"),
   @Filter(["a", "b", "ab"], "", "==", "b"),
   @Filter(["a", "b", "ab"], "", "contains", "b"),
@@ -462,6 +477,7 @@ c = Col("c", [
             Node::Array(vec![string_node("a"), string_node("c")]),
             Node::Array(vec![string_node("Ada"), string_node("Cara")]),
             Node::Array(vec![string_node("a"), string_node("c")]),
+            Node::Array(Vec::new()),
             Node::Array(Vec::new()),
             Node::Array(Vec::new()),
             Node::Array(vec![string_node("b")]),
@@ -544,11 +560,12 @@ c = Col("c", [
 #[test]
 fn each_evaluates_templates_with_scoped_and_shadowable_variables() {
     let library = load_validated_library();
-    let source = r#"root = Stack([Table([c, shadow, nested, non, after])])
+    let source = r#"root = Stack([Table([c, bare, shadow, nested, non, after])])
 t = "statement"
 items = [{name: "a", n: 1}, {name: "b", n: 2}]
 empty = []
 c = Col("c", @Each(items, "t", t.name + ":" + t.n))
+bare = Col("bare", @Each(items, t, t.name))
 shadow = Col("shadow", [t, @Each([1], "t", t)])
 nested = Col("nested", @Each(items, "t", [t.name, @Each([1, 2], "t", t), t.name]))
 non = Col("non", [@Each("x", "t", t), @Each(null, "t", t), @Each(empty, "t", t), @Each([1, 2, 3], "x", x * 2)])
@@ -562,10 +579,14 @@ after = Col("after", [t])
     );
     assert_eq!(
         col_data(&columns[1]),
-        vec![string_node("statement"), Node::Array(vec![number(1.0)]),]
+        vec![string_node("a"), string_node("b")]
     );
     assert_eq!(
         col_data(&columns[2]),
+        vec![string_node("statement"), Node::Array(vec![number(1.0)]),]
+    );
+    assert_eq!(
+        col_data(&columns[3]),
         vec![
             Node::Array(vec![
                 string_node("a"),
@@ -580,7 +601,7 @@ after = Col("after", [t])
         ]
     );
     assert_eq!(
-        col_data(&columns[3]),
+        col_data(&columns[4]),
         vec![
             Node::Array(Vec::new()),
             Node::Array(Vec::new()),
@@ -588,7 +609,122 @@ after = Col("after", [t])
             Node::Array(vec![number(2.0), number(4.0), number(6.0)]),
         ]
     );
-    assert_eq!(col_data(&columns[4]), vec![string_node("statement")]);
+    assert_eq!(col_data(&columns[5]), vec![string_node("statement")]);
+}
+
+#[test]
+fn evaluation_step_limit_aborts_atomically_with_limit_exceeded() {
+    let library = load_validated_library();
+    let source = "$s = 1 + 2\nroot = Stack([Text(\"ok\")])\n";
+
+    let limited = parse_with(source, &library, &Limits::default().with_max_eval_steps(1));
+    assert!(limited.evaluated_tree().root().is_none());
+    assert!(limited.state_defaults().is_empty());
+    assert_eq!(limited.statements().len(), 2);
+    assert_eq!(limited.diagnostics().len(), 1);
+    let diagnostic = &limited.diagnostics()[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Parser);
+    assert_eq!(diagnostic.code(), codes::LIMIT_EXCEEDED);
+    assert_eq!(diagnostic.severity(), None);
+    assert!(
+        diagnostic.message().contains("limit of 1"),
+        "step limit message must name the limit: {}",
+        diagnostic.message()
+    );
+
+    let allowed = parse_with(source, &library, &Limits::default().with_max_eval_steps(64));
+    assert!(allowed.evaluated_tree().root().is_some());
+    assert!(
+        allowed
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+    assert_eq!(
+        allowed.state_defaults().get("$s"),
+        Some(&Value::Number(Number::new(3.0).expect("finite")))
+    );
+}
+
+#[test]
+fn zero_evaluation_step_limit_disables_the_limit() {
+    let library = load_validated_library();
+    let source =
+        "root = Stack([Table([Col(\"v\", @Each([1, 2, 3, 4, 5], \"x\", @Sum([x, x, x]) + x))])])\n";
+    let unlimited = parse_with(source, &library, &Limits::default().with_max_eval_steps(0));
+    assert!(unlimited.evaluated_tree().root().is_some());
+    assert!(
+        unlimited
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED)
+    );
+
+    let limited = parse_with(source, &library, &Limits::default().with_max_eval_steps(12));
+    assert!(limited.evaluated_tree().root().is_none());
+    assert!(
+        limited
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+    );
+}
+
+#[test]
+fn evaluation_step_limit_bounds_builtin_iteration_and_sorting() {
+    let library = load_validated_library();
+    let source = "root = Stack([Table([Col(\"v\", [@Count(@Filter([1, 2, 3, 4, 5], \"\", \">\", 0)), @Sort([5, 4, 3, 2, 1], \"\")])])])\n";
+    let mut saw_limit = false;
+    for steps in [1usize, 2, 5, 8, 12, 20] {
+        let snapshot = parse_with(
+            source,
+            &library,
+            &Limits::default().with_max_eval_steps(steps),
+        );
+        if snapshot
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        {
+            saw_limit = true;
+            assert!(
+                snapshot.evaluated_tree().root().is_none(),
+                "limit exceeded at {steps} steps must abort atomically"
+            );
+        }
+    }
+    assert!(
+        saw_limit,
+        "the small step limits must trigger limit-exceeded"
+    );
+    let unlimited = parse_with(source, &library, &Limits::default().with_max_eval_steps(0));
+    assert!(unlimited.evaluated_tree().root().is_some());
+}
+
+#[test]
+fn tricky_expressions_never_panic_on_evaluation() {
+    let library = load_validated_library();
+    let expressions = [
+        "@Round(1, 1e300)",
+        "@Round(-2.5, -1)",
+        "@Sort([], \"\")",
+        "@Sort([null, \"10\", 2, \"b\"], \"\")",
+        "@Each([1, 2], \"\", null)",
+        "@Filter([], \"\", \"\", null)",
+        "@Count({a: 1})",
+        "[].length",
+        "-(1e308 * 10)",
+        "let = 1",
+    ];
+    for expression in expressions {
+        let source = format!("root = Stack([Table([Col(\"v\", [{expression}])])])\n");
+        let snapshot = parse_with(&source, &library, &Limits::default());
+        let repeat = parse_with(&source, &library, &Limits::default());
+        assert_eq!(
+            snapshot, repeat,
+            "expression {expression} must be deterministic"
+        );
+    }
 }
 
 #[test]

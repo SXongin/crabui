@@ -229,7 +229,7 @@ fn parse_with_inner(source: &str, library: &ValidatedLibrary, limits: &Limits) -
             state_defaults: Object::new(),
         };
     }
-    let evaluation = eval::analyze(&asts, library, max_nesting_depth);
+    let evaluation = eval::analyze(&asts, library, max_nesting_depth, limits.max_eval_steps());
     diagnostics.extend(evaluation.diagnostics);
     ProgramSnapshot {
         statements,
