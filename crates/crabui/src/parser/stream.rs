@@ -81,6 +81,13 @@ impl StreamParser {
         &self.source
     }
 
+    /// Returns the accumulated raw source text received so far.
+    ///
+    /// Alias for [`StreamParser::source`].
+    pub fn accumulated_source(&self) -> &str {
+        &self.source
+    }
+
     /// Appends one chunk and returns the resulting snapshot.
     pub fn push(&mut self, chunk: &str) -> StreamSnapshot {
         if let Some(snapshot) = &self.latched {
