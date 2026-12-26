@@ -1,5 +1,6 @@
 //! Integrity tests for the vendored OpenUI 1.0 snapshot.
 
+#[allow(dead_code)]
 mod common;
 
 use std::collections::BTreeMap;
@@ -507,6 +508,19 @@ fn collect_files(root: &Path, dir: &Path, visit: &mut impl FnMut(&str, &Path)) {
 }
 
 #[test]
+fn vendored_library_loads_and_validates_through_library_spec_helpers() {
+    let spec = common::load_library_spec();
+    assert_eq!(spec.id(), Some("fixtures"));
+    assert_eq!(spec.version(), Some("1.0.0"));
+    assert_eq!(spec.root(), Some("Stack"));
+
+    let validated = common::load_validated_library();
+    assert_eq!(validated.id(), Some("fixtures"));
+    assert_eq!(validated.version(), Some("1.0.0"));
+    assert_eq!(validated.root(), Some("Stack"));
+}
+
+#[test]
 fn snapshot_helpers_do_not_modify_snapshot_files() {
     let root = snapshot_dir();
     let before = snapshot_contents(&root);
@@ -514,6 +528,8 @@ fn snapshot_helpers_do_not_modify_snapshot_files() {
     let _ = snapshot_path("library.json");
     let _ = load_library_text();
     let _ = load_library();
+    let _ = common::load_library_spec();
+    let _ = common::load_validated_library();
     let _ = read_json("library.json");
     let _ = read_optional_json("missing.json");
     let _ = read_optional_text("missing.txt");
