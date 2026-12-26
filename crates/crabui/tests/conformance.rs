@@ -6,9 +6,11 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{
-    ConformanceOutcome, FIXTURE_CASE_COUNT, XfailIssue, XfailManifest, compare_expected_result,
-    discover_fixture_ids, load_xfail_manifest, strict_xfail_accounting,
+    ConformanceOutcome, FIXTURE_CASE_COUNT, FixtureCase, XfailIssue, XfailManifest,
+    compare_expected_result, discover_area_fixture_ids, discover_fixture_ids, discover_fixtures,
+    load_validated_library, load_xfail_manifest, strict_xfail_accounting,
 };
+use crabui::ValidatedLibrary;
 use serde_json::{Value, json};
 
 fn expected_base() -> Value {
@@ -492,5 +494,210 @@ fn expected_comparison_checks_error_objects_on_listed_structural_fields() {
         compare_expected_result(&subset_expected, &subset_actual),
         Vec::<String>::new(),
         "only the structural keys listed in expected are compared"
+    );
+}
+
+const PLACEHOLDER_PROGRAM_MISMATCH: &str = "program conformance runner is unimplemented in Spec 1";
+const PLACEHOLDER_INTERACTION_MISMATCH: &str =
+    "interaction conformance runner is unimplemented in Spec 1";
+const PLACEHOLDER_VALIDATION_MISMATCH: &str =
+    "validation conformance runner is unimplemented in Spec 1";
+
+fn validation_skeleton_mismatch(case: &FixtureCase) -> Option<String> {
+    let validation = case.validation()?;
+    let object = validation
+        .as_object()
+        .unwrap_or_else(|| panic!("fixture {}/validation.json must be an object", case.id()));
+    assert!(
+        object.get("cases").is_some_and(Value::is_array),
+        "fixture {}/validation.json must contain a cases array",
+        case.id()
+    );
+    Some(format!("{PLACEHOLDER_VALIDATION_MISMATCH}: {}", case.id()))
+}
+
+fn interaction_skeleton_mismatch(case: &FixtureCase) -> Option<String> {
+    let interactions = case.interactions()?;
+    let object = interactions
+        .as_object()
+        .unwrap_or_else(|| panic!("fixture {}/interactions.json must be an object", case.id()));
+    assert!(
+        object.get("interactions").is_some_and(Value::is_array),
+        "fixture {}/interactions.json must contain an interactions array",
+        case.id()
+    );
+    assert!(
+        object.get("expected").is_some_and(Value::is_object),
+        "fixture {}/interactions.json must contain an expected object",
+        case.id()
+    );
+    Some(format!("{PLACEHOLDER_INTERACTION_MISMATCH}: {}", case.id()))
+}
+
+fn run_fixture(case: &FixtureCase, library: &ValidatedLibrary) -> ConformanceOutcome {
+    let _ = library.root();
+    if let Some(mismatch) = validation_skeleton_mismatch(case) {
+        return ConformanceOutcome::Fail(vec![mismatch]);
+    }
+    assert!(
+        case.expected().is_some(),
+        "program fixture {} is missing expected.json",
+        case.id()
+    );
+    assert!(
+        case.input().is_some(),
+        "program fixture {} is missing input.oui or chunks.json",
+        case.id()
+    );
+    let _ = case.patch();
+    let mut mismatches = vec![format!("{PLACEHOLDER_PROGRAM_MISMATCH}: {}", case.id())];
+    if let Some(mismatch) = interaction_skeleton_mismatch(case) {
+        mismatches.push(mismatch);
+    }
+    ConformanceOutcome::Fail(mismatches)
+}
+
+fn run_area(
+    area: &str,
+    manifest: &XfailManifest,
+    mut runner: impl FnMut(&FixtureCase) -> ConformanceOutcome,
+) -> Vec<String> {
+    let cases = common::discover_area_fixtures(area);
+    let area_ids: Vec<String> = cases.iter().map(|case| case.id().to_owned()).collect();
+    let mut outcomes = BTreeMap::new();
+    for case in &cases {
+        outcomes.insert(case.id().to_owned(), runner(case));
+    }
+    strict_xfail_accounting(&area_ids, &outcomes, &manifest.for_area(area))
+}
+
+fn run_area_conformance(area: &str) {
+    let manifest = load_xfail_manifest();
+    let library = load_validated_library();
+    let failures = run_area(area, &manifest, |case| run_fixture(case, &library));
+    if !failures.is_empty() {
+        panic!("{area} conformance area failed:\n{}", failures.join("\n"));
+    }
+}
+
+#[test]
+fn actions_area_conformance() {
+    run_area_conformance("actions");
+}
+
+#[test]
+fn editing_area_conformance() {
+    run_area_conformance("editing");
+}
+
+#[test]
+fn entry_area_conformance() {
+    run_area_conformance("entry");
+}
+
+#[test]
+fn errors_area_conformance() {
+    run_area_conformance("errors");
+}
+
+#[test]
+fn evaluation_area_conformance() {
+    run_area_conformance("evaluation");
+}
+
+#[test]
+fn grammar_area_conformance() {
+    run_area_conformance("grammar");
+}
+
+#[test]
+fn state_area_conformance() {
+    run_area_conformance("state");
+}
+
+#[test]
+fn streaming_area_conformance() {
+    run_area_conformance("streaming");
+}
+
+#[test]
+fn placeholder_runners_report_deterministic_unimplemented_mismatches() {
+    let library = load_validated_library();
+    let mut program_cases = 0;
+    for case in discover_fixtures() {
+        let first = run_fixture(&case, &library);
+        let second = run_fixture(&case, &library);
+        assert_eq!(
+            first,
+            second,
+            "runner must be deterministic for {}",
+            case.id()
+        );
+        let ConformanceOutcome::Fail(mismatches) = first else {
+            panic!("placeholder runner must report failure for {}", case.id());
+        };
+        if case.validation().is_some() {
+            assert!(
+                mismatches.iter().any(|line| {
+                    line == &format!("{PLACEHOLDER_VALIDATION_MISMATCH}: {}", case.id())
+                }),
+                "missing validation skeleton mismatch for {}: {mismatches:?}",
+                case.id()
+            );
+        } else {
+            program_cases += 1;
+            assert!(
+                mismatches.iter().any(|line| {
+                    line == &format!("{PLACEHOLDER_PROGRAM_MISMATCH}: {}", case.id())
+                }),
+                "missing program placeholder mismatch for {}: {mismatches:?}",
+                case.id()
+            );
+            if case.interactions().is_some() {
+                assert!(
+                    mismatches.iter().any(|line| {
+                        line == &format!("{PLACEHOLDER_INTERACTION_MISMATCH}: {}", case.id())
+                    }),
+                    "missing interaction skeleton mismatch for {}: {mismatches:?}",
+                    case.id()
+                );
+            }
+        }
+    }
+    assert_eq!(program_cases, FIXTURE_CASE_COUNT - 1);
+}
+
+#[test]
+fn area_runner_reports_every_mismatch_in_one_combined_failure() {
+    let failures = run_area("actions", &XfailManifest::default(), |case| {
+        ConformanceOutcome::Fail(vec![
+            format!("first mismatch for {}", case.id()),
+            format!("second mismatch for {}", case.id()),
+        ])
+    });
+    let expected_ids = discover_area_fixture_ids("actions");
+    assert_eq!(expected_ids.len(), 10);
+    for id in expected_ids {
+        for label in ["first mismatch", "second mismatch"] {
+            let needle = format!("{label} for {id}");
+            assert!(
+                failures.iter().any(|line| line.contains(&needle)),
+                "missing {needle:?} in combined failure: {failures:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn area_runner_rejects_stale_manifest_id_in_its_area() {
+    let manifest =
+        XfailManifest::parse(r#"{"actions/999-stale":{"reason":"stale","milestone":"P1"}}"#)
+            .expect("stale manifest");
+    let failures = run_area("actions", &manifest, |_| ConformanceOutcome::Pass);
+    assert!(
+        failures
+            .iter()
+            .any(|line| line.contains("stale xfail manifest id actions/999-stale")),
+        "area accounting must flag stale ids in the area: {failures:#?}"
     );
 }

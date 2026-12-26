@@ -369,7 +369,7 @@ fn claim_object_entries(
     mismatches: &mut Vec<String>,
 ) {
     let mut expected_order: Vec<&Value> = expected_entries.iter().collect();
-    expected_order.sort_by(|left, right| object_key_count(right).cmp(&object_key_count(left)));
+    expected_order.sort_by_key(|value| std::cmp::Reverse(object_key_count(value)));
     let mut pool: Vec<&Value> = actual_entries.iter().collect();
     for expected_entry in expected_order {
         if let Some(index) = pool
@@ -529,6 +529,18 @@ impl XfailManifest {
     /// Manifest fixture ids in deterministic sorted order.
     pub fn ids(&self) -> impl Iterator<Item = &str> + '_ {
         self.entries.keys().map(String::as_str)
+    }
+
+    /// Returns a manifest containing only entries whose fixture id is in `area`.
+    pub fn for_area(&self, area: &str) -> Self {
+        let prefix = format!("{area}/");
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        Self { entries }
     }
 }
 
