@@ -247,14 +247,6 @@ pub struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
-    pub(crate) fn new(query: String, generation: u64, interval_seconds: f64) -> Self {
-        Self {
-            query,
-            generation,
-            interval_seconds,
-        }
-    }
-
     /// Query statement identity this schedule belongs to.
     pub fn query(&self) -> &str {
         &self.query
@@ -321,14 +313,6 @@ pub struct HostEvent {
 }
 
 impl HostEvent {
-    pub(crate) fn new(kind: HostEventKind, form_name: Option<String>, form_state: Object) -> Self {
-        Self {
-            kind,
-            form_name,
-            form_state,
-        }
-    }
-
     /// Typed event payload.
     pub fn kind(&self) -> &HostEventKind {
         &self.kind

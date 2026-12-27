@@ -135,3 +135,128 @@ fn effects_vocabulary_exposes_ordered_case_sensitive_tool_catalog_and_outcomes()
     });
     assert!(matches!(outcome, ToolOutcome::Success(_)));
 }
+
+#[test]
+fn streaming_session_pushes_chunks_and_finishes_at_ready_with_batch_parity() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library.clone(), RuntimeConfig::default()).expect("valid runtime");
+
+    let (mut session, open) = runtime.streaming();
+    assert_eq!(open.mode, crabui::RuntimeMode::Streaming);
+    assert_eq!(open.revision, 0);
+    assert!(open.effects.is_empty());
+    assert!(open.events.is_empty());
+    assert!(open.diagnostics.is_empty());
+    assert_eq!(session.snapshot().mode(), crabui::RuntimeMode::Streaming);
+    assert_eq!(session.snapshot().revision(), 0);
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().state().is_empty());
+    assert!(session.snapshot().diagnostics().is_empty());
+
+    let first = session.push_source("root = Stack([Text(\"Hel");
+    assert_eq!(first.mode, crabui::RuntimeMode::Streaming);
+    assert_eq!(first.revision, 1);
+    assert!(first.effects.is_empty());
+    assert!(first.events.is_empty());
+    assert!(first.diagnostics.is_empty());
+    // Streaming previews use implicit closing for the pending tail.
+    let preview = session
+        .snapshot()
+        .evaluated_tree()
+        .root()
+        .expect("preview root");
+    assert!(
+        matches!(preview, crabui::Node::Component(component) if component.component() == "Stack")
+    );
+
+    let second = session.push_source("lo\")])\n");
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.mode, crabui::RuntimeMode::Streaming);
+    assert!(second.diagnostics.is_empty());
+
+    let finished = session.finish_source();
+    assert_eq!(finished.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(finished.revision, 3);
+    assert!(finished.effects.is_empty());
+    assert!(finished.events.is_empty());
+    assert!(finished.diagnostics.is_empty());
+    assert_eq!(session.snapshot().mode(), crabui::RuntimeMode::Ready);
+    assert_eq!(session.snapshot().revision(), 3);
+
+    let source = "root = Stack([Text(\"Hello\")])\n";
+    let batch = crabui::parse_with_functions_and_limits(
+        source,
+        &library,
+        &crabui::CustomFunctions::new(),
+        &crabui::Limits::default(),
+    );
+    assert_eq!(session.snapshot().evaluated_tree(), batch.evaluated_tree());
+    assert_eq!(session.snapshot().state(), batch.state_defaults());
+}
+
+#[test]
+fn ready_session_exposes_tree_state_defaults_mode_revision_and_diagnostics() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library.clone(), RuntimeConfig::default()).expect("valid runtime");
+    let source = "$v = \"x\"\nroot = Stack([Text($v), Input(\"q\", null, $v)])\n";
+
+    let (first, outcome) = runtime.ready(source, crabui::PersistedMessageState::default());
+    assert_eq!(outcome.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 0);
+    assert!(outcome.effects.is_empty());
+    assert!(outcome.events.is_empty());
+    assert_eq!(outcome.diagnostics, first.snapshot().diagnostics());
+    assert_eq!(first.snapshot().mode(), crabui::RuntimeMode::Ready);
+    assert_eq!(first.snapshot().revision(), 0);
+    assert_eq!(
+        first.snapshot().state_defaults().get("$v"),
+        Some(&crabui::Value::String("x".to_owned()))
+    );
+    assert_eq!(first.snapshot().state(), first.snapshot().state_defaults());
+    assert!(first.snapshot().evaluated_tree().root().is_some());
+    assert!(first.snapshot().diagnostics().is_empty());
+
+    let (second, second_outcome) = runtime.ready(source, crabui::PersistedMessageState::default());
+    assert_eq!(second.snapshot(), first.snapshot());
+    assert_eq!(second_outcome, outcome);
+    assert_eq!(
+        second.snapshot().evaluated_tree(),
+        first.snapshot().evaluated_tree()
+    );
+
+    let broken = "root = Missing([Text(\"x\")])\n";
+    let (session, diagnostic_outcome) =
+        runtime.ready(broken, crabui::PersistedMessageState::default());
+    assert_eq!(
+        diagnostic_outcome.diagnostics,
+        session.snapshot().diagnostics()
+    );
+    assert!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "unknown-component")
+    );
+}
+
+#[test]
+fn session_exposes_canonical_serialization_for_runtime_snapshots() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library.clone(), RuntimeConfig::default()).expect("valid runtime");
+    let source = "$v = \"x\"\nroot = Stack([Text($v)])\n";
+    let (session, _) = runtime.ready(source, crabui::PersistedMessageState::default());
+
+    let serialized = crabui::serialize(session.snapshot(), &library);
+    let reparsed = crabui::parse(&serialized, &library);
+    assert_eq!(
+        reparsed.evaluated_tree(),
+        session.snapshot().evaluated_tree(),
+        "serialized: {serialized}"
+    );
+    assert_eq!(
+        crabui::serialize::serialize(session.snapshot(), &library),
+        serialized
+    );
+    assert_eq!(session.snapshot().serialize(&library), serialized);
+}

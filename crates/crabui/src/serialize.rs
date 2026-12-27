@@ -61,13 +61,52 @@ use crate::parser::{
 };
 use crate::value::{Object, Value};
 
-/// Serializes a parsed program snapshot to canonical OpenUI Lang source.
+/// A program view carrying the evaluated tree and state defaults that the
+/// canonical serializer writes.
+///
+/// Implemented for [`ProgramSnapshot`] and
+/// [`RuntimeSnapshot`](crate::runtime::RuntimeSnapshot) so both parsed
+/// programs and runtime snapshots share the one Spec 2 source format.
+pub trait CanonicalProgram {
+    /// Evaluated tree to serialize.
+    fn canonical_tree(&self) -> &EvaluatedTree;
+
+    /// State defaults to serialize with the tree.
+    fn canonical_state_defaults(&self) -> &Object;
+}
+
+impl CanonicalProgram for ProgramSnapshot {
+    fn canonical_tree(&self) -> &EvaluatedTree {
+        self.evaluated_tree()
+    }
+
+    fn canonical_state_defaults(&self) -> &Object {
+        self.state_defaults()
+    }
+}
+
+impl CanonicalProgram for crate::runtime::RuntimeSnapshot {
+    fn canonical_tree(&self) -> &EvaluatedTree {
+        self.evaluated_tree()
+    }
+
+    fn canonical_state_defaults(&self) -> &Object {
+        self.state_defaults()
+    }
+}
+
+/// Serializes a parsed program or runtime snapshot to canonical OpenUI Lang
+/// source.
 ///
 /// The entry statement is written first, other named components become
 /// statements ordered children before parents, state declarations follow
 /// component statements, and query/mutation statements are omitted.
-pub fn serialize(program: &ProgramSnapshot, library: &ValidatedLibrary) -> String {
-    serialize_tree(program.evaluated_tree(), program.state_defaults(), library)
+pub fn serialize<P: CanonicalProgram + ?Sized>(program: &P, library: &ValidatedLibrary) -> String {
+    serialize_tree(
+        program.canonical_tree(),
+        program.canonical_state_defaults(),
+        library,
+    )
 }
 
 /// Serializes an evaluated tree and its state defaults to canonical OpenUI

@@ -11,7 +11,7 @@ use crate::value::Object;
 use super::evaluated::EvaluatedTree;
 use super::source::{self, PreparedSource};
 use super::syntax::{Expr, Literal, StatementAst};
-use super::{ProgramSnapshot, StatementKind, boundary, eval};
+use super::{CustomFunctions, ProgramSnapshot, StatementKind, boundary, eval};
 
 /// The result of merging an edit-mode patch into a stored program.
 ///
@@ -96,7 +96,25 @@ struct MergedStatement {
 /// diagnostic with empty merged source and no program statements instead of
 /// parsing or merging the oversized input.
 pub fn merge_statements(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeResult {
-    match panic::catch_unwind(AssertUnwindSafe(|| merge_inner(current, patch, library))) {
+    merge_statements_with_options(
+        current,
+        patch,
+        library,
+        &Limits::default(),
+        &CustomFunctions::new(),
+    )
+}
+
+pub(crate) fn merge_statements_with_options(
+    current: &str,
+    patch: &str,
+    library: &ValidatedLibrary,
+    limits: &Limits,
+    functions: &CustomFunctions,
+) -> MergeResult {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        merge_inner(current, patch, library, limits, functions)
+    })) {
         Ok(result) => result,
         Err(_) => MergeResult {
             merged_source: String::new(),
@@ -118,8 +136,13 @@ pub fn merge_statements(current: &str, patch: &str, library: &ValidatedLibrary) 
     }
 }
 
-fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeResult {
-    let limits = Limits::default();
+fn merge_inner(
+    current: &str,
+    patch: &str,
+    library: &ValidatedLibrary,
+    limits: &Limits,
+    functions: &CustomFunctions,
+) -> MergeResult {
     let max_source_bytes = limits.max_source_bytes();
     if max_source_bytes > 0 && current.len() > max_source_bytes {
         return fatal_limit_result(
@@ -253,7 +276,8 @@ fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeR
     }
 
     let merged_source = apply_edits(current, edits);
-    let program = super::parse_with(&merged_source, library, &Limits::default());
+    let program =
+        super::parse_with_functions_and_limits(&merged_source, library, functions, limits);
     MergeResult {
         merged_source,
         program,
