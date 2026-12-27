@@ -1343,3 +1343,58 @@ root = Text("ok")
         );
     }
 }
+
+#[test]
+fn snapshot_query_diagnostics_are_ordered_by_path_then_code() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    // Source order puts the tool-not-found query before the runtime-error query;
+    // equal source stage and path must tie-break by diagnostic code.
+    let source = "root = Stack([Text(\"ok\")])\nmissing = Query(\"listtickets\", {}, {})\nmachine = Query(5, {}, {})\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.diagnostics, session.snapshot().diagnostics());
+    let projected: Vec<_> = session
+        .snapshot()
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.source(),
+                diagnostic.code(),
+                diagnostic.statement_id(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        [
+            (
+                crabui::DiagnosticSource::Query,
+                "runtime-error",
+                Some("machine")
+            ),
+            (
+                crabui::DiagnosticSource::Query,
+                "tool-not-found",
+                Some("missing")
+            ),
+        ]
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .query_status("missing")
+            .expect("missing status")
+            .errors()[0]
+            .code(),
+        "tool-not-found"
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .query_status("machine")
+            .expect("machine status")
+            .errors()[0]
+            .code(),
+        "runtime-error"
+    );
+}
