@@ -258,7 +258,7 @@ fn garbage_collected_names(merged: &[MergedStatement]) -> HashSet<String> {
     for statement in merged {
         if matches!(
             statement.ast.kind,
-            StatementKind::Query | StatementKind::Mutation
+            StatementKind::Query | StatementKind::Mutation | StatementKind::State
         ) {
             enqueue_references(&statement.ast.expr, &mut reachable, &mut queue);
         }

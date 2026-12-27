@@ -184,6 +184,24 @@ fn merge_garbage_collects_unreachable_values_but_keeps_state_and_tool_argument_r
 }
 
 #[test]
+fn merge_keeps_transitive_dependencies_of_state_defaults_during_garbage_collection() {
+    let library = load_validated_library();
+    let current = "root = Stack([])\n$count = initial\ninitial = fallback\nfallback = 42\n";
+    let patch = "root = Stack([])\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["root", "$count", "initial", "fallback"]
+    );
+    assert_eq!(
+        result.program().state_defaults().get("$count"),
+        Some(&Value::from_f64(42.0))
+    );
+    assert_eq!(result.program().orphans(), Vec::<String>::new());
+}
+
+#[test]
 fn merge_without_root_keeps_non_reachable_statements_and_preserves_fallback_analysis() {
     let library = load_validated_library();
     let current = "page = Stack([a])\na = Text(\"A\")\nx = Text(\"X\")\n";

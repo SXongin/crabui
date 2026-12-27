@@ -154,6 +154,37 @@ fn ecma_coercion_loose_equality_and_arithmetic_semantics_match_openui() {
 }
 
 #[test]
+fn ecma_number_trimming_excludes_u0085_but_accepts_ecmascript_whitespace() {
+    let library = load_validated_library();
+    let values = eval_expressions(
+        &[
+            "\"\u{0085}1\u{0085}\" * 1",
+            "\"\u{0085}1\u{0085}\" == 0",
+            "\"\u{0085}\" == 0",
+            "\"\u{FEFF}2\u{FEFF}\" * 1",
+            "\"\u{00A0}3\u{00A0}\" * 1",
+            "\"\u{2028}4\u{2029}\" * 1",
+            "\"\u{FEFF}\" == 0",
+            "\"\u{00A0}\" == 0",
+        ],
+        &library,
+    );
+    assert_eq!(
+        values,
+        vec![
+            number(0.0),
+            Node::Value(Value::Bool(false)),
+            Node::Value(Value::Bool(false)),
+            number(2.0),
+            number(3.0),
+            number(4.0),
+            Node::Value(Value::Bool(true)),
+            Node::Value(Value::Bool(true)),
+        ]
+    );
+}
+
+#[test]
 fn arithmetic_collapses_non_finite_results_to_null() {
     let library = load_validated_library();
     let values = eval_expressions(

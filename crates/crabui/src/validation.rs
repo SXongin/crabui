@@ -452,7 +452,7 @@ fn ecma_parse_float_is_not_nan(text: &str) -> bool {
     digits > 0
 }
 
-fn is_ecma_whitespace(character: char) -> bool {
+pub(crate) fn is_ecma_whitespace(character: char) -> bool {
     matches!(
         character,
         '\u{0009}'

@@ -313,8 +313,7 @@ pub(super) fn number_to_string(value: f64) -> String {
 /// Returns `None` for strings that are not numeric literals; callers decide
 /// whether `None` becomes zero or fails equality.
 pub(super) fn parse_ecma_number(text: &str) -> Option<f64> {
-    let trimmed =
-        text.trim_matches(|character: char| character.is_whitespace() || character == '\u{FEFF}');
+    let trimmed = text.trim_matches(crate::validation::is_ecma_whitespace);
     if trimmed.is_empty() {
         return Some(0.0);
     }
