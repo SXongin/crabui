@@ -335,6 +335,21 @@ fn scan_number(slice: &str, token_start: usize, mut index: usize) -> (TokenKind,
     }
 }
 
+fn low_surrogate_at(slice: &str, index: usize) -> Option<u32> {
+    let bytes = slice.as_bytes();
+    if index + 6 > bytes.len() || bytes[index] != b'\\' || bytes[index + 1] != b'u' {
+        return None;
+    }
+    if !bytes[index + 2..index + 6]
+        .iter()
+        .all(u8::is_ascii_hexdigit)
+    {
+        return None;
+    }
+    let low = u32::from_str_radix(&slice[index + 2..index + 6], 16).ok()?;
+    (0xDC00..=0xDFFF).contains(&low).then_some(low)
+}
+
 fn scan_string(slice: &str, start: usize) -> (String, usize) {
     let bytes = slice.as_bytes();
     let quote = bytes[start];
@@ -362,7 +377,17 @@ fn scan_string(slice: &str, start: usize) -> (String, usize) {
                 {
                     let hex = &slice[index + 2..index + 6];
                     let code = u32::from_str_radix(hex, 16).unwrap_or(0);
-                    value.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if let Some(low) = low_surrogate_at(slice, index + 6) {
+                            let scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            value.push(char::from_u32(scalar).unwrap_or('\u{FFFD}'));
+                            index += 12;
+                            continue;
+                        }
+                        value.push('\u{FFFD}');
+                    } else {
+                        value.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
                     index += 6;
                     continue;
                 }
