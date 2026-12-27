@@ -15,7 +15,7 @@ use crate::value::{Object, Value};
 use super::RuntimeMode;
 use super::config::RuntimeConfig;
 use super::forms::{Analysis, FormEntry, ValidationIssue};
-use super::mutations::{MutationResolution, MutationRuntime};
+use super::mutations::{MutationResolution, MutationRuntime, MutationStart};
 use super::persisted::PersistedMessageState;
 use super::profile::FieldComponentProfile;
 use super::queries::{
@@ -52,6 +52,17 @@ struct SuspendedPlan {
     remaining: Vec<ActionStep>,
     request_id: RequestId,
     location: InstancePath,
+}
+
+/// Result of running an action plan through its remaining steps.
+///
+/// A plan either commits one revision, or aborts atomically before committing
+/// (for example when a step exceeds the evaluation limit). Callers decide how
+/// to surface an abort; resuming a mutation commits the resolved mutation as
+/// its own revision instead of restoring or orphaning the suspended plan.
+enum PlanRunOutcome {
+    Committed(RuntimeOutcome),
+    Aborted(RuntimeOutcome),
 }
 
 impl Session {
@@ -357,7 +368,6 @@ impl Session {
             let mut mutations = self.mutations.clone();
             match mutations.resolve(request_id, outcome) {
                 MutationResolution::Success => {
-                    let previous_revision = self.revision;
                     let resolved_mutations = mutations.clone();
                     // Any allowed re-render while the plan was suspended (for
                     // example resolving a pending query) may have changed form
@@ -368,7 +378,7 @@ impl Session {
                         Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile);
                     let form_index = analysis.nearest_form_for(&suspended.location);
                     let mut plan_budget = EvalBudget::new(&self.config.limits);
-                    let outcome = self.run_plan_steps(
+                    match self.run_plan_steps(
                         suspended.remaining,
                         &suspended.location,
                         &analysis,
@@ -379,35 +389,41 @@ impl Session {
                         self.next_request_id,
                         &mut plan_budget,
                         true,
-                    );
-                    if outcome.revision == previous_revision {
-                        let persisted = self.persisted.clone();
-                        let next_request_id = self.next_request_id;
-                        let queries = self.queries.clone();
-                        let seed = self.eval_seed(&persisted, &queries, &resolved_mutations);
-                        let mut commit_budget = EvalBudget::new(&self.config.limits);
-                        let program = parse_program(
-                            &self.library,
-                            &self.config,
-                            &self.source,
-                            &seed,
-                            &mut commit_budget,
-                        );
-                        let next_revision = self.revision.saturating_add(1);
-                        return self.commit_ready(
-                            program,
-                            queries,
-                            resolved_mutations,
-                            persisted,
-                            next_request_id,
-                            Vec::new(),
-                            Vec::new(),
-                            outcome.diagnostics,
-                            next_revision,
-                            &mut commit_budget,
-                        );
+                    ) {
+                        PlanRunOutcome::Committed(outcome) => return outcome,
+                        PlanRunOutcome::Aborted(aborted) => {
+                            // The remaining plan aborted without committing
+                            // (for example a step exceeded the evaluation
+                            // limit). Commit the resolved mutation success as
+                            // its own revision and leave the suspended plan
+                            // cleared, with no partial plan state or events.
+                            let persisted = self.persisted.clone();
+                            let next_request_id = self.next_request_id;
+                            let queries = self.queries.clone();
+                            let seed = self.eval_seed(&persisted, &queries, &resolved_mutations);
+                            let mut commit_budget = EvalBudget::new(&self.config.limits);
+                            let program = parse_program(
+                                &self.library,
+                                &self.config,
+                                &self.source,
+                                &seed,
+                                &mut commit_budget,
+                            );
+                            let next_revision = self.revision.saturating_add(1);
+                            return self.commit_ready(
+                                program,
+                                queries,
+                                resolved_mutations,
+                                persisted,
+                                next_request_id,
+                                Vec::new(),
+                                Vec::new(),
+                                aborted.diagnostics,
+                                next_revision,
+                                &mut commit_budget,
+                            );
+                        }
                     }
-                    return outcome;
                 }
                 MutationResolution::Failure => {
                     let persisted = self.persisted.clone();
@@ -825,7 +841,7 @@ impl Session {
         working: PersistedMessageState,
     ) -> RuntimeOutcome {
         let mut budget = EvalBudget::new(&self.config.limits);
-        self.run_plan_steps(
+        match self.run_plan_steps(
             plan.steps.clone(),
             location,
             analysis,
@@ -836,7 +852,9 @@ impl Session {
             self.next_request_id,
             &mut budget,
             false,
-        )
+        ) {
+            PlanRunOutcome::Committed(outcome) | PlanRunOutcome::Aborted(outcome) => outcome,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -852,7 +870,7 @@ impl Session {
         mut next_request_id: u64,
         budget: &mut EvalBudget,
         resuming: bool,
-    ) -> RuntimeOutcome {
+    ) -> PlanRunOutcome {
         let program = Arc::clone(&self.runtime_program);
         let form_path = form_index.map(|index| analysis.forms[index].instance_path.clone());
         let mut effects = Vec::new();
@@ -948,60 +966,84 @@ impl Session {
                                 budget,
                             )
                             .expect("mutation target checked above");
-                        diagnostics.extend(start.diagnostics);
-                        if start.limit_exceeded {
-                            return self.action_limit_abort(diagnostics, location);
-                        }
-                        if let Some(request_id) = start.request_id {
-                            effects.extend(start.effects);
-                            let seed =
-                                self.eval_seed(&working, &working_queries, &working_mutations);
-                            let program_snapshot = parse_program(
-                                &self.library,
-                                &self.config,
-                                &self.source,
-                                &seed,
-                                budget,
-                            );
-                            let next_revision = self.revision.saturating_add(1);
-                            let (outcome, limit_aborted) = self.commit_ready_checked(
-                                program_snapshot,
-                                working_queries,
-                                working_mutations,
-                                working,
-                                next_request_id,
-                                effects,
-                                events,
-                                diagnostics,
-                                next_revision,
-                                true,
-                                budget,
-                            );
-                            if !limit_aborted {
-                                self.suspended = Some(SuspendedPlan {
-                                    remaining: steps[index + 1..].to_vec(),
-                                    request_id,
-                                    location: location.clone(),
-                                });
+                        match start {
+                            MutationStart::LimitExceeded {
+                                diagnostics: start_diagnostics,
+                            } => {
+                                diagnostics.extend(start_diagnostics);
+                                return self.action_limit_abort(diagnostics, location);
                             }
-                            return outcome;
+                            MutationStart::Started {
+                                effects: start_effects,
+                                diagnostics: start_diagnostics,
+                                request_id,
+                            } => {
+                                diagnostics.extend(start_diagnostics);
+                                effects.extend(start_effects);
+                                let seed =
+                                    self.eval_seed(&working, &working_queries, &working_mutations);
+                                let program_snapshot = parse_program(
+                                    &self.library,
+                                    &self.config,
+                                    &self.source,
+                                    &seed,
+                                    budget,
+                                );
+                                let next_revision = self.revision.saturating_add(1);
+                                let (outcome, limit_aborted) = self.commit_ready_checked(
+                                    program_snapshot,
+                                    working_queries,
+                                    working_mutations,
+                                    working,
+                                    next_request_id,
+                                    effects,
+                                    events,
+                                    diagnostics,
+                                    next_revision,
+                                    true,
+                                    budget,
+                                );
+                                if !limit_aborted {
+                                    self.suspended = Some(SuspendedPlan {
+                                        remaining: steps[index + 1..].to_vec(),
+                                        request_id,
+                                        location: location.clone(),
+                                    });
+                                }
+                                return PlanRunOutcome::Committed(outcome);
+                            }
+                            MutationStart::Failed {
+                                diagnostics: start_diagnostics,
+                            } => {
+                                // A missing tool or other pre-dispatch failure
+                                // stops the plan immediately: no request id is
+                                // pending, no later step runs, and the failure
+                                // is committed as its own revision.
+                                diagnostics.extend(start_diagnostics);
+                                let seed =
+                                    self.eval_seed(&working, &working_queries, &working_mutations);
+                                let program_snapshot = parse_program(
+                                    &self.library,
+                                    &self.config,
+                                    &self.source,
+                                    &seed,
+                                    budget,
+                                );
+                                let next_revision = self.revision.saturating_add(1);
+                                return PlanRunOutcome::Committed(self.commit_ready(
+                                    program_snapshot,
+                                    working_queries,
+                                    working_mutations,
+                                    working,
+                                    next_request_id,
+                                    effects,
+                                    events,
+                                    diagnostics,
+                                    next_revision,
+                                    budget,
+                                ));
+                            }
                         }
-                        let seed = self.eval_seed(&working, &working_queries, &working_mutations);
-                        let program_snapshot =
-                            parse_program(&self.library, &self.config, &self.source, &seed, budget);
-                        let next_revision = self.revision.saturating_add(1);
-                        return self.commit_ready(
-                            program_snapshot,
-                            working_queries,
-                            working_mutations,
-                            working,
-                            next_request_id,
-                            effects,
-                            events,
-                            diagnostics,
-                            next_revision,
-                            budget,
-                        );
                     }
                     diagnostics.push(
                         Diagnostic::new(
@@ -1015,7 +1057,7 @@ impl Session {
                     let program_snapshot =
                         parse_program(&self.library, &self.config, &self.source, &seed, budget);
                     let next_revision = self.revision.saturating_add(1);
-                    return self.commit_ready(
+                    return PlanRunOutcome::Committed(self.commit_ready(
                         program_snapshot,
                         working_queries,
                         working_mutations,
@@ -1026,7 +1068,7 @@ impl Session {
                         diagnostics,
                         next_revision,
                         budget,
-                    );
+                    ));
                 }
                 ActionStep::ContinueConversation { message, context } => {
                     let (form_name, form_state) = match self.event_context(
@@ -1047,7 +1089,9 @@ impl Session {
                             self.queries.absorb_serial_high_watermark(
                                 working_queries.serial_high_watermark(),
                             );
-                            return self.commit_query_limit_abort(event_diagnostics, next_revision);
+                            return PlanRunOutcome::Committed(
+                                self.commit_query_limit_abort(event_diagnostics, next_revision),
+                            );
                         }
                     };
                     events.push(HostEvent::new(
@@ -1078,7 +1122,9 @@ impl Session {
                             self.queries.absorb_serial_high_watermark(
                                 working_queries.serial_high_watermark(),
                             );
-                            return self.commit_query_limit_abort(event_diagnostics, next_revision);
+                            return PlanRunOutcome::Committed(
+                                self.commit_query_limit_abort(event_diagnostics, next_revision),
+                            );
                         }
                     };
                     events.push(HostEvent::new(
@@ -1106,7 +1152,9 @@ impl Session {
                             self.queries.absorb_serial_high_watermark(
                                 working_queries.serial_high_watermark(),
                             );
-                            return self.commit_query_limit_abort(event_diagnostics, next_revision);
+                            return PlanRunOutcome::Committed(
+                                self.commit_query_limit_abort(event_diagnostics, next_revision),
+                            );
                         }
                     };
                     events.push(HostEvent::new(
@@ -1123,7 +1171,7 @@ impl Session {
         let seed = self.eval_seed(&working, &working_queries, &working_mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed, budget);
         let next_revision = self.revision.saturating_add(1);
-        self.commit_ready(
+        PlanRunOutcome::Committed(self.commit_ready(
             program,
             working_queries,
             working_mutations,
@@ -1134,14 +1182,14 @@ impl Session {
             diagnostics,
             next_revision,
             budget,
-        )
+        ))
     }
 
     fn action_limit_abort(
         &self,
         diagnostics: Vec<Diagnostic>,
         component_path: &InstancePath,
-    ) -> RuntimeOutcome {
+    ) -> PlanRunOutcome {
         let diagnostics = if diagnostics.is_empty() {
             vec![
                 Diagnostic::new(
@@ -1154,13 +1202,13 @@ impl Session {
         } else {
             diagnostics
         };
-        RuntimeOutcome {
+        PlanRunOutcome::Aborted(RuntimeOutcome {
             effects: Vec::new(),
             events: Vec::new(),
             diagnostics,
             mode: self.mode,
             revision: self.revision,
-        }
+        })
     }
 
     /// Current immutable snapshot.

@@ -242,11 +242,22 @@ pub(crate) enum MutationResolution {
 }
 
 /// Outcome of starting one mutation run.
-pub(crate) struct MutationStart {
-    pub(crate) effects: Vec<HostEffect>,
-    pub(crate) diagnostics: Vec<Diagnostic>,
-    pub(crate) request_id: Option<RequestId>,
-    pub(crate) limit_exceeded: bool,
+///
+/// The three outcomes are exhaustive so callers cannot mistake a failed or
+/// limit-aborted start for a run that produced a pending request id and fall
+/// through to later plan steps.
+pub(crate) enum MutationStart {
+    /// The mutation entered `Loading` and emitted one host tool call.
+    Started {
+        effects: Vec<HostEffect>,
+        diagnostics: Vec<Diagnostic>,
+        request_id: RequestId,
+    },
+    /// The mutation failed before dispatch (for example, a missing catalog
+    /// tool or invalid arguments) and left no pending request.
+    Failed { diagnostics: Vec<Diagnostic> },
+    /// Mutation tool or argument evaluation exceeded the step budget.
+    LimitExceeded { diagnostics: Vec<Diagnostic> },
 }
 
 impl MutationStart {
@@ -255,30 +266,19 @@ impl MutationStart {
         diagnostics: Vec<Diagnostic>,
         request_id: RequestId,
     ) -> Self {
-        Self {
+        Self::Started {
             effects,
             diagnostics,
-            request_id: Some(request_id),
-            limit_exceeded: false,
+            request_id,
         }
     }
 
     fn failed(diagnostics: Vec<Diagnostic>) -> Self {
-        Self {
-            effects: Vec::new(),
-            diagnostics,
-            request_id: None,
-            limit_exceeded: false,
-        }
+        Self::Failed { diagnostics }
     }
 
     fn limit_exceeded(diagnostics: Vec<Diagnostic>) -> Self {
-        Self {
-            effects: Vec::new(),
-            diagnostics,
-            request_id: None,
-            limit_exceeded: true,
-        }
+        Self::LimitExceeded { diagnostics }
     }
 }
 

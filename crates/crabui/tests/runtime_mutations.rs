@@ -473,6 +473,84 @@ newTicket = Mutation("createTicket", {title: $title})
 }
 
 #[test]
+fn missing_mutation_tool_without_prior_step_stops_before_later_event_and_recovers() {
+    let runtime = runtime_with_tools(&["Search", "CreateTicket", "listTickets"]);
+    let source = r#"$title = "Bug"
+root = Stack([create, statusText])
+create = Button("Create", Action([@Run(newTicket), @ToAssistant("after")]))
+statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : newTicket.error.code))
+newTicket = Mutation("createTicket", {title: $title})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert!(open.effects.is_empty());
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:clear"))
+    );
+
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.mode, RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 1);
+    assert!(
+        tool_calls(&outcome).is_empty(),
+        "missing tool emits no ToolCall"
+    );
+    assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
+    assert!(
+        outcome.events.is_empty(),
+        "later @ToAssistant step must not run: {:?}",
+        outcome.events
+    );
+    assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+    let diagnostic = &outcome.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Mutation);
+    assert_eq!(diagnostic.code(), "tool-not-found");
+    assert_eq!(diagnostic.statement_id(), Some("newTicket"));
+    assert_eq!(diagnostic.tool_name(), Some("createTicket"));
+    assert!(diagnostic.hint().is_some(), "catalog hint is preserved");
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert_eq!(status.tool(), Some("createTicket"));
+    assert_eq!(status.data(), &Value::Null);
+    assert_eq!(
+        status.error().expect("structured error").code(),
+        "tool-not-found"
+    );
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:tool-not-found"))
+    );
+    assert!(session.snapshot().diagnostics().contains(diagnostic));
+
+    // No suspended plan was left behind: the failed action can run again and
+    // the session remains fully usable.
+    let repeated = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(repeated.revision, 2);
+    assert!(tool_calls(&repeated).is_empty());
+    assert!(repeated.events.is_empty());
+    assert_eq!(repeated.diagnostics.len(), 1);
+
+    let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(
+        recovered.revision, 3,
+        "replace_source must not be rejected by a stale suspended plan: {:?}",
+        recovered.diagnostics
+    );
+    assert_eq!(
+        text_at(&session, "root.children[0]"),
+        Some(string("recovered"))
+    );
+}
+
+#[test]
 fn suspended_plan_rejects_interactions_and_source_changes_but_accepts_resolve_tool() {
     let runtime = runtime_with_tools(&["createTicket"]);
     let source = r#"$note = "before"
@@ -929,6 +1007,138 @@ fn limit_abort_while_resuming_commits_success_and_clears_suspended_plan() {
         repeated.diagnostics[0].source(),
         crabui::DiagnosticSource::Runtime
     );
+    assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
+
+    let recovered = session.replace_source(
+        "root = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Run(save)]))\nstatusText = Text(save.status)\nsave = Mutation(\"save\", {})\n",
+    );
+    assert_eq!(
+        recovered.revision, 3,
+        "replace_source must not be rejected by a stale suspended plan: {:?}",
+        recovered.diagnostics
+    );
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Success,
+        "committed success must survive source recovery"
+    );
+
+    let retriggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(retriggered.revision, 4);
+    let retry_calls = tool_calls(&retriggered);
+    assert_eq!(retry_calls.len(), 1);
+    assert_ne!(retry_calls[0].request_id(), request_id);
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Loading,
+        "the recovered session can start a fresh mutation"
+    );
+}
+
+#[test]
+fn event_context_limit_abort_while_resuming_commits_success_without_partial_event() {
+    let expensive = format!(
+        "@Count(@Filter([{}], \"\", \"==\", \"X\"))",
+        vec!["@Upper(\"x\")"; 60].join(", ")
+    );
+    let source = format!(
+        "$flag = false\nroot = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Run(save), @Set($flag, true), @ToAssistant(\"after\")]))\nstatusText = Text(save.status + \":\" + ($flag ? {expensive} : \"cheap\"))\nsave = Mutation(\"save\", {{}})\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save"]);
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", |args: &[Value]| match args {
+        [Value::String(text)] => Ok(string(&text.to_uppercase())),
+        _ => Err(CustomFunctionError::new("Upper expects one string")),
+    });
+    config.custom_functions = functions;
+    config.limits = Limits::default().with_max_eval_steps(120);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    let request_id = tool_calls(&triggered)[0].request_id();
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("loading:cheap"))
+    );
+
+    let result = Value::Object(object(vec![("id", number(9.0))]));
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(result.clone()),
+    });
+    assert_eq!(resolved.mode, RuntimeMode::Ready);
+    assert_eq!(
+        resolved.revision, 2,
+        "event/render limit abort must still commit the success resolution"
+    );
+    assert!(resolved.effects.is_empty(), "{:?}", resolved.effects);
+    assert!(
+        resolved.events.is_empty(),
+        "the @ToAssistant event must not be emitted: {:?}",
+        resolved.events
+    );
+    assert!(
+        resolved
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        resolved.diagnostics
+    );
+    let status = session.snapshot().mutation_status("save").expect("status");
+    assert_eq!(status.status(), MutationState::Success);
+    assert_eq!(status.data(), &result);
+    assert_eq!(status.error(), None);
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false)),
+        "aborted resumed @Set must not apply partial state"
+    );
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("success:cheap"))
+    );
+
+    let before = session.snapshot().clone();
+    let repeated = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(repeated.revision, 2);
+    assert!(repeated.effects.is_empty());
+    assert!(repeated.events.is_empty());
+    assert_eq!(repeated.diagnostics.len(), 1);
     assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
     assert_eq!(session.snapshot(), &before);
 }
