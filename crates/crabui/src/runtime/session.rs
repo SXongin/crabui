@@ -809,7 +809,6 @@ impl Session {
             revision: self.revision,
         }
     }
-
 }
 
 fn empty_snapshot(mode: RuntimeMode, revision: u64) -> RuntimeSnapshot {
@@ -854,10 +853,7 @@ fn commit_snapshot(
                 &config.limits,
             )
             .value;
-        let data = state
-            .latest()
-            .cloned()
-            .unwrap_or_else(|| defaults.clone());
+        let data = state.latest().cloned().unwrap_or_else(|| defaults.clone());
         query_statuses.push(QueryStatus::new(
             state.definition().name().to_owned(),
             state.tool_name().map(str::to_owned),

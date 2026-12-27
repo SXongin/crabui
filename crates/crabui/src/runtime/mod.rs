@@ -22,10 +22,10 @@ pub use crate::effects::Command;
 pub use config::{ConfigError, RuntimeConfig};
 pub use forms::{FormFieldSpec, FormSpec, ValidationIssue};
 pub use persisted::PersistedMessageState;
-pub use queries::QueryStatus;
 pub use profile::{
     FieldComponentProfile, FormComponentProfile, RuntimeProfile, TriggerActionProfile,
 };
+pub use queries::QueryStatus;
 pub use session::Session;
 pub use snapshot::{FieldValue, RuntimeOutcome, RuntimeSnapshot};
 

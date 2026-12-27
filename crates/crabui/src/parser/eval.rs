@@ -194,7 +194,15 @@ impl RuntimeProgram {
         functions: &CustomFunctions,
         limits: &Limits,
     ) -> ExprEvaluation {
-        self.evaluate_query_expr(query.tool.as_ref(), query, seed, library, functions, limits, "/0")
+        self.evaluate_query_expr(
+            query.tool.as_ref(),
+            query,
+            seed,
+            library,
+            functions,
+            limits,
+            "/0",
+        )
     }
 
     /// Evaluates a query statement's argument expression against `seed`.
@@ -206,7 +214,15 @@ impl RuntimeProgram {
         functions: &CustomFunctions,
         limits: &Limits,
     ) -> ExprEvaluation {
-        self.evaluate_query_expr(query.args.as_ref(), query, seed, library, functions, limits, "/1")
+        self.evaluate_query_expr(
+            query.args.as_ref(),
+            query,
+            seed,
+            library,
+            functions,
+            limits,
+            "/1",
+        )
     }
 
     /// Evaluates a query statement's defaults expression against `seed`.
@@ -250,6 +266,7 @@ impl RuntimeProgram {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_query_expr(
         &self,
         expr: Option<&Expr>,
@@ -3060,11 +3077,23 @@ fn expr_equivalent(left: &Expr, right: &Expr) -> bool {
         }
         (Expr::Object(left), Expr::Object(right)) => {
             left.len() == right.len()
-                && left.iter().zip(right.iter()).all(|((lk, lv), (rk, rv))| {
-                    lk == rk && expr_equivalent(lv, rv)
-                })
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|((lk, lv), (rk, rv))| lk == rk && expr_equivalent(lv, rv))
         }
-        (Expr::Call { target: lt, args: la, .. }, Expr::Call { target: rt, args: ra, .. }) => {
+        (
+            Expr::Call {
+                target: lt,
+                args: la,
+                ..
+            },
+            Expr::Call {
+                target: rt,
+                args: ra,
+                ..
+            },
+        ) => {
             lt == rt
                 && la.len() == ra.len()
                 && la
@@ -3072,9 +3101,7 @@ fn expr_equivalent(left: &Expr, right: &Expr) -> bool {
                     .zip(ra.iter())
                     .all(|(left, right)| expr_equivalent(left, right))
         }
-        (Expr::Reference { name: left, .. }, Expr::Reference { name: right, .. }) => {
-            left == right
-        }
+        (Expr::Reference { name: left, .. }, Expr::Reference { name: right, .. }) => left == right,
         (
             Expr::Binding {
                 name: left_name,
@@ -3111,9 +3138,7 @@ fn expr_equivalent(left: &Expr, right: &Expr) -> bool {
                 then_branch: rt,
                 else_branch: re,
             },
-        ) => {
-            expr_equivalent(lc, rc) && expr_equivalent(lt, rt) && expr_equivalent(le, re)
-        }
+        ) => expr_equivalent(lc, rc) && expr_equivalent(lt, rt) && expr_equivalent(le, re),
         (
             Expr::Member {
                 object: lo,

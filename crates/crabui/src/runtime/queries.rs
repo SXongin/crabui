@@ -336,11 +336,7 @@ impl QueryRuntime {
 
     /// Resolves a live query request, silently classifying superseded or
     /// unknown request ids.
-    pub(crate) fn resolve(
-        &mut self,
-        request_id: RequestId,
-        outcome: ToolOutcome,
-    ) -> Resolution {
+    pub(crate) fn resolve(&mut self, request_id: RequestId, outcome: ToolOutcome) -> Resolution {
         if self.stale.contains(&request_id) {
             return Resolution::Stale;
         }
@@ -444,7 +440,11 @@ impl QueryRuntime {
             )
         } else if let Some(tool) = tool_name.as_deref() {
             if !config.tools.contains(tool) {
-                Some(tool_not_found_diagnostic(definition.name(), tool, &config.tools))
+                Some(tool_not_found_diagnostic(
+                    definition.name(),
+                    tool,
+                    &config.tools,
+                ))
             } else if arguments.is_none() {
                 Some(
                     Diagnostic::new(
