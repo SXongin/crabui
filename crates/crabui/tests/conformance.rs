@@ -10,6 +10,8 @@ use common::{
     compare_expected_result, discover_area_fixture_ids, discover_fixture_ids, discover_fixtures,
     load_validated_library, load_xfail_manifest, strict_xfail_accounting,
 };
+use std::collections::VecDeque;
+
 use crabui::diagnostics::codes;
 use crabui::parser::{
     ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot, StreamParser,
@@ -18,8 +20,12 @@ use crabui::parser::{
 use crabui::serialize::serialize;
 use crabui::validation::validate_value;
 use crabui::value::Value as OpenValue;
-use crabui::{DiagnosticSource, Limits, ValidatedLibrary};
-use serde_json::{Value, json};
+use crabui::{
+    Command, DiagnosticSource, HostEffect, HostEvent, HostEventKind, Limits, PersistedMessageState,
+    Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, Session, ToolCatalog, ToolOutcome,
+    ValidatedLibrary,
+};
+use serde_json::{Map, Value, json};
 
 fn expected_base() -> Value {
     json!({
@@ -841,6 +847,589 @@ fn streaming_mismatches(
     mismatches
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InteractionStep {
+    Click(String),
+    Type { id: String, text: String },
+    Tool { name: String, result: OpenValue },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedToolCall {
+    tool: String,
+    args: crabui::Object,
+}
+
+fn parse_interaction_fixture(case: &FixtureCase, fixture: &Value) -> (Vec<InteractionStep>, Value) {
+    let object = fixture.as_object().unwrap_or_else(|| {
+        panic!(
+            "fixture {}/interactions.json must be a JSON object",
+            case.id()
+        )
+    });
+    let entries = object
+        .get("interactions")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture {}/interactions.json must contain an interactions array",
+                case.id()
+            )
+        });
+    let expected = object.get("expected").cloned().unwrap_or_else(|| {
+        panic!(
+            "fixture {}/interactions.json is missing expected",
+            case.id()
+        )
+    });
+    let mut steps = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let step_object = entry.as_object().unwrap_or_else(|| {
+            panic!(
+                "fixture {}/interactions.json interaction {index} must be an object",
+                case.id()
+            )
+        });
+        let step = if step_object.contains_key("click") {
+            assert_eq!(
+                step_object.len(),
+                1,
+                "fixture {}/interactions.json click {index} must have only click",
+                case.id()
+            );
+            let id = step_object["click"].as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/interactions.json click {index} must be a string",
+                    case.id()
+                )
+            });
+            InteractionStep::Click(id.to_owned())
+        } else if step_object.contains_key("type") {
+            assert_eq!(
+                step_object.len(),
+                1,
+                "fixture {}/interactions.json type {index} must have only type",
+                case.id()
+            );
+            let pair = step_object["type"].as_array().unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/interactions.json type {index} must be an array",
+                    case.id()
+                )
+            });
+            assert_eq!(
+                pair.len(),
+                2,
+                "fixture {}/interactions.json type {index} must have id and text",
+                case.id()
+            );
+            let id = pair[0].as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/interactions.json type {index} id must be a string",
+                    case.id()
+                )
+            });
+            let text = pair[1].as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/interactions.json type {index} text must be a string",
+                    case.id()
+                )
+            });
+            InteractionStep::Type {
+                id: id.to_owned(),
+                text: text.to_owned(),
+            }
+        } else if step_object.contains_key("tool") {
+            assert_eq!(
+                step_object.len(),
+                2,
+                "fixture {}/interactions.json tool {index} must have tool and result",
+                case.id()
+            );
+            let name = step_object["tool"].as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/interactions.json tool {index} name must be a string",
+                    case.id()
+                )
+            });
+            let result = step_object.get("result").unwrap_or_else(|| {
+                panic!(
+                    "fixture {}/interactions.json tool {index} is missing result",
+                    case.id()
+                )
+            });
+            let result = OpenValue::try_from(result.clone()).unwrap_or_else(|error| {
+                panic!(
+                    "fixture {}/interactions.json tool {index} result is not an OpenUI value: {error}",
+                    case.id()
+                )
+            });
+            InteractionStep::Tool {
+                name: name.to_owned(),
+                result,
+            }
+        } else {
+            panic!(
+                "fixture {}/interactions.json interaction {index} has no click, type, or tool",
+                case.id()
+            );
+        };
+        steps.push(step);
+    }
+    (steps, expected)
+}
+
+fn interaction_target_ids(steps: &[InteractionStep]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for step in steps {
+        let id = match step {
+            InteractionStep::Click(id) => id,
+            InteractionStep::Type { id, .. } => id,
+            InteractionStep::Tool { .. } => continue,
+        };
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
+}
+
+fn collect_marker_paths(
+    node: &Node,
+    markers: &BTreeMap<String, String>,
+    found: &mut BTreeMap<String, crabui::InstancePath>,
+) {
+    match node {
+        Node::Component(component) => {
+            if component.component() == "Text" {
+                if let Some(Node::Value(OpenValue::String(text))) = component.prop("text") {
+                    if let Some(id) = markers.get(text) {
+                        found.insert(id.clone(), component.path().clone());
+                    }
+                }
+            }
+            for prop in component.props() {
+                collect_marker_paths(prop.value(), markers, found);
+            }
+        }
+        Node::Array(items) => {
+            for item in items {
+                collect_marker_paths(item, markers, found);
+            }
+        }
+        Node::Object(entries) => {
+            for (_, value) in entries {
+                collect_marker_paths(value, markers, found);
+            }
+        }
+        Node::Action(action) => {
+            for call in action.calls() {
+                for argument in call.args() {
+                    collect_marker_paths(argument, markers, found);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn interaction_target_paths(
+    case: &FixtureCase,
+    source: &str,
+    ids: &[String],
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+) -> BTreeMap<String, crabui::InstancePath> {
+    if ids.is_empty() {
+        return BTreeMap::new();
+    }
+    let parsed = parse_with_functions(source, library, functions);
+    let mut replacements = Vec::new();
+    let mut markers = BTreeMap::new();
+    for (index, id) in ids.iter().enumerate() {
+        let statement = parsed
+            .statements()
+            .iter()
+            .find(|statement| {
+                statement.name() == id && statement.kind() == crabui::StatementKind::Value
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "fixture {} interaction target {id:?} is not a value statement",
+                    case.id()
+                )
+            });
+        let span = statement.span();
+        let marker = format!("__crabui_interaction_target_{index}__");
+        markers.insert(marker.clone(), id.clone());
+        let original = &source[span.start()..span.end()];
+        let trailing = if original.ends_with("\r\n") {
+            "\r\n"
+        } else if original.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        replacements.push((
+            span.start(),
+            span.end(),
+            format!("{id} = Text(\"{marker}\"){trailing}"),
+        ));
+    }
+    replacements.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+    let mut marked = source.to_owned();
+    for (start, end, replacement) in replacements {
+        marked.replace_range(start..end, &replacement);
+    }
+    let marked_snapshot = parse_with_functions(&marked, library, functions);
+    let mut found = BTreeMap::new();
+    if let Some(root) = marked_snapshot.evaluated_tree().root() {
+        collect_marker_paths(root, &markers, &mut found);
+    }
+    for id in ids {
+        assert!(
+            found.contains_key(id),
+            "fixture {} interaction target {id:?} did not resolve to an instance path",
+            case.id()
+        );
+    }
+    found
+}
+
+fn project_host_event(event: &HostEvent) -> Value {
+    let mut object = Map::new();
+    match event.kind() {
+        HostEventKind::ContinueConversation { message, context } => {
+            object.insert(
+                "type".to_owned(),
+                Value::String("continue_conversation".to_owned()),
+            );
+            object.insert(
+                "humanFriendlyMessage".to_owned(),
+                Value::String(message.clone()),
+            );
+            if let Some(context) = context {
+                let mut params = Map::new();
+                params.insert("context".to_owned(), context.to_json());
+                object.insert("params".to_owned(), Value::Object(params));
+            }
+        }
+        HostEventKind::OpenUrl { url } => {
+            object.insert("type".to_owned(), Value::String("open_url".to_owned()));
+            object.insert(
+                "humanFriendlyMessage".to_owned(),
+                Value::String(String::new()),
+            );
+            object.insert("params".to_owned(), json!({ "url": url }));
+        }
+        HostEventKind::CustomAction { name, params } => {
+            object.insert("type".to_owned(), Value::String(name.clone()));
+            object.insert(
+                "humanFriendlyMessage".to_owned(),
+                Value::String(String::new()),
+            );
+            object.insert("params".to_owned(), Value::Object(params.to_json()));
+        }
+    }
+    match event.form_name() {
+        Some(name) => {
+            object.insert("formName".to_owned(), Value::String(name.to_owned()));
+            let mut wrapped = Map::new();
+            wrapped.insert(name.to_owned(), Value::Object(event.form_state().to_json()));
+            object.insert("formState".to_owned(), Value::Object(wrapped));
+        }
+        None => {
+            object.insert(
+                "formState".to_owned(),
+                Value::Object(event.form_state().to_json()),
+            );
+        }
+    }
+    Value::Object(object)
+}
+
+fn compare_interaction_events(
+    expected: &Value,
+    actual: &[HostEvent],
+    mismatches: &mut Vec<String>,
+) {
+    let Some(expected_entries) = expected.as_array() else {
+        mismatches.push(format!("expected events must be an array, got {expected}"));
+        return;
+    };
+    if expected_entries.len() != actual.len() {
+        mismatches.push(format!(
+            "events: expected {} entries, got {}",
+            expected_entries.len(),
+            actual.len()
+        ));
+    }
+    for (index, (want, got)) in expected_entries.iter().zip(actual.iter()).enumerate() {
+        let Some(want_object) = want.as_object() else {
+            mismatches.push(format!("events[{index}]: expected entry must be an object"));
+            continue;
+        };
+        let got_json = project_host_event(got);
+        for (key, want_value) in want_object {
+            if key == "formName" && want_value.is_null() {
+                let absent_or_null = match got_json.get("formName") {
+                    None | Some(Value::Null) => true,
+                    Some(_) => false,
+                };
+                if !absent_or_null {
+                    mismatches.push(format!(
+                        "events[{index}].formName: expected null (absent or null), got {}",
+                        got_json.get("formName").cloned().unwrap_or(Value::Null)
+                    ));
+                }
+                continue;
+            }
+            match got_json.get(key) {
+                Some(got_value) if got_value == want_value => {}
+                Some(got_value) => mismatches.push(format!(
+                    "events[{index}].{key}: expected {want_value}, got {got_value}"
+                )),
+                None => mismatches.push(format!(
+                    "events[{index}].{key}: expected {want_value}, got <missing>"
+                )),
+            }
+        }
+    }
+}
+
+fn compare_interaction_state(
+    expected: &Value,
+    snapshot_state: &crabui::Object,
+    mismatches: &mut Vec<String>,
+) {
+    let Some(want_object) = expected.as_object() else {
+        mismatches.push(format!("expected state must be an object, got {expected}"));
+        return;
+    };
+    for (key, want_value) in want_object {
+        let got = snapshot_state.get(key).map(OpenValue::to_json);
+        match got {
+            Some(got_value) if &got_value == want_value => {}
+            Some(got_value) => mismatches.push(format!(
+                "state.{key}: expected {want_value}, got {got_value}"
+            )),
+            None => mismatches.push(format!("state.{key}: expected {want_value}, got <missing>")),
+        }
+    }
+}
+
+fn compare_interaction_tool_calls(
+    expected: &Value,
+    actual: &[RecordedToolCall],
+    mismatches: &mut Vec<String>,
+) {
+    let Some(want_entries) = expected.as_array() else {
+        mismatches.push(format!(
+            "expected toolCalls must be an array, got {expected}"
+        ));
+        return;
+    };
+    if want_entries.len() != actual.len() {
+        mismatches.push(format!(
+            "toolCalls: expected {} entries, got {}",
+            want_entries.len(),
+            actual.len()
+        ));
+    }
+    for (index, (want, got)) in want_entries.iter().zip(actual.iter()).enumerate() {
+        let got_json = json!({
+            "tool": got.tool,
+            "args": Value::Object(got.args.to_json()),
+        });
+        if want != &got_json {
+            mismatches.push(format!(
+                "toolCalls[{index}]: expected {want}, got {got_json}"
+            ));
+        }
+    }
+}
+
+fn record_tool_call(tool_calls: &mut Vec<RecordedToolCall>, call: RecordedToolCall) {
+    if tool_calls.last() != Some(&call) {
+        tool_calls.push(call);
+    }
+}
+
+fn resolve_host_effects(
+    session: &mut Session,
+    effects: impl IntoIterator<Item = HostEffect>,
+    events: &mut Vec<HostEvent>,
+    scripted: &BTreeMap<String, OpenValue>,
+    tool_calls: &mut Vec<RecordedToolCall>,
+    mismatches: &mut Vec<String>,
+) {
+    let mut queue: VecDeque<HostEffect> = effects.into_iter().collect();
+    let mut guard = 0usize;
+    while let Some(effect) = queue.pop_front() {
+        let HostEffect::ToolCall(request) = effect else {
+            continue;
+        };
+        let call = RecordedToolCall {
+            tool: request.tool().to_owned(),
+            args: request.arguments().clone(),
+        };
+        record_tool_call(tool_calls, call);
+        let Some(result) = scripted.get(request.tool()) else {
+            mismatches.push(format!(
+                "tool call {:?} has no scripted tool interaction result",
+                request.tool()
+            ));
+            break;
+        };
+        let resolved = session.dispatch(Command::ResolveTool {
+            request_id: request.request_id(),
+            outcome: ToolOutcome::Success(result.clone()),
+        });
+        if resolved.mode != RuntimeMode::Ready {
+            mismatches.push(format!(
+                "resolving tool call {:?} left Ready mode: {:?}",
+                request.tool(),
+                resolved.mode
+            ));
+        }
+        events.extend(resolved.events);
+        queue.extend(resolved.effects);
+        guard += 1;
+        if guard > 1_024 {
+            mismatches.push("scripted host loop did not settle".to_owned());
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_interaction_fixture(
+    case: &FixtureCase,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+) -> Option<ConformanceOutcome> {
+    let fixture = case.interactions()?;
+    let (steps, expected) = parse_interaction_fixture(case, &fixture);
+    let expected_object = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("fixture {} expected must be an object", case.id()));
+    let expected_events = expected_object
+        .get("events")
+        .unwrap_or_else(|| panic!("fixture {} expected is missing events", case.id()));
+    let expected_state = expected_object.get("state");
+    let expected_tool_calls = expected_object.get("toolCalls");
+
+    let input = case.input().unwrap_or_else(|| {
+        panic!(
+            "interaction fixture {} is missing input.oui or chunks.json",
+            case.id()
+        )
+    });
+    let FixtureInput::Input(source) = input else {
+        panic!("interaction fixture {} must use input.oui", case.id());
+    };
+
+    let target_ids = interaction_target_ids(&steps);
+    let targets = interaction_target_paths(case, &source, &target_ids, library, functions);
+
+    let mut catalog = ToolCatalog::new();
+    for step in &steps {
+        if let InteractionStep::Tool { name, .. } = step {
+            catalog.insert(name.clone());
+        }
+    }
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = catalog;
+    config.custom_functions = functions.clone();
+    let runtime = Runtime::new(library.clone(), config).expect("valid interaction runtime");
+
+    let mut scripted = BTreeMap::new();
+    let mut step_index = 0usize;
+    while let Some(InteractionStep::Tool { name, result }) = steps.get(step_index) {
+        scripted.insert(name.clone(), result.clone());
+        step_index += 1;
+    }
+
+    let mut mismatches = Vec::new();
+    let mut events = Vec::new();
+    let mut tool_calls = Vec::new();
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    events.extend(open.events);
+    resolve_host_effects(
+        &mut session,
+        open.effects,
+        &mut events,
+        &scripted,
+        &mut tool_calls,
+        &mut mismatches,
+    );
+
+    for (offset, step) in steps[step_index..].iter().enumerate() {
+        let step_number = step_index + offset;
+        match step {
+            InteractionStep::Tool { name, result } => {
+                scripted.insert(name.clone(), result.clone());
+            }
+            InteractionStep::Click(id) => {
+                let path = targets
+                    .get(id)
+                    .unwrap_or_else(|| panic!("fixture {} missing target {id:?}", case.id()));
+                let outcome = session.dispatch(Command::TriggerAction {
+                    component: path.clone(),
+                });
+                events.extend(outcome.events);
+                resolve_host_effects(
+                    &mut session,
+                    outcome.effects,
+                    &mut events,
+                    &scripted,
+                    &mut tool_calls,
+                    &mut mismatches,
+                );
+            }
+            InteractionStep::Type { id, text } => {
+                let path = targets
+                    .get(id)
+                    .unwrap_or_else(|| panic!("fixture {} missing target {id:?}", case.id()));
+                let outcome = session.dispatch(Command::FieldChange {
+                    target: path.clone(),
+                    value: OpenValue::String(text.clone()),
+                });
+                events.extend(outcome.events);
+                resolve_host_effects(
+                    &mut session,
+                    outcome.effects,
+                    &mut events,
+                    &scripted,
+                    &mut tool_calls,
+                    &mut mismatches,
+                );
+            }
+        }
+        if session.snapshot().mode() != RuntimeMode::Ready {
+            mismatches.push(format!(
+                "interaction step {step_number} left Ready mode: {:?}",
+                session.snapshot().mode()
+            ));
+        }
+    }
+
+    compare_interaction_events(expected_events, &events, &mut mismatches);
+    if let Some(state) = expected_state {
+        compare_interaction_state(state, session.snapshot().state(), &mut mismatches);
+    }
+    if let Some(tool_calls_expected) = expected_tool_calls {
+        compare_interaction_tool_calls(tool_calls_expected, &tool_calls, &mut mismatches);
+    }
+
+    Some(if mismatches.is_empty() {
+        ConformanceOutcome::Pass
+    } else {
+        ConformanceOutcome::Fail(mismatches)
+    })
+}
+
 fn run_fixture(
     case: &FixtureCase,
     library: &ValidatedLibrary,
@@ -919,6 +1508,15 @@ fn run_fixture(
             }
         }
     }
+    if let Some(interaction_outcome) = run_interaction_fixture(case, library, functions) {
+        if let ConformanceOutcome::Fail(interaction_mismatches) = interaction_outcome {
+            mismatches.extend(
+                interaction_mismatches
+                    .into_iter()
+                    .map(|mismatch| format!("interaction: {mismatch}")),
+            );
+        }
+    }
     if mismatches.is_empty() {
         ConformanceOutcome::Pass
     } else {
@@ -984,6 +1582,135 @@ fn run_area_conformance(area: &str) {
 #[test]
 fn actions_area_conformance() {
     run_area_conformance("actions");
+}
+
+#[test]
+fn interaction_conformance_replays_every_vendored_interaction_fixture() {
+    let manifest = load_xfail_manifest();
+    assert!(
+        manifest.is_empty(),
+        "interaction conformance requires an empty strict xfail manifest: {:?}",
+        manifest.ids().collect::<Vec<_>>()
+    );
+    let library = load_validated_library();
+    let functions = fixture_functions();
+    let interaction_cases: Vec<FixtureCase> = discover_fixtures()
+        .into_iter()
+        .filter(|case| case.interactions().is_some())
+        .collect();
+    assert_eq!(
+        interaction_cases.len(),
+        12,
+        "vendored OpenUI 1.0 snapshot must contain twelve interaction fixtures: {:?}",
+        interaction_cases
+            .iter()
+            .map(FixtureCase::id)
+            .collect::<Vec<_>>()
+    );
+    for case in interaction_cases {
+        let outcome = run_interaction_fixture(&case, &library, &functions)
+            .unwrap_or_else(|| panic!("fixture {} has interactions.json", case.id()));
+        assert_eq!(
+            outcome,
+            ConformanceOutcome::Pass,
+            "interaction fixture {} failed",
+            case.id()
+        );
+    }
+}
+
+#[test]
+fn interaction_comparison_uses_listed_event_keys_null_form_name_state_keys_and_call_order() {
+    let library = load_validated_library();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    let runtime = Runtime::new(library, config).expect("valid runtime");
+    let source = "$extra = \"kept\"\nroot = Stack([field, send])\nfield = Input(\"note\", \"Note\")\nsend = Button(\"Send\", @ToAssistant(\"hi\"))\n";
+    let (mut session, _) = runtime.ready(source, PersistedMessageState::default());
+    let changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("field path"),
+        value: OpenValue::String("rush".to_owned()),
+    });
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    let sent = session.dispatch(Command::TriggerAction {
+        component: "root.children[1]".parse().expect("button path"),
+    });
+    assert_eq!(sent.events.len(), 1);
+
+    let mut mismatches = Vec::new();
+    compare_interaction_events(
+        &json!([{
+            "type": "continue_conversation",
+            "humanFriendlyMessage": "hi",
+            "formName": null
+        }]),
+        &sent.events,
+        &mut mismatches,
+    );
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    compare_interaction_events(
+        &json!([{"type": "continue_conversation", "formName": "unexpected"}]),
+        &sent.events,
+        &mut mismatches,
+    );
+    assert!(
+        mismatches.iter().any(|line| line.contains("formName")),
+        "{mismatches:?}"
+    );
+
+    mismatches.clear();
+    compare_interaction_state(
+        &json!({"$extra": "kept"}),
+        session.snapshot().state(),
+        &mut mismatches,
+    );
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    compare_interaction_state(
+        &json!({"$missing": 1}),
+        session.snapshot().state(),
+        &mut mismatches,
+    );
+    assert!(
+        mismatches.iter().any(|line| line.contains("$missing")),
+        "{mismatches:?}"
+    );
+
+    let call_a = RecordedToolCall {
+        tool: "a".to_owned(),
+        args: crabui::Object::new(),
+    };
+    let call_b = RecordedToolCall {
+        tool: "b".to_owned(),
+        args: crabui::Object::new(),
+    };
+    let mut calls = Vec::new();
+    record_tool_call(&mut calls, call_a.clone());
+    record_tool_call(&mut calls, call_a.clone());
+    record_tool_call(&mut calls, call_b.clone());
+    record_tool_call(&mut calls, call_a);
+    assert_eq!(calls.len(), 3, "consecutive identical calls collapse once");
+
+    mismatches.clear();
+    compare_interaction_tool_calls(
+        &json!([
+            {"tool": "a", "args": {}},
+            {"tool": "b", "args": {}},
+            {"tool": "a", "args": {}}
+        ]),
+        &calls,
+        &mut mismatches,
+    );
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    compare_interaction_tool_calls(
+        &json!([
+            {"tool": "b", "args": {}},
+            {"tool": "a", "args": {}},
+            {"tool": "a", "args": {}}
+        ]),
+        &calls,
+        &mut mismatches,
+    );
+    assert!(!mismatches.is_empty(), "tool call order is compared");
 }
 
 #[test]
