@@ -239,24 +239,29 @@ fn string_value_of(node: &Node) -> &str {
 /// Coerces a node to `f64` using the OpenUI `toNumber` rules.
 pub(super) fn to_number(node: &Node) -> f64 {
     match node {
-        Node::Value(value) => match value {
-            Value::Null => 0.0,
-            Value::Bool(value) => {
-                if *value {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            Value::Number(number) => number.as_f64(),
-            Value::String(value) => parse_ecma_number(value).unwrap_or(0.0),
-            Value::Array(_) | Value::Object(_) => 0.0,
-        },
+        Node::Value(value) => to_number_value(value),
         Node::Array(_)
         | Node::Object(_)
         | Node::Component(_)
         | Node::Binding(_)
         | Node::Action(_) => 0.0,
+    }
+}
+
+/// Coerces a plain value to `f64` using the OpenUI `toNumber` rules.
+pub(super) fn to_number_value(value: &Value) -> f64 {
+    match value {
+        Value::Null => 0.0,
+        Value::Bool(value) => {
+            if *value {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Number(number) => number.as_f64(),
+        Value::String(value) => parse_ecma_number(value).unwrap_or(0.0),
+        Value::Array(_) | Value::Object(_) => 0.0,
     }
 }
 

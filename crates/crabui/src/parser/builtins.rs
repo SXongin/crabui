@@ -244,6 +244,17 @@ fn round(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
     })
 }
 
+enum ElementRef<'a> {
+    Node(&'a Node),
+    Value(&'a Value),
+}
+
+enum ElementwiseTask<'a> {
+    Element(ElementRef<'a>),
+    Charge(ElementRef<'a>),
+    BuildArray(usize),
+}
+
 fn elementwise(
     node: Option<&Node>,
     charge: &mut dyn FnMut() -> bool,
@@ -252,17 +263,45 @@ fn elementwise(
     let Some(node) = node else {
         return ops::number_value(map(0.0));
     };
-    if let Some(items) = ops::array_items(node) {
-        let mut mapped = Vec::with_capacity(items.len());
-        for item in items {
-            if !charge() {
-                break;
+    let mut tasks = vec![ElementwiseTask::Element(ElementRef::Node(node))];
+    let mut results: Vec<Node> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            ElementwiseTask::Charge(element) => {
+                if !charge() {
+                    return ops::null_value();
+                }
+                tasks.push(ElementwiseTask::Element(element));
             }
-            mapped.push(elementwise(Some(&item), charge, map));
+            ElementwiseTask::BuildArray(len) => {
+                let start = results.len() - len;
+                let mapped = results.split_off(start);
+                results.push(Node::Array(mapped));
+            }
+            ElementwiseTask::Element(ElementRef::Node(Node::Value(value))) => {
+                tasks.push(ElementwiseTask::Element(ElementRef::Value(value)));
+            }
+            ElementwiseTask::Element(ElementRef::Node(Node::Array(items))) => {
+                tasks.push(ElementwiseTask::BuildArray(items.len()));
+                for item in items.iter().rev() {
+                    tasks.push(ElementwiseTask::Charge(ElementRef::Node(item)));
+                }
+            }
+            ElementwiseTask::Element(ElementRef::Value(Value::Array(items))) => {
+                tasks.push(ElementwiseTask::BuildArray(items.len()));
+                for item in items.iter().rev() {
+                    tasks.push(ElementwiseTask::Charge(ElementRef::Value(item)));
+                }
+            }
+            ElementwiseTask::Element(ElementRef::Node(node)) => {
+                results.push(ops::number_value(map(ops::to_number(node))));
+            }
+            ElementwiseTask::Element(ElementRef::Value(value)) => {
+                results.push(ops::number_value(map(ops::to_number_value(value))));
+            }
         }
-        return Node::Array(mapped);
     }
-    ops::number_value(map(ops::to_number(node)))
+    results.pop().unwrap_or_else(ops::null_value)
 }
 
 fn js_round(value: f64) -> f64 {

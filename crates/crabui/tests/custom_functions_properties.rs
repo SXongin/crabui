@@ -170,3 +170,37 @@ proptest! {
         prop_assert_eq!(text_of(&first_snapshot), Some("HI"));
     }
 }
+
+proptest! {
+    #[test]
+    fn deep_custom_function_returns_never_panic_or_overflow(depth in 0usize..=300) {
+        let library = load_validated_library();
+        let mut functions = CustomFunctions::new();
+        functions.insert(
+            "Upper",
+            move |_args: &[Value]| -> Result<Value, CustomFunctionError> {
+                let mut value = Value::String("hi".to_owned());
+                for _ in 0..depth {
+                    value = Value::Array(vec![value]);
+                }
+                Ok(value)
+            },
+        );
+        let source = "$v = @Round(@Upper(\"hi\"))\nroot = Stack([Text(\"ok\")])\n";
+        let first = parse_with_functions(source, &library, &functions);
+        let second = parse_with_functions(source, &library, &functions);
+        prop_assert_eq!(&first, &second);
+        prop_assert!(first
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION));
+        if depth > 0 {
+            prop_assert!(first
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR));
+        } else {
+            prop_assert!(first.diagnostics().is_empty());
+        }
+    }
+}
