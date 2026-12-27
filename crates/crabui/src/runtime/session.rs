@@ -4,15 +4,16 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::effects::Command;
 use crate::library::ValidatedLibrary;
 use crate::parser::{
-    EvaluatedTree, EvalState, ProgramSnapshot, StreamParser, merge_statements_with_options,
-    parse_with_state_and_limits,
+    ComponentInstance, EvalState, EvaluatedTree, InstancePath, Node, ProgramSnapshot, StreamParser,
+    merge_statements_with_options, parse_with_state_and_limits,
 };
-use crate::value::Object;
+use crate::value::{Object, Value};
 
 use super::RuntimeMode;
 use super::config::RuntimeConfig;
 use super::persisted::PersistedMessageState;
-use super::snapshot::{RuntimeOutcome, RuntimeSnapshot};
+use super::profile::{FieldComponentProfile, RuntimeProfile};
+use super::snapshot::{FieldValue, RuntimeOutcome, RuntimeSnapshot};
 
 /// A per-message runtime session.
 ///
@@ -47,6 +48,7 @@ impl Session {
             EvaluatedTree::default(),
             Object::new(),
             Object::new(),
+            Vec::new(),
             Vec::new(),
             RuntimeMode::Streaming,
             0,
@@ -83,10 +85,17 @@ impl Session {
         let program = parse_program(&library, &config, source, &seed);
         persisted.update_from_evaluated(program.state_defaults());
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
+        let field_values = collect_field_values(
+            program.evaluated_tree(),
+            &config.profile,
+            &persisted,
+            persisted.state(),
+        );
         let snapshot = RuntimeSnapshot::new(
             program.evaluated_tree().clone(),
             persisted.state().clone(),
             program.state_defaults().clone(),
+            field_values,
             diagnostics.clone(),
             RuntimeMode::Ready,
             0,
@@ -229,32 +238,85 @@ impl Session {
                 "dispatch is only valid in Ready mode",
             ));
         }
-        let diagnostic = match command {
-            Command::FieldChange { target, .. } => Diagnostic::new(
-                DiagnosticSource::Runtime,
-                codes::RUNTIME_ERROR,
-                format!("unknown field instance \"{target}\""),
-            )
-            .with_path(target.as_str()),
-            Command::TriggerAction { component } => Diagnostic::new(
-                DiagnosticSource::Runtime,
-                codes::RUNTIME_ERROR,
-                format!("unknown action instance \"{component}\""),
-            )
-            .with_path(component.as_str()),
-            Command::SubmitForm { form, .. } => Diagnostic::new(
-                DiagnosticSource::Runtime,
-                codes::RUNTIME_ERROR,
-                format!("unknown form instance \"{form}\""),
-            )
-            .with_path(form.as_str()),
-            Command::ResolveTool { request_id, .. } => Diagnostic::new(
+        match command {
+            Command::FieldChange { target, value } => self.field_change(target, value),
+            Command::TriggerAction { component } => self.noop(
+                Diagnostic::new(
+                    DiagnosticSource::Runtime,
+                    codes::RUNTIME_ERROR,
+                    format!("unknown action instance \"{component}\""),
+                )
+                .with_path(component.as_str()),
+            ),
+            Command::SubmitForm { form, .. } => self.noop(
+                Diagnostic::new(
+                    DiagnosticSource::Runtime,
+                    codes::RUNTIME_ERROR,
+                    format!("unknown form instance \"{form}\""),
+                )
+                .with_path(form.as_str()),
+            ),
+            Command::ResolveTool { request_id, .. } => self.noop(Diagnostic::new(
                 DiagnosticSource::Runtime,
                 codes::RUNTIME_ERROR,
                 format!("unknown tool request \"{request_id}\""),
-            ),
+            )),
+        }
+    }
+
+    fn field_change(&mut self, target: InstancePath, value: Value) -> RuntimeOutcome {
+        let resolved = {
+            let tree = self.snapshot.evaluated_tree();
+            let Some(component) = find_component(tree.root(), &target) else {
+                return self.noop(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("unknown field instance \"{target}\""),
+                    )
+                    .with_path(target.as_str()),
+                );
+            };
+            let Some(descriptor) = self.config.profile.field_component(component.component())
+            else {
+                return self.noop(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("instance \"{target}\" is not a field component"),
+                    )
+                    .with_path(target.as_str()),
+                );
+            };
+            let Some(name) = field_name(component, descriptor) else {
+                return self.noop(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("field instance \"{target}\" has no valid field name"),
+                    )
+                    .with_path(target.as_str()),
+                );
+            };
+            let binding = if descriptor.bindable() {
+                match component.prop(descriptor.value_prop()) {
+                    Some(Node::Binding(binding)) => Some(binding.name().to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (name.to_owned(), binding)
         };
-        self.noop(diagnostic)
+        let (name, binding) = resolved;
+        self.persisted
+            .set_field_value(target.as_str(), &name, value.clone());
+        if let Some(variable) = binding {
+            self.persisted.write_state(&variable, value);
+        }
+        let seed = self.persisted.eval_state();
+        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        self.commit(program, RuntimeMode::Ready)
     }
 
     /// Current immutable snapshot.
@@ -290,10 +352,17 @@ impl Session {
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
         let delta = diagnostic_delta(&previous_diagnostics, &diagnostics);
         self.mode = mode;
+        let field_values = collect_field_values(
+            program.evaluated_tree(),
+            &self.config.profile,
+            &self.persisted,
+            self.persisted.state(),
+        );
         self.snapshot = RuntimeSnapshot::new(
             program.evaluated_tree().clone(),
             self.persisted.state().clone(),
             program.state_defaults().clone(),
+            field_values,
             diagnostics,
             mode,
             self.revision,
@@ -356,4 +425,121 @@ fn diagnostic_delta(previous: &[Diagnostic], current: &[Diagnostic]) -> Vec<Diag
         }
     }
     delta
+}
+
+fn collect_field_values(
+    tree: &EvaluatedTree,
+    profile: &RuntimeProfile,
+    persisted: &PersistedMessageState,
+    state: &Object,
+) -> Vec<FieldValue> {
+    let mut values = Vec::new();
+    if let Some(root) = tree.root() {
+        collect_node_field_values(root, profile, persisted, state, &mut values);
+    }
+    values
+}
+
+fn collect_node_field_values(
+    node: &Node,
+    profile: &RuntimeProfile,
+    persisted: &PersistedMessageState,
+    state: &Object,
+    values: &mut Vec<FieldValue>,
+) {
+    match node {
+        Node::Component(component) => {
+            if let Some(descriptor) = profile.field_component(component.component()) {
+                if let Some(name) = field_name(component, descriptor) {
+                    let value = persisted
+                        .field_value(component.path().as_str(), name)
+                        .cloned()
+                        .or_else(|| derive_field_value(component, descriptor, state))
+                        .unwrap_or(Value::Null);
+                    values.push(FieldValue::new(
+                        component.path().clone(),
+                        name.to_owned(),
+                        value,
+                        descriptor.component_type().to_owned(),
+                    ));
+                }
+            }
+            for prop in component.props() {
+                collect_node_field_values(prop.value(), profile, persisted, state, values);
+            }
+        }
+        Node::Array(items) => {
+            for item in items {
+                collect_node_field_values(item, profile, persisted, state, values);
+            }
+        }
+        Node::Object(entries) => {
+            for (_, value) in entries {
+                collect_node_field_values(value, profile, persisted, state, values);
+            }
+        }
+        Node::Action(action) => {
+            for call in action.calls() {
+                for argument in call.args() {
+                    collect_node_field_values(argument, profile, persisted, state, values);
+                }
+            }
+        }
+        Node::Value(_) | Node::Binding(_) => {}
+    }
+}
+
+fn field_name<'a>(
+    component: &'a ComponentInstance,
+    descriptor: &FieldComponentProfile,
+) -> Option<&'a str> {
+    match component.prop(descriptor.name_prop()) {
+        Some(Node::Value(Value::String(name))) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn derive_field_value(
+    component: &ComponentInstance,
+    descriptor: &FieldComponentProfile,
+    state: &Object,
+) -> Option<Value> {
+    match component.prop(descriptor.value_prop()) {
+        Some(Node::Binding(binding)) => {
+            Some(state.get(binding.name()).cloned().unwrap_or(Value::Null))
+        }
+        Some(node) => node.to_plain_value(),
+        None => Some(Value::Null),
+    }
+}
+
+fn find_component<'a>(
+    node: Option<&'a Node>,
+    target: &InstancePath,
+) -> Option<&'a ComponentInstance> {
+    match node? {
+        Node::Component(component) => {
+            if component.path() == target {
+                return Some(component);
+            }
+            for prop in component.props() {
+                if let Some(found) = find_component(Some(prop.value()), target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Node::Array(items) => items
+            .iter()
+            .find_map(|item| find_component(Some(item), target)),
+        Node::Object(entries) => entries
+            .iter()
+            .find_map(|(_, value)| find_component(Some(value), target)),
+        Node::Action(action) => action.calls().iter().find_map(|call| {
+            call.args()
+                .iter()
+                .find_map(|argument| find_component(Some(argument), target))
+        }),
+        Node::Value(_) | Node::Binding(_) => None,
+    }
 }

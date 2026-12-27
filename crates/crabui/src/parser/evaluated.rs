@@ -128,7 +128,7 @@ pub enum Node {
 }
 
 impl Node {
-    pub(super) fn to_plain_value(&self) -> Option<Value> {
+    pub(crate) fn to_plain_value(&self) -> Option<Value> {
         match self {
             Self::Value(value) => Some(value.clone()),
             Self::Array(items) => {

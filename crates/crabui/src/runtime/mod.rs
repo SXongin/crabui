@@ -23,7 +23,7 @@ pub use profile::{
     FieldComponentProfile, FormComponentProfile, RuntimeProfile, TriggerActionProfile,
 };
 pub use session::Session;
-pub use snapshot::{RuntimeOutcome, RuntimeSnapshot};
+pub use snapshot::{FieldValue, RuntimeOutcome, RuntimeSnapshot};
 
 /// An immutable, `Send + Sync` runtime configuration bound to a validated
 /// library.

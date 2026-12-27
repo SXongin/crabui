@@ -50,4 +50,25 @@ impl PersistedMessageState {
         self.state = evaluated.clone();
     }
 
+    /// Writes one state variable explicitly, clearing its pristine marker even
+    /// when the written value equals the current default.
+    pub(crate) fn write_state(&mut self, name: &str, value: Value) {
+        self.state.insert(name.to_owned(), value);
+        self.pristine.remove(name);
+    }
+
+    /// Looks up a stored field value by instance path and field name.
+    pub(crate) fn field_value(&self, path: &str, name: &str) -> Option<&Value> {
+        self.form_fields
+            .get(path)
+            .and_then(|fields| fields.get(name))
+    }
+
+    /// Stores a field value keyed by instance path and field name.
+    pub(crate) fn set_field_value(&mut self, path: &str, name: &str, value: Value) {
+        self.form_fields
+            .entry(path.to_owned())
+            .or_default()
+            .insert(name.to_owned(), value);
+    }
 }
