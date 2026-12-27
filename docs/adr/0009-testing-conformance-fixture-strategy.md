@@ -1,5 +1,21 @@
 # Testing, conformance, and fixture strategy
 
+> **Amendment (2026-12-27) — active interaction fixture runner:** The public-API
+> conformance harness in `crates/crabui/tests/conformance.rs` now replays
+> `interactions.json` for all 12 vendored interaction fixtures (actions 001,
+> 002, 003, 004, 006, 007, 008, 009, 010 and state 002, 003, 004) through
+> `Runtime`/`Session` with `RuntimeProfile::reference()` and a scripted host
+> loop. `{click}` maps to `Command::TriggerAction`, `{type: [id, text]}` to
+> `Command::FieldChange`, and `{tool, result}` to scripted
+> `Command::ResolveTool` outcomes including pre-mount configuration; initial
+> and dependency-triggered tool effects are resolved through the host loop.
+> Emitted tool calls are recorded for `expected.toolCalls` with consecutive
+> identical calls collapsed; expected events compare only their listed keys
+> with `formName: null` meaning absent/null; expected state compares key-by-key;
+> expected tool calls compare in order. All 12 fixtures pass with the strict
+> `tests/conformance/openui-1.0-xfail.json` manifest empty, and the interaction
+> runner is part of each area's conformance outcome.
+
 CrabUI v0.1.0 is verified through the vendored OpenUI 1.0 contract, checked-in
 Feishu goldens and first-party reference scenarios, deterministic property
 tests, and out-of-band fuzzing. All test data is checked-in, offline,
