@@ -179,6 +179,12 @@ fn matches_pattern(value: &Value, pattern: &str, limits: &Limits) -> bool {
     let Value::String(text) = value else {
         return false;
     };
+    pattern_matches_text(text, pattern, limits)
+}
+
+/// Checks whether `text` matches an ECMAScript-compatible `pattern` using the
+/// same safe bounded matcher as validation rules.
+pub(crate) fn pattern_matches_text(text: &str, pattern: &str, limits: &Limits) -> bool {
     let max_bytes = limits.max_regex_pattern_bytes();
     if max_bytes > 0 && pattern.len() > max_bytes {
         return false;
