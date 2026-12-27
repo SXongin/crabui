@@ -1104,6 +1104,64 @@ fn reference_golden_feishu_submit_save_matches_checked_in_golden() {
 }
 
 #[test]
+fn reference_feishu_malformed_callbacks_use_strict_callback_error() {
+    // Extended for ADR 0008 (issue #17): the TS decoder returned an empty
+    // interaction for malformed payloads; Rust returns deterministic errors.
+    let cases = [
+        json!([]),
+        json!({}),
+        json!({"action": {"value": {"actionId": 7}}}),
+        json!({"action": {"value": ""}}),
+        json!({"action": {"form_value": []}}),
+        json!({"action": {"value": {"actionId": "inc"}, "option": "low", "input_value": "x"}}),
+    ];
+    for payload in cases {
+        let first = decode(&payload, &[]).expect_err("malformed callback must fail");
+        let second = decode(&payload, &[]).expect_err("malformed callback must fail");
+        assert_eq!(first, second);
+        assert!(!first.code().is_empty());
+        assert!(!first.message().is_empty());
+    }
+}
+
+#[test]
+fn reference_feishu_full_structural_validation_covers_adr_0008_rules() {
+    // Extended for ADR 0008 (issue #17): the reference prototype validator
+    // did not reject streaming_mode, unknown tags, or overlong element ids.
+    let opened = render(FEISHU_COUNTER);
+
+    let mut streaming = opened.card.as_json().clone();
+    streaming["config"]["streaming_mode"] = json!(true);
+    let errors = validate_feishu(&crabui_channel_feishu::FeishuCard::from_json(streaming))
+        .expect_err("streaming_mode true must be rejected");
+    assert!(
+        errors
+            .iter()
+            .any(|issue| issue.rule() == "config.streaming_mode")
+    );
+
+    let mut unknown_tag = opened.card.as_json().clone();
+    unknown_tag["body"]["elements"][0]["tag"] = json!("iframe");
+    let errors = validate_feishu(&crabui_channel_feishu::FeishuCard::from_json(unknown_tag))
+        .expect_err("unknown tag must be rejected");
+    assert!(errors.iter().any(|issue| issue.rule() == "tag"));
+
+    let mut long_id = opened.card.as_json().clone();
+    long_id["body"]["elements"][0] = json!({
+        "tag": "chart",
+        "element_id": "thisElementIdIsOverTwentyChars",
+        "chart_spec": {"type": "bar"}
+    });
+    let errors = validate_feishu(&crabui_channel_feishu::FeishuCard::from_json(long_id))
+        .expect_err("overlong element_id must be rejected");
+    assert!(
+        errors
+            .iter()
+            .any(|issue| issue.rule() == "element_id.length")
+    );
+}
+
+#[test]
 fn reference_schema_validation_passes_for_all_feishu_scenarios() {
     let mut results = Vec::new();
     let counter = render(FEISHU_COUNTER);
