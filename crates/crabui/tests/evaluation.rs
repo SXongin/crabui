@@ -268,6 +268,80 @@ fn referenced_objects_arrays_and_components_compare_equal_to_themselves() {
 }
 
 #[test]
+fn repeated_member_and_index_reads_compare_by_referent() {
+    let library = load_validated_library();
+    let source = r#"$key = "child"
+obj = {child: {x: 1}, other: {x: 1}}
+child_alias = obj.child
+key = "child"
+items = [{x: 1}, {x: 2}]
+compound = {child: Text("hi"), other: Text("hi")}
+root = Stack([Table([Col("eq", [
+  obj.child == obj.child,
+  obj.child != obj.child,
+  obj.child.x == obj.child.x,
+  obj.child.x != obj.child.x,
+  obj.child == obj.other,
+  obj.child == child_alias,
+  child_alias == obj.child,
+  obj["child"] == obj.child,
+  obj.child == obj["child"],
+  obj.child == obj.child.x,
+  (obj.child) == obj.child,
+  items[0] == items[0],
+  items[0] != items[0],
+  items[0] == items[1],
+  items[0].x == items[0].x,
+  obj[key] == obj[key],
+  obj[key] != obj[key],
+  obj[$key] == obj[$key],
+  obj[$key] != obj[$key],
+  compound.child == compound.child,
+  compound.child != compound.child,
+  compound.child == compound.other
+])])])
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    assert_eq!(
+        col_data(&columns[0]),
+        vec![
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(false),
+            bool_node(false),
+            bool_node(true),
+            bool_node(true),
+            bool_node(true),
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(true),
+            bool_node(false),
+            bool_node(false),
+            bool_node(true),
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(false),
+            bool_node(false),
+        ]
+    );
+
+    let values = eval_expressions(
+        &[
+            "({a: {b: 1}}).a == ({a: {b: 1}}).a",
+            "({a: {b: 1}}).a != ({a: {b: 1}}).a",
+        ],
+        &library,
+    );
+    assert_eq!(values, vec![bool_node(false), bool_node(true)]);
+}
+
+#[test]
 fn state_and_loop_bindings_compare_equal_to_themselves() {
     let library = load_validated_library();
     let source = r#"$o = {a: 1}

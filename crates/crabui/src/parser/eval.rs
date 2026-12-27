@@ -258,6 +258,17 @@ enum ValueIdentity {
     Statement(String),
     State(String),
     LoopBinding(usize),
+    Property {
+        base: Box<ValueIdentity>,
+        key: PropertyKey,
+    },
+}
+
+/// Normalized property key for an identity access path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PropertyKey {
+    Scalar(String),
+    Identity(Box<ValueIdentity>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,41 +945,89 @@ impl Evaluator<'_> {
     ///
     /// The pure value model has no public object identity, so same-referent
     /// equality is derived from expression provenance: groups are stripped,
-    /// simple statement aliases are followed, and state references, active
-    /// `@Each` loop bindings, and terminal statement statements name distinct
-    /// referents. Literal/call occurrences without a named referent compare as
-    /// distinct objects.
+    /// simple statement aliases (including member/index aliases) are followed,
+    /// member and index reads append property-key segments to their base
+    /// identity, and state references, active `@Each` loop bindings, and
+    /// terminal statement names identify distinct referents. Literal scalar
+    /// index keys normalize through coercion (so `obj["child"]` matches
+    /// `obj.child`), stable index references use their own identity, and
+    /// dynamic or unresolved accesses return `None` so distinct occurrences
+    /// compare unequal.
     fn expression_identity(&self, expr: &Expr) -> Option<ValueIdentity> {
-        let mut current = unwrapped_expr(expr);
-        let mut loop_bindings_visible = true;
-        let mut visited: HashSet<String> = HashSet::new();
-        loop {
-            let Expr::Reference { name, .. } = current else {
-                return None;
-            };
-            if loop_bindings_visible {
-                if let Some(index) = self
-                    .loop_bindings
-                    .iter()
-                    .rposition(|(binding, _)| binding == name)
-                {
-                    return Some(ValueIdentity::LoopBinding(index));
+        let mut visiting: HashSet<String> = HashSet::new();
+        self.expression_identity_inner(expr, true, &mut visiting)
+    }
+
+    fn expression_identity_inner(
+        &self,
+        expr: &Expr,
+        loop_bindings_visible: bool,
+        visiting: &mut HashSet<String>,
+    ) -> Option<ValueIdentity> {
+        match unwrapped_expr(expr) {
+            Expr::Reference { name, .. } => {
+                if loop_bindings_visible {
+                    if let Some(index) = self
+                        .loop_bindings
+                        .iter()
+                        .rposition(|(binding, _)| binding == name)
+                    {
+                        return Some(ValueIdentity::LoopBinding(index));
+                    }
                 }
-            }
-            if name.starts_with('$') {
-                return Some(ValueIdentity::State(name.clone()));
-            }
-            let &statement_index = self.last.get(name.as_str())?;
-            if !visited.insert(name.clone()) {
-                return None;
-            }
-            let body = unwrapped_expr(&self.asts[statement_index].expr);
-            match body {
-                Expr::Reference { .. } => {
-                    current = body;
-                    loop_bindings_visible = false;
+                if name.starts_with('$') {
+                    return Some(ValueIdentity::State(name.clone()));
                 }
-                _ => return Some(ValueIdentity::Statement(name.clone())),
+                let &statement_index = self.last.get(name.as_str())?;
+                if !visiting.insert(name.clone()) {
+                    return None;
+                }
+                let body = unwrapped_expr(&self.asts[statement_index].expr);
+                let identity = match body {
+                    Expr::Reference { .. } | Expr::Member { .. } | Expr::Index { .. } => {
+                        self.expression_identity_inner(body, false, visiting)
+                    }
+                    _ => Some(ValueIdentity::Statement(name.clone())),
+                };
+                visiting.remove(name);
+                identity
+            }
+            Expr::Member { object, field } => {
+                let base =
+                    self.expression_identity_inner(object, loop_bindings_visible, visiting)?;
+                Some(ValueIdentity::Property {
+                    base: Box::new(base),
+                    key: PropertyKey::Scalar(field.clone()),
+                })
+            }
+            Expr::Index { object, index } => {
+                let base =
+                    self.expression_identity_inner(object, loop_bindings_visible, visiting)?;
+                let key = self.index_key_identity(index, loop_bindings_visible, visiting)?;
+                Some(ValueIdentity::Property {
+                    base: Box::new(base),
+                    key,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn index_key_identity(
+        &self,
+        index: &Expr,
+        loop_bindings_visible: bool,
+        visiting: &mut HashSet<String>,
+    ) -> Option<PropertyKey> {
+        match unwrapped_expr(index) {
+            Expr::Literal(literal) => {
+                let node = Node::Value(literal_value(literal));
+                Some(PropertyKey::Scalar(ops::to_string_coerced(&node)))
+            }
+            index => {
+                let identity =
+                    self.expression_identity_inner(index, loop_bindings_visible, visiting)?;
+                Some(PropertyKey::Identity(Box::new(identity)))
             }
         }
     }
