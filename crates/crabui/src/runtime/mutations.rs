@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::effects::{HostEffect, RequestId, ToolError, ToolKind, ToolOutcome, ToolRequest};
 use crate::library::ValidatedLibrary;
-use crate::parser::{EvalState, MutationStatement, RuntimeProgram};
+use crate::parser::{EvalBudget, EvalState, MutationStatement, RuntimeProgram};
 use crate::value::{Object, Value};
 
 use super::config::RuntimeConfig;
@@ -402,6 +402,7 @@ impl MutationRuntime {
         persisted: &mut PersistedMessageState,
         seed: &EvalState,
         next_request_id: &mut u64,
+        budget: &mut EvalBudget,
     ) -> Option<MutationStart> {
         let index = self
             .states
@@ -425,6 +426,7 @@ impl MutationRuntime {
             library,
             &config.custom_functions,
             &config.limits,
+            budget,
         );
         let args_eval = program.evaluate_mutation_arguments(
             &definition,
@@ -432,6 +434,7 @@ impl MutationRuntime {
             library,
             &config.custom_functions,
             &config.limits,
+            budget,
         );
         let mut diagnostics = Vec::new();
         diagnostics.extend(tool_eval.diagnostics);

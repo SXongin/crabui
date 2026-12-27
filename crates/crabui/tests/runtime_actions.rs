@@ -806,3 +806,105 @@ fn post_action_render_evaluation_step_overflow_aborts_atomically_and_recovers() 
         Some(&Value::Bool(false))
     );
 }
+
+#[test]
+fn combined_deferred_set_step_evaluation_limit_aborts_action_atomically_and_recovers() {
+    let expensive = "@Count(@Filter([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], \"\", \">\", 0)) + 1";
+    let many_steps = (0..6)
+        .map(|_| format!("@Set($v, $flag ? {expensive} : 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        "$flag = false\n$v = 0\n$probe = 0\nroot = Stack([single, many, Text($v + \"\")])\nsingle = Button(\"One\", Action([@Set($flag, true), @Set($probe, $flag ? {expensive} : 0), @Set($flag, false)]))\nmany = Button(\"Many\", Action([@Set($flag, true), {many_steps}, @Set($flag, false), @ToAssistant(\"after\")]))\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.limits = crabui::Limits::default().with_max_eval_steps(120);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "initial render must evaluate within the limit: {:?}",
+        open.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(session.snapshot().state().get("$v"), Some(&number(0.0)));
+
+    // One expensive step fits inside the shared revision budget; the combined
+    // deferred @Set work must not reset that budget per step.
+    let single = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(single.revision, 1);
+    assert!(single.effects.is_empty(), "{:?}", single.effects);
+    assert!(single.events.is_empty(), "{:?}", single.events);
+    assert!(
+        single
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        single.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$probe"),
+        Some(&number(11.0))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+    let snapshot_before = session.snapshot().clone();
+    let persisted_before = session.persisted_state();
+
+    let many = session.dispatch(Command::TriggerAction {
+        component: target("root.children[1]"),
+    });
+    assert_eq!(many.revision, 1);
+    assert!(many.effects.is_empty(), "{:?}", many.effects);
+    assert!(many.events.is_empty(), "{:?}", many.events);
+    assert!(
+        many.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        many.diagnostics
+    );
+    assert_eq!(session.snapshot(), &snapshot_before);
+    assert_eq!(session.persisted_state(), persisted_before);
+    assert_eq!(
+        session.snapshot().state().get("$v"),
+        Some(&number(0.0)),
+        "aborted multi-step action must not commit partial state writes"
+    );
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false)),
+        "aborted multi-step action must not commit its opening flag write"
+    );
+
+    let recovered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(recovered.revision, 2);
+    assert!(recovered.effects.is_empty(), "{:?}", recovered.effects);
+    assert!(recovered.events.is_empty(), "{:?}", recovered.events);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$probe"),
+        Some(&number(11.0))
+    );
+    assert_eq!(session.snapshot().state().get("$v"), Some(&number(0.0)));
+}

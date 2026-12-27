@@ -273,12 +273,13 @@ impl StreamParser {
             );
         }
         let pending_index = pending.as_ref().map(|_| asts.len().saturating_sub(1));
+        let mut budget = eval::EvalBudget::new(&self.limits);
         let evaluation = eval::analyze_staged(
             &asts,
             &self.library,
             &self.functions,
             max_nesting_depth,
-            self.limits.max_eval_steps(),
+            &mut budget,
             eval::AnalysisStage::Streaming { pending_index },
             &self.state,
         );

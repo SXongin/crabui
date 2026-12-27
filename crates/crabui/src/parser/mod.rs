@@ -61,7 +61,8 @@ pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
 pub(crate) use editing::merge_statements_with_options;
 pub use editing::{MergeResult, merge_statements};
 pub(crate) use eval::{
-    ActionPlan, ActionStep, EvalState, MutationStatement, QueryStatement, RuntimeProgram,
+    ActionPlan, ActionStep, EvalBudget, EvalState, MutationStatement, QueryStatement,
+    RuntimeProgram,
 };
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
@@ -252,8 +253,20 @@ pub(crate) fn parse_with_state_and_limits(
     limits: &Limits,
     state: &EvalState,
 ) -> ProgramSnapshot {
+    let mut budget = eval::EvalBudget::new(limits);
+    parse_with_state_and_limits_and_budget(source, library, functions, limits, state, &mut budget)
+}
+
+pub(crate) fn parse_with_state_and_limits_and_budget(
+    source: &str,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+    limits: &Limits,
+    state: &EvalState,
+    budget: &mut eval::EvalBudget,
+) -> ProgramSnapshot {
     contain_parser_failure(
-        || parse_with_inner(source, library, functions, limits, state),
+        || parse_with_inner(source, library, functions, limits, state, budget),
         &state.values,
     )
 }
@@ -264,6 +277,7 @@ fn parse_with_inner(
     functions: &CustomFunctions,
     limits: &Limits,
     state: &EvalState,
+    budget: &mut eval::EvalBudget,
 ) -> ProgramSnapshot {
     let max_source_bytes = limits.max_source_bytes();
     if max_source_bytes > 0 && source.len() > max_source_bytes {
@@ -354,7 +368,7 @@ fn parse_with_inner(
         library,
         functions,
         max_nesting_depth,
-        limits.max_eval_steps(),
+        budget,
         eval::AnalysisStage::Batch,
         state,
     );

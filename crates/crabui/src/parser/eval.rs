@@ -35,6 +35,51 @@ pub(super) struct Evaluation {
     pub(super) eval_step_limit_exceeded: bool,
 }
 
+/// Shared evaluation-step budget for one runtime operation or revision.
+///
+/// The configured `max_eval_steps` limit is charged across every expression
+/// evaluation threaded through one session operation, not reset once per
+/// evaluator instance. In particular an action-plan revision shares one budget
+/// across all deferred `@Set`/`@Reset` steps, event re-renders, query/mutation
+/// evaluations, and post-action renders, so their combined work cannot exceed
+/// the configured bound. `0` disables the configured limit.
+#[derive(Debug)]
+pub(crate) struct EvalBudget {
+    max_eval_steps: usize,
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl EvalBudget {
+    pub(crate) fn new(limits: &Limits) -> Self {
+        let max_eval_steps = limits.max_eval_steps();
+        Self {
+            max_eval_steps,
+            remaining: max_eval_steps,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn max_eval_steps(&self) -> usize {
+        self.max_eval_steps
+    }
+
+    fn charge(&mut self) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if self.max_eval_steps == 0 {
+            return true;
+        }
+        if self.remaining == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
 /// Seed state for one runtime-aware evaluation pass.
 ///
 /// `values` is the current `$state` store and `pristine` marks keys that
@@ -223,6 +268,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_statement_expr(
             mutation.tool.as_ref(),
@@ -231,6 +277,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             "/0",
         )
     }
@@ -243,6 +290,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_statement_expr(
             mutation.args.as_ref(),
@@ -251,6 +299,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             "/1",
         )
     }
@@ -263,6 +312,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_query_expr(
             query.tool.as_ref(),
@@ -271,6 +321,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             "/0",
         )
     }
@@ -283,6 +334,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_query_expr(
             query.args.as_ref(),
@@ -291,6 +343,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             "/1",
         )
     }
@@ -303,6 +356,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_query_expr(
             query.defaults.as_ref(),
@@ -311,6 +365,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             "/2",
         )
     }
@@ -324,6 +379,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_query_expr(
             query.refresh.as_ref(),
@@ -332,6 +388,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             "/3",
         )
     }
@@ -345,6 +402,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
         error_path: &str,
     ) -> ExprEvaluation {
         self.evaluate_statement_expr(
@@ -354,6 +412,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             error_path,
         )
     }
@@ -367,6 +426,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
         error_path: &str,
     ) -> ExprEvaluation {
         let Some(expr) = expr else {
@@ -384,6 +444,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             statement_id,
             error_path,
         )
@@ -397,6 +458,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ExprEvaluation {
         self.evaluate_expr(
             &step.value,
@@ -405,6 +467,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
+            budget,
             &step.statement_id,
             &step.error_path,
         )
@@ -418,6 +481,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
     ) -> ResetEvaluation {
         let mut state = seed.clone();
         let mut values = Vec::with_capacity(step.targets.len());
@@ -433,6 +497,7 @@ impl RuntimeProgram {
                         library,
                         functions,
                         limits,
+                        budget,
                         &target.statement_id,
                         &target.error_path,
                     );
@@ -465,6 +530,7 @@ impl RuntimeProgram {
         library: &ValidatedLibrary,
         functions: &CustomFunctions,
         limits: &Limits,
+        budget: &mut EvalBudget,
         statement_id: &str,
         error_path: &str,
     ) -> ExprEvaluation {
@@ -474,6 +540,7 @@ impl RuntimeProgram {
             last.insert(ast.name.as_str(), index);
         }
         let statement_index = last.get(statement_id).copied().unwrap_or(0);
+        let max_eval_steps = budget.max_eval_steps();
         let mut evaluator = Evaluator {
             asts: &asts,
             last,
@@ -493,8 +560,7 @@ impl RuntimeProgram {
             reported_limit: HashSet::new(),
             loop_bindings: loop_bindings.to_vec(),
             origins: BTreeMap::new(),
-            max_eval_steps: limits.max_eval_steps(),
-            eval_steps: 0,
+            budget,
             step_exceeded: false,
             streaming: false,
             pending_index: None,
@@ -519,10 +585,7 @@ impl RuntimeProgram {
             diagnostics.push(Diagnostic::new(
                 DiagnosticSource::Runtime,
                 codes::LIMIT_EXCEEDED,
-                format!(
-                    "evaluation exceeds limit of {} steps",
-                    limits.max_eval_steps()
-                ),
+                format!("evaluation exceeds limit of {max_eval_steps} steps"),
             ));
         }
         ExprEvaluation {
@@ -563,10 +626,11 @@ pub(super) fn analyze_staged<'a>(
     library: &ValidatedLibrary,
     functions: &CustomFunctions,
     max_nesting_depth: usize,
-    max_eval_steps: usize,
+    budget: &mut EvalBudget,
     stage: AnalysisStage,
     seed: &EvalState,
 ) -> Evaluation {
+    let max_eval_steps = budget.max_eval_steps();
     let streaming = stage.is_streaming();
     let initial_state = seed.values.clone();
     let mut last: HashMap<&str, usize> = HashMap::new();
@@ -593,8 +657,7 @@ pub(super) fn analyze_staged<'a>(
         reported_limit: HashSet::new(),
         loop_bindings: Vec::new(),
         origins: BTreeMap::new(),
-        max_eval_steps,
-        eval_steps: 0,
+        budget,
         step_exceeded: false,
         streaming,
         pending_index: stage.pending_index(),
@@ -1021,8 +1084,7 @@ struct Evaluator<'a> {
     reported_limit: HashSet<String>,
     loop_bindings: Vec<(String, Node)>,
     origins: BTreeMap<String, String>,
-    max_eval_steps: usize,
-    eval_steps: usize,
+    budget: &'a mut EvalBudget,
     step_exceeded: bool,
     streaming: bool,
     pending_index: Option<usize>,
@@ -1271,14 +1333,10 @@ impl Evaluator<'_> {
         if self.step_exceeded {
             return false;
         }
-        if self.max_eval_steps == 0 {
-            return true;
-        }
-        if self.eval_steps >= self.max_eval_steps {
+        if !self.budget.charge() {
             self.step_exceeded = true;
             return false;
         }
-        self.eval_steps = self.eval_steps.saturating_add(1);
         true
     }
 

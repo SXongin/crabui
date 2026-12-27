@@ -7,7 +7,7 @@ use crate::effects::{
     HostEffect, RefreshSchedule, RequestId, ToolError, ToolKind, ToolOutcome, ToolRequest,
 };
 use crate::library::ValidatedLibrary;
-use crate::parser::{QueryStatement, RuntimeProgram};
+use crate::parser::{EvalBudget, QueryStatement, RuntimeProgram};
 use crate::value::{Object, Value};
 
 use super::config::RuntimeConfig;
@@ -233,11 +233,23 @@ pub(crate) enum Resolution {
     Resolved,
 }
 
+/// Maximum number of superseded request ids retained for silent discard.
+///
+/// Superseded generations keep their request ids only so a late tool result
+/// can be recognized and discarded silently. A long-lived session that keeps
+/// issuing fetches whose previous requests never resolve must not grow that
+/// bookkeeping without bound, so the oldest superseded ids are evicted once
+/// this window is full. An evicted, unknown, or already-resolved id takes the
+/// same diagnostic no-op path.
+const MAX_RETAINED_STALE_REQUESTS: usize = 64;
+
 /// Ephemeral Query lifecycle state owned by one live session.
 #[derive(Debug, Clone)]
 pub(crate) struct QueryRuntime {
     states: Vec<QueryRuntimeState>,
     pending: BTreeMap<RequestId, PendingRequest>,
+    /// Superseded request ids retained for silent discard, bounded to the
+    /// most recently superseded [`MAX_RETAINED_STALE_REQUESTS`] entries.
     stale: BTreeSet<RequestId>,
 }
 
@@ -283,6 +295,7 @@ impl QueryRuntime {
         persisted: &mut PersistedMessageState,
         next_request_id: &mut u64,
         mutation_results: &BTreeMap<String, Value>,
+        budget: &mut EvalBudget,
     ) -> QuerySyncOutcome {
         let mut old_by_name: HashMap<String, QueryRuntimeState> = self
             .states
@@ -305,7 +318,7 @@ impl QueryRuntime {
         for (_, disposed) in old_by_name {
             if let Some(request_id) = disposed.pending_request {
                 self.pending.remove(&request_id);
-                self.stale.insert(request_id);
+                self.retain_stale(request_id);
             }
         }
         self.states = states;
@@ -330,6 +343,7 @@ impl QueryRuntime {
                     persisted,
                     next_request_id,
                     mutation_results,
+                    budget,
                 ) {
                     AttemptOutcome::Effects(mut attempt_effects) => {
                         effects.append(&mut attempt_effects);
@@ -361,6 +375,7 @@ impl QueryRuntime {
         persisted: &mut PersistedMessageState,
         next_request_id: &mut u64,
         mutation_results: &BTreeMap<String, Value>,
+        budget: &mut EvalBudget,
     ) -> Option<QueryFetchOutcome> {
         let index = self
             .states
@@ -377,6 +392,7 @@ impl QueryRuntime {
                 persisted,
                 next_request_id,
                 mutation_results,
+                budget,
             ) {
                 AttemptOutcome::Effects(effects) => QueryFetchOutcome::Effects(effects),
                 AttemptOutcome::LimitExceeded(diagnostics) => {
@@ -386,8 +402,17 @@ impl QueryRuntime {
         )
     }
 
+    fn retain_stale(&mut self, request_id: RequestId) {
+        self.stale.insert(request_id);
+        while self.stale.len() > MAX_RETAINED_STALE_REQUESTS {
+            self.stale.pop_first();
+        }
+    }
+
     /// Resolves a live query request, silently discarding a superseded
-    /// generation once and classifying unknown or consumed request ids.
+    /// generation once and classifying unknown, consumed, or evicted request
+    /// ids. Only the most recent bounded window of superseded ids is retained
+    /// (see [`MAX_RETAINED_STALE_REQUESTS`]); older ones resolve as unknown.
     pub(crate) fn resolve(&mut self, request_id: RequestId, outcome: ToolOutcome) -> Resolution {
         if self.stale.remove(&request_id) {
             return Resolution::Stale;
@@ -433,6 +458,7 @@ impl QueryRuntime {
         persisted: &mut PersistedMessageState,
         next_request_id: &mut u64,
         mutation_results: &BTreeMap<String, Value>,
+        budget: &mut EvalBudget,
     ) -> AttemptOutcome {
         let mut seed = persisted.eval_state();
         seed.query_results = self.latest_results();
@@ -443,6 +469,7 @@ impl QueryRuntime {
             library,
             &config.custom_functions,
             &config.limits,
+            budget,
         );
         let args_eval = program.evaluate_query_arguments(
             definition,
@@ -450,6 +477,7 @@ impl QueryRuntime {
             library,
             &config.custom_functions,
             &config.limits,
+            budget,
         );
         let refresh_eval = program.evaluate_query_refresh(
             definition,
@@ -457,6 +485,7 @@ impl QueryRuntime {
             library,
             &config.custom_functions,
             &config.limits,
+            budget,
         );
         if tool_eval.limit_exceeded || args_eval.limit_exceeded || refresh_eval.limit_exceeded {
             let mut diagnostics = Vec::new();
@@ -488,7 +517,7 @@ impl QueryRuntime {
 
         if let Some(old_request) = self.states[index].pending_request.take() {
             self.pending.remove(&old_request);
-            self.stale.insert(old_request);
+            self.retain_stale(old_request);
         }
         self.states[index].generation = self.states[index].generation.saturating_add(1);
         self.states[index].tool_name = tool_name.clone();
