@@ -205,7 +205,10 @@ proptest! {
             default = replacement_default,
         );
         let (reopened, _) = runtime.ready(&reopened_source, restored.clone());
-        prop_assert_eq!(reopened.snapshot().state().get("$q"), Some(&string(&written_value)));
+        prop_assert_eq!(
+            reopened.snapshot().state().get("$q").cloned(),
+            Some(string(&written_value))
+        );
         let fields = reopened.snapshot().field_values();
         prop_assert_eq!(fields.len(), 1);
         prop_assert_eq!(fields[0].value(), &string(&written_value));
@@ -236,12 +239,18 @@ proptest! {
         );
         let replaced = session.replace_source(&replaced_source);
         prop_assert_eq!(replaced.mode, RuntimeMode::Ready);
-        prop_assert_eq!(session.snapshot().state().get("$q"), Some(&string(&written)));
+        prop_assert_eq!(
+            session.snapshot().state().get("$q").cloned(),
+            Some(string(&written))
+        );
         prop_assert_eq!(session.snapshot().field_values()[0].value(), &string(&written));
 
         let edited = session.apply_edit("search = Input(\"search\", \"S3\", $q)\n");
         prop_assert_eq!(edited.mode, RuntimeMode::Ready);
-        prop_assert_eq!(session.snapshot().state().get("$q"), Some(&string(&written)));
+        prop_assert_eq!(
+            session.snapshot().state().get("$q").cloned(),
+            Some(string(&written))
+        );
         prop_assert_eq!(session.snapshot().field_values()[0].value(), &string(&written));
     }
 }
