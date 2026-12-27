@@ -1351,6 +1351,9 @@ impl Evaluator<'_> {
             self.eval_expr(else_branch, ctx)
         };
         result.unresolved |= condition_result.unresolved;
+        if condition_result.unresolved {
+            result.plan = result.plan.map(|_| ActionPlan::empty());
+        }
         result
     }
 
@@ -1539,9 +1542,7 @@ impl Evaluator<'_> {
                 continue;
             }
             if let Some(plan) = result.plan {
-                if !result.unresolved {
-                    steps.extend(plan.steps);
-                }
+                steps.extend(plan.steps);
             }
             collect_action_calls(&result.node, &mut calls);
         }
@@ -2312,7 +2313,11 @@ impl Evaluator<'_> {
             unresolved,
             absent: false,
             unknown_component: false,
-            plan: (!steps.is_empty()).then_some(ActionPlan { steps }),
+            plan: if unresolved {
+                None
+            } else {
+                (!steps.is_empty()).then_some(ActionPlan { steps })
+            },
         }
     }
 
@@ -2483,13 +2488,7 @@ impl Evaluator<'_> {
             if self.step_exceeded {
                 return ComponentPropsOutcome::StepExceeded;
             }
-            let action_plan = evaluated.as_ref().and_then(|result| {
-                if result.unresolved {
-                    Some(ActionPlan::empty())
-                } else {
-                    result.plan.clone()
-                }
-            });
+            let action_plan = evaluated.as_ref().and_then(|result| result.plan.clone());
             match self.resolve_prop(component, prop_schema, &hint, evaluated, &prop_ctx) {
                 PropResolution::Keep(node) => {
                     if matches!(node, Node::Action(_)) {
