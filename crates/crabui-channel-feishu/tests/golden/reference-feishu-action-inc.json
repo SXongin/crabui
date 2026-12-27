@@ -1,0 +1,97 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "Counter"
+    },
+    "template": "blue"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "Count is **1**"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "+1"
+                },
+                "type": "default",
+                "name": "root.children[2].items[0]",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "actionId": "root.children[2].items[0]"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "-1"
+                },
+                "type": "default",
+                "name": "root.children[2].items[1]",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "actionId": "root.children[2].items[1]"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Reset"
+                },
+                "type": "default",
+                "name": "root.children[2].items[2]",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "actionId": "root.children[2].items[2]"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
