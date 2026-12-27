@@ -298,3 +298,171 @@ fn empty_and_nested_action_wrappers_roundtrip() {
     );
     assert_eq!(reparsed.state_defaults(), snapshot.state_defaults());
 }
+
+#[test]
+fn each_unrolled_named_components_with_different_props_get_distinct_statements() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crabui::parser::{CustomFunctionError, CustomFunctions, parse_with_functions};
+    use crabui::value::Value;
+
+    let library = load_validated_library();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut functions = CustomFunctions::new();
+    let function_counter = Arc::clone(&counter);
+    functions.insert(
+        "Upper",
+        move |_args: &[Value]| -> Result<Value, CustomFunctionError> {
+            let index = function_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::String(format!("v{index}")))
+        },
+    );
+    let source =
+        "items = [1, 2]\ncard = Text(@Upper(\"x\"))\nroot = Stack(@Each(items, \"item\", card))\n";
+    let snapshot = parse_with_functions(source, &library, &functions);
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    assert_eq!(root.children().len(), 2);
+    let first = as_component(&root.children()[0]);
+    let second = as_component(&root.children()[1]);
+    assert_eq!(
+        first.prop("text"),
+        Some(&Node::Value(Value::String("v0".to_owned())))
+    );
+    assert_eq!(
+        second.prop("text"),
+        Some(&Node::Value(Value::String("v1".to_owned())))
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+    let serialized = serialize(&snapshot, &library);
+    let reparsed = parse(&serialized, &library);
+    assert_eq!(
+        reparsed.evaluated_tree().root(),
+        snapshot.evaluated_tree().root(),
+        "serialized source: {serialized}"
+    );
+    assert_eq!(reparsed.state_defaults(), snapshot.state_defaults());
+
+    let names: Vec<&str> = reparsed
+        .statements()
+        .iter()
+        .map(|statement| statement.name())
+        .collect();
+    assert_eq!(names.len(), 3, "serialized source: {serialized}");
+    assert_eq!(names[0], "root", "serialized source: {serialized}");
+    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len(), "serialized source: {serialized}");
+    assert!(
+        names.iter().all(|name| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+        }),
+        "all statement names must be valid identifiers: {serialized}"
+    );
+}
+
+#[test]
+fn same_named_component_referenced_twice_identically_roundtrips() {
+    let library = load_validated_library();
+    let source = "root = Stack([card, card])\ncard = Text(\"same\")\n";
+    let snapshot = parse(source, &library);
+    let serialized = serialize(&snapshot, &library);
+    assert_eq!(
+        serialized,
+        "root = Stack([card, card])\ncard = Text(\"same\")\n"
+    );
+    let reparsed = parse(&serialized, &library);
+    assert_eq!(
+        reparsed.evaluated_tree().root(),
+        snapshot.evaluated_tree().root()
+    );
+    assert_eq!(
+        reparsed
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "card"]
+    );
+
+    let each_source =
+        "items = [1, 2]\ncard = Text(\"same\")\nroot = Stack(@Each(items, \"item\", card))\n";
+    let each_snapshot = parse(each_source, &library);
+    let each_serialized = serialize(&each_snapshot, &library);
+    assert_eq!(
+        each_serialized,
+        "root = Stack([card, card])\ncard = Text(\"same\")\n"
+    );
+    let each_reparsed = parse(&each_serialized, &library);
+    assert_eq!(
+        each_reparsed.evaluated_tree().root(),
+        each_snapshot.evaluated_tree().root(),
+        "serialized source: {each_serialized}"
+    );
+    assert_eq!(
+        each_reparsed
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "card"]
+    );
+}
+
+#[test]
+fn fresh_statement_names_avoid_existing_component_names() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crabui::parser::{CustomFunctionError, CustomFunctions, parse_with_functions};
+    use crabui::value::Value;
+
+    let library = load_validated_library();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut functions = CustomFunctions::new();
+    let function_counter = Arc::clone(&counter);
+    functions.insert(
+        "Upper",
+        move |_args: &[Value]| -> Result<Value, CustomFunctionError> {
+            let index = function_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::String(format!("v{index}")))
+        },
+    );
+    let source = r#"items = [1, 2]
+card = Text(@Upper("x"))
+card_2 = Text("existing")
+holder = Stack(@Each(items, "item", card))
+root = Stack([holder, card_2])
+"#;
+    let snapshot = parse_with_functions(source, &library, &functions);
+    let serialized = serialize(&snapshot, &library);
+    let reparsed = parse(&serialized, &library);
+    assert_eq!(
+        reparsed.evaluated_tree().root(),
+        snapshot.evaluated_tree().root(),
+        "serialized source: {serialized}"
+    );
+
+    let names: Vec<&str> = reparsed
+        .statements()
+        .iter()
+        .map(|statement| statement.name())
+        .collect();
+    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len(), "serialized source: {serialized}");
+    assert!(names.contains(&"card"), "serialized source: {serialized}");
+    assert!(
+        names.contains(&"card_2"),
+        "existing component name must stay intact: {serialized}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("card_") && *name != "card_2"),
+        "distinct instance must get a fresh non-colliding name: {serialized}"
+    );
+}
