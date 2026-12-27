@@ -593,3 +593,101 @@ root = Table([Col("mixed", [{outer: {a: left, b: right}, list: [top, left]}, @Ea
         "serialized source: {serialized}"
     );
 }
+
+fn library_with_colliding_prop_paths() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value["schema"]["properties"]["Dual"] = serde_json::json!({"$ref": "#/$defs/Dual"});
+    value["schema"]["$defs"]["Dual"] = serde_json::json!({
+        "type": "object",
+        "description": "A synthetic component with prop names that collide with path syntax",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {"anyOf": [{"$ref": "#/$defs/Text"}]}
+            },
+            "items[0]": {"$ref": "#/$defs/Text"},
+            "items.0": {"$ref": "#/$defs/Text"},
+            "items%5B0%5D": {"$ref": "#/$defs/Text"}
+        }
+    });
+    value["components"]["Dual"] = serde_json::json!({
+        "signature": "Dual()",
+        "description": "A synthetic component with prop names that collide with path syntax"
+    });
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+#[test]
+fn prop_names_colliding_with_path_syntax_keep_distinct_paths_origins_and_roundtrip() {
+    let library = library_with_colliding_prop_paths();
+    let source = "root = Dual([array_child], bracket_child, dot_child, percent_child)\narray_child = Text(\"array child\")\nbracket_child = Text(\"bracket child\")\ndot_child = Text(\"dot child\")\npercent_child = Text(\"percent child\")\n";
+    let snapshot = parse(source, &library);
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+
+    let array_child = match root.prop("items").expect("items prop") {
+        Node::Array(items) => as_component(&items[0]),
+        other => panic!("expected items array, got {other:?}"),
+    };
+    let bracket_child = as_component(root.prop("items[0]").expect("items[0] prop"));
+    let dot_child = as_component(root.prop("items.0").expect("items.0 prop"));
+    let percent_child = as_component(root.prop("items%5B0%5D").expect("escaped prop"));
+
+    assert_eq!(array_child.path().as_str(), "root.items[0]");
+    assert_eq!(bracket_child.path().as_str(), "root.items%5B0%5D");
+    assert_eq!(dot_child.path().as_str(), "root.items%2E0");
+    assert_eq!(percent_child.path().as_str(), "root.items%255B0%255D");
+
+    let paths: std::collections::HashSet<_> = [
+        array_child.path(),
+        bracket_child.path(),
+        dot_child.path(),
+        percent_child.path(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(paths.len(), 4, "instance paths must stay unique");
+
+    let serialized = serialize(&snapshot, &library);
+    assert!(
+        serialized.contains("root = Dual([array_child], bracket_child, dot_child, percent_child)"),
+        "serialized source: {serialized}"
+    );
+    for (name, text) in [
+        ("array_child", "array child"),
+        ("bracket_child", "bracket child"),
+        ("dot_child", "dot child"),
+        ("percent_child", "percent child"),
+    ] {
+        assert!(
+            serialized.contains(&format!("{name} = Text(\"{text}\")")),
+            "missing distinct origin statement for {name}: {serialized}"
+        );
+    }
+
+    let reparsed = parse(&serialized, &library);
+    assert_eq!(
+        statement_names(&reparsed),
+        [
+            "root",
+            "array_child",
+            "bracket_child",
+            "dot_child",
+            "percent_child"
+        ],
+        "serialized source: {serialized}"
+    );
+    assert_eq!(
+        reparsed.evaluated_tree().root(),
+        snapshot.evaluated_tree().root(),
+        "serialized source: {serialized}"
+    );
+    let reparsed_root = as_component(reparsed.evaluated_tree().root().expect("root"));
+    assert_eq!(
+        as_component(reparsed_root.prop("items[0]").expect("items[0] prop")).path(),
+        bracket_child.path()
+    );
+}

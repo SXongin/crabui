@@ -144,8 +144,9 @@ _Avoid_: form config, component metadata
 
 **Instance path**:
 A deterministic identifier for an evaluated component or form instance
-(statement id or statement plus child/`@Each` index path) used for interaction
-targets and form scoping.
+(statement id or statement plus child/`@Each` index path), with prop name
+segments escaped so arbitrary library prop names stay distinct, used for
+interaction targets and form scoping.
 _Avoid_: element id, node path
 
 **Host tool catalog**:
