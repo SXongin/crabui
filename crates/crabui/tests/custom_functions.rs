@@ -739,6 +739,50 @@ fn library_with_constrained_return_schemas() -> crabui::ValidatedLibrary {
                 "required": ["name"]
             }),
         ),
+        (
+            "ShortText",
+            serde_json::json!({
+                "type": "string",
+                "minLength": 3
+            }),
+        ),
+        (
+            "BoundedText",
+            serde_json::json!({
+                "type": "string",
+                "maxLength": 3
+            }),
+        ),
+        (
+            "PatternText",
+            serde_json::json!({
+                "type": "string",
+                "pattern": "^[a-z]+$"
+            }),
+        ),
+        (
+            "BoundedNumber",
+            serde_json::json!({
+                "type": "number",
+                "minimum": 2,
+                "maximum": 4
+            }),
+        ),
+        (
+            "OpenRange",
+            serde_json::json!({
+                "type": "number",
+                "exclusiveMinimum": 2,
+                "exclusiveMaximum": 4
+            }),
+        ),
+        (
+            "EvenNumber",
+            serde_json::json!({
+                "type": "number",
+                "multipleOf": 2
+            }),
+        ),
     ];
     for (name, returns) in functions {
         value["schema"]["functions"][name] = serde_json::json!({
@@ -871,6 +915,112 @@ fn custom_function_return_schema_constraints_apply_conjunctively() {
     );
     assert!(
         valid_object
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+}
+
+#[test]
+fn custom_function_return_schema_scalar_constraints_apply_conjunctively() {
+    let library = library_with_constrained_return_schemas();
+
+    let short = parse_constrained_return(&library, "ShortText", Value::String("x".to_owned()));
+    assert_runtime_error(&short, "minLength failure");
+    let unicode_too_short =
+        parse_constrained_return(&library, "ShortText", Value::String("😀😀".to_owned()));
+    assert_runtime_error(&unicode_too_short, "minLength counts Unicode scalar values");
+    let valid_min =
+        parse_constrained_return(&library, "ShortText", Value::String("😀😀a".to_owned()));
+    assert_eq!(
+        text_prop(&valid_min).map(as_text),
+        Some("value"),
+        "valid minLength return is accepted"
+    );
+    assert!(
+        valid_min
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+
+    let long = parse_constrained_return(&library, "BoundedText", Value::String("abcd".to_owned()));
+    assert_runtime_error(&long, "maxLength failure");
+    let valid_max =
+        parse_constrained_return(&library, "BoundedText", Value::String("abc".to_owned()));
+    assert_eq!(
+        text_prop(&valid_max).map(as_text),
+        Some("value"),
+        "valid maxLength return is accepted"
+    );
+    assert!(
+        valid_max
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+
+    let pattern_mismatch =
+        parse_constrained_return(&library, "PatternText", Value::String("ABC".to_owned()));
+    assert_runtime_error(&pattern_mismatch, "pattern failure");
+    let pattern_match =
+        parse_constrained_return(&library, "PatternText", Value::String("abc".to_owned()));
+    assert_eq!(
+        text_prop(&pattern_match).map(as_text),
+        Some("value"),
+        "valid pattern return is accepted"
+    );
+    assert!(
+        pattern_match
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+
+    let too_small = parse_constrained_return(&library, "BoundedNumber", Value::from_f64(1.0));
+    assert_runtime_error(&too_small, "minimum failure");
+    let too_large = parse_constrained_return(&library, "BoundedNumber", Value::from_f64(5.0));
+    assert_runtime_error(&too_large, "maximum failure");
+    let in_range = parse_constrained_return(&library, "BoundedNumber", Value::from_f64(3.0));
+    assert_eq!(
+        text_prop(&in_range).map(as_text),
+        Some("value"),
+        "valid numeric bounds return is accepted"
+    );
+    assert!(
+        in_range
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+
+    let exclusive_min = parse_constrained_return(&library, "OpenRange", Value::from_f64(2.0));
+    assert_runtime_error(&exclusive_min, "exclusiveMinimum failure");
+    let exclusive_max = parse_constrained_return(&library, "OpenRange", Value::from_f64(4.0));
+    assert_runtime_error(&exclusive_max, "exclusiveMaximum failure");
+    let open_range_ok = parse_constrained_return(&library, "OpenRange", Value::from_f64(3.0));
+    assert_eq!(
+        text_prop(&open_range_ok).map(as_text),
+        Some("value"),
+        "valid exclusive bounds return is accepted"
+    );
+    assert!(
+        open_range_ok
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+
+    let not_multiple = parse_constrained_return(&library, "EvenNumber", Value::from_f64(3.0));
+    assert_runtime_error(&not_multiple, "multipleOf failure");
+    let multiple_ok = parse_constrained_return(&library, "EvenNumber", Value::from_f64(4.0));
+    assert_eq!(
+        text_prop(&multiple_ok).map(as_text),
+        Some("value"),
+        "valid multipleOf return is accepted"
+    );
+    assert!(
+        multiple_ok
             .diagnostics()
             .iter()
             .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)

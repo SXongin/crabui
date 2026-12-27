@@ -1,6 +1,8 @@
 //! Library-aware schema helpers for component validation and diagnostics.
 
 use crate::library::{ValidatedLibrary, ValidatedProp};
+use crate::limits::Limits;
+use crate::validation::pattern_matches_text;
 use crate::value::Value as OpenValue;
 
 use super::evaluated::Node;
@@ -290,10 +292,85 @@ pub(super) fn value_matches_schema(
         }
     }
     match value {
+        OpenValue::String(text) => string_value_matches_schema(object, text),
+        OpenValue::Number(number) => number_value_matches_schema(object, number.as_f64()),
         OpenValue::Array(items) => array_value_matches_schema(library, object, items),
         OpenValue::Object(map) => object_value_matches_schema(library, object, map),
         _ => true,
     }
+}
+
+fn string_value_matches_schema(
+    object: &serde_json::Map<String, serde_json::Value>,
+    text: &str,
+) -> bool {
+    let length = text.chars().count();
+    if let Some(min_length) = object.get("minLength").and_then(serde_json::Value::as_u64) {
+        if length < min_length as usize {
+            return false;
+        }
+    }
+    if let Some(max_length) = object.get("maxLength").and_then(serde_json::Value::as_u64) {
+        if length > max_length as usize {
+            return false;
+        }
+    }
+    if let Some(pattern) = object.get("pattern").and_then(serde_json::Value::as_str) {
+        if !pattern_matches_text(text, pattern, &Limits::default()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn number_value_matches_schema(
+    object: &serde_json::Map<String, serde_json::Value>,
+    value: f64,
+) -> bool {
+    if let Some(minimum) = object.get("minimum").and_then(serde_json::Value::as_f64) {
+        if value < minimum {
+            return false;
+        }
+    }
+    if let Some(maximum) = object.get("maximum").and_then(serde_json::Value::as_f64) {
+        if value > maximum {
+            return false;
+        }
+    }
+    if let Some(exclusive_minimum) = object
+        .get("exclusiveMinimum")
+        .and_then(serde_json::Value::as_f64)
+    {
+        if value <= exclusive_minimum {
+            return false;
+        }
+    }
+    if let Some(exclusive_maximum) = object
+        .get("exclusiveMaximum")
+        .and_then(serde_json::Value::as_f64)
+    {
+        if value >= exclusive_maximum {
+            return false;
+        }
+    }
+    if let Some(multiple) = object.get("multipleOf").and_then(serde_json::Value::as_f64) {
+        if multiple > 0.0 && !is_multiple_of(value, multiple) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_multiple_of(value: f64, divisor: f64) -> bool {
+    if !value.is_finite() || !divisor.is_finite() {
+        return false;
+    }
+    let quotient = value / divisor;
+    if !quotient.is_finite() {
+        return false;
+    }
+    let nearest = quotient.round();
+    (quotient - nearest).abs() <= f64::EPSILON * nearest.abs().max(1.0) * 4.0
 }
 
 fn array_value_matches_schema(
