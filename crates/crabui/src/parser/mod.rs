@@ -20,6 +20,7 @@ mod syntax;
 mod validate;
 
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, Span, codes};
 use crate::library::ValidatedLibrary;
@@ -59,7 +60,7 @@ pub(crate) fn format_number(value: f64) -> String {
 pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
 pub(crate) use editing::merge_statements_with_options;
 pub use editing::{MergeResult, merge_statements};
-pub(crate) use eval::EvalState;
+pub(crate) use eval::{ActionStep, EvalState, RuntimeProgram};
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,
@@ -108,7 +109,7 @@ impl StatementSummary {
 }
 
 /// The immutable result of parsing one OpenUI program.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ProgramSnapshot {
     statements: Vec<StatementSummary>,
     diagnostics: Vec<Diagnostic>,
@@ -118,9 +119,30 @@ pub struct ProgramSnapshot {
     incomplete: bool,
     evaluated_tree: EvaluatedTree,
     state_defaults: Object,
+    runtime_program: Arc<RuntimeProgram>,
 }
 
+impl PartialEq for ProgramSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.statements == other.statements
+            && self.diagnostics == other.diagnostics
+            && self.entry == other.entry
+            && self.unresolved == other.unresolved
+            && self.orphans == other.orphans
+            && self.incomplete == other.incomplete
+            && self.evaluated_tree == other.evaluated_tree
+            && self.state_defaults == other.state_defaults
+    }
+}
+
+impl Eq for ProgramSnapshot {}
+
 impl ProgramSnapshot {
+    /// Crate-private compiled action plans and statement ASTs for runtime use.
+    pub(crate) fn runtime_program(&self) -> &Arc<RuntimeProgram> {
+        &self.runtime_program
+    }
+
     /// Statement metadata in source order, including duplicate names.
     pub fn statements(&self) -> &[StatementSummary] {
         &self.statements
@@ -252,6 +274,7 @@ fn parse_with_inner(
             incomplete: false,
             evaluated_tree: EvaluatedTree::default(),
             state_defaults: state.values.clone(),
+            runtime_program: Arc::new(RuntimeProgram::default()),
         };
     }
     let scan = boundary::scan(&prepared.text);
@@ -310,6 +333,7 @@ fn parse_with_inner(
             incomplete: scan.incomplete,
             evaluated_tree: EvaluatedTree::default(),
             state_defaults: state.values.clone(),
+            runtime_program: Arc::new(RuntimeProgram::default()),
         };
     }
     let ast_refs: Vec<&syntax::StatementAst> = asts.iter().collect();
@@ -332,6 +356,7 @@ fn parse_with_inner(
         incomplete: scan.incomplete,
         evaluated_tree: evaluation.tree,
         state_defaults: evaluation.state_defaults,
+        runtime_program: Arc::new(evaluation.runtime_program),
     }
 }
 
@@ -408,6 +433,7 @@ fn fatal_limit_snapshot(
         incomplete,
         evaluated_tree: EvaluatedTree::default(),
         state_defaults: state_defaults.clone(),
+        runtime_program: Arc::new(RuntimeProgram::default()),
     }
 }
 
@@ -430,6 +456,7 @@ fn contain_parser_failure(
             incomplete: false,
             evaluated_tree: EvaluatedTree::default(),
             state_defaults: state_defaults.clone(),
+            runtime_program: Arc::new(RuntimeProgram::default()),
         },
     }
 }

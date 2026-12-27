@@ -286,6 +286,7 @@ impl StreamParser {
             incomplete: scan.incomplete,
             evaluated_tree: evaluation.tree,
             state_defaults: evaluation.state_defaults,
+            runtime_program: std::sync::Arc::new(evaluation.runtime_program),
         };
         StreamSnapshot {
             program,

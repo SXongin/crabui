@@ -143,6 +143,7 @@ pub(crate) fn merge_statements_with_options(
                 incomplete: false,
                 evaluated_tree: EvaluatedTree::default(),
                 state_defaults: state.values.clone(),
+                runtime_program: std::sync::Arc::new(super::RuntimeProgram::default()),
             },
         },
     }

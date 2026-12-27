@@ -7,6 +7,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::library::{
     ValidatedAction, ValidatedComponent, ValidatedFunction, ValidatedLibrary, ValidatedProp,
 };
+use crate::limits::Limits;
 use crate::value::{MAX_JSON_NESTING_DEPTH, Object, Value};
 
 use super::builtins;
@@ -30,6 +31,7 @@ pub(super) struct Evaluation {
     pub(super) tree: EvaluatedTree,
     pub(super) state_defaults: Object,
     pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) runtime_program: RuntimeProgram,
 }
 
 /// Seed state for one runtime-aware evaluation pass.
@@ -41,6 +43,254 @@ pub(super) struct Evaluation {
 pub(crate) struct EvalState {
     pub(crate) values: Object,
     pub(crate) pristine: BTreeSet<String>,
+}
+
+/// Compiled runtime action plan for one component action prop.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActionPlan {
+    pub(crate) steps: Vec<ActionStep>,
+}
+
+impl ActionPlan {
+    fn empty() -> Self {
+        Self { steps: Vec::new() }
+    }
+
+    fn single(step: ActionStep) -> Self {
+        Self { steps: vec![step] }
+    }
+}
+
+/// One compiled runtime action step in execution order.
+#[derive(Debug, Clone)]
+pub(crate) enum ActionStep {
+    Set(SetStep),
+    Reset(ResetStep),
+    Run {
+        target: String,
+    },
+    ContinueConversation {
+        message: String,
+        context: Option<Value>,
+    },
+    OpenUrl {
+        url: String,
+    },
+    CustomAction {
+        name: String,
+        params: Object,
+    },
+}
+
+/// Compiled `@Set` step retaining its value expression for runtime evaluation.
+#[derive(Debug, Clone)]
+pub(crate) struct SetStep {
+    target: String,
+    value: Box<Expr>,
+    loop_bindings: Vec<(String, Node)>,
+    statement_id: String,
+    error_path: String,
+}
+
+impl SetStep {
+    /// State variable name this step writes.
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+/// Compiled `@Reset` step retaining declared default expressions.
+#[derive(Debug, Clone)]
+pub(crate) struct ResetStep {
+    targets: Vec<ResetTarget>,
+    loop_bindings: Vec<(String, Node)>,
+}
+
+#[derive(Debug, Clone)]
+struct ResetTarget {
+    name: String,
+    default: Option<Box<Expr>>,
+    statement_id: String,
+    error_path: String,
+}
+
+/// Evaluation result of one `@Set` value expression.
+#[derive(Debug, Clone)]
+pub(crate) struct ExprEvaluation {
+    pub(crate) value: Value,
+    pub(crate) state: EvalState,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) limit_exceeded: bool,
+}
+
+/// Evaluation result of one `@Reset` step's declared defaults.
+#[derive(Debug, Clone)]
+pub(crate) struct ResetEvaluation {
+    pub(crate) values: Vec<(String, Value)>,
+    pub(crate) state: EvalState,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) limit_exceeded: bool,
+}
+
+/// Crate-private compiled action plans and statement ASTs retained by a
+/// rendered program for runtime action execution.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeProgram {
+    statements: Vec<StatementAst>,
+    plans: BTreeMap<(String, String), ActionPlan>,
+}
+
+impl RuntimeProgram {
+    /// Looks up the compiled plan for a component instance path and prop.
+    pub(crate) fn action_plan(&self, component_path: &str, prop: &str) -> Option<&ActionPlan> {
+        self.plans
+            .get(&(component_path.to_owned(), prop.to_owned()))
+    }
+
+    /// Evaluates a compiled `@Set` step's value expression against `seed`.
+    pub(crate) fn evaluate_set(
+        &self,
+        step: &SetStep,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_expr(
+            &step.value,
+            seed,
+            &step.loop_bindings,
+            library,
+            functions,
+            limits,
+            &step.statement_id,
+            &step.error_path,
+        )
+    }
+
+    /// Evaluates a compiled `@Reset` step's declared defaults against `seed`.
+    pub(crate) fn evaluate_reset(
+        &self,
+        step: &ResetStep,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ResetEvaluation {
+        let mut state = seed.clone();
+        let mut values = Vec::with_capacity(step.targets.len());
+        let mut diagnostics = Vec::new();
+        let mut limit_exceeded = false;
+        for target in &step.targets {
+            let value = match &target.default {
+                Some(expr) => {
+                    let evaluation = self.evaluate_expr(
+                        expr,
+                        &state,
+                        &step.loop_bindings,
+                        library,
+                        functions,
+                        limits,
+                        &target.statement_id,
+                        &target.error_path,
+                    );
+                    diagnostics.extend(evaluation.diagnostics);
+                    if evaluation.limit_exceeded {
+                        limit_exceeded = true;
+                        break;
+                    }
+                    state = evaluation.state;
+                    evaluation.value
+                }
+                None => Value::Null,
+            };
+            values.push((target.name.clone(), value));
+        }
+        ResetEvaluation {
+            values,
+            state,
+            diagnostics,
+            limit_exceeded,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_expr(
+        &self,
+        expr: &Expr,
+        seed: &EvalState,
+        loop_bindings: &[(String, Node)],
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+        statement_id: &str,
+        error_path: &str,
+    ) -> ExprEvaluation {
+        let asts: Vec<&StatementAst> = self.statements.iter().collect();
+        let mut last: HashMap<&str, usize> = HashMap::new();
+        for (index, ast) in asts.iter().enumerate() {
+            last.insert(ast.name.as_str(), index);
+        }
+        let statement_index = last.get(statement_id).copied().unwrap_or(0);
+        let mut evaluator = Evaluator {
+            asts: &asts,
+            last,
+            library,
+            functions,
+            state: seed.values.clone(),
+            pristine: seed.pristine.clone(),
+            unresolved: Vec::new(),
+            unresolved_set: HashSet::new(),
+            active: Vec::new(),
+            active_set: HashSet::new(),
+            diagnostics: Vec::new(),
+            max_traversal_depth: limits.max_nesting_depth(),
+            eval_depth: 0,
+            reported_limit: HashSet::new(),
+            loop_bindings: loop_bindings.to_vec(),
+            origins: BTreeMap::new(),
+            max_eval_steps: limits.max_eval_steps(),
+            eval_steps: 0,
+            step_exceeded: false,
+            streaming: false,
+            pending_index: None,
+            action_plans: BTreeMap::new(),
+        };
+        let ctx = EvalContext {
+            statement_id: statement_id.to_owned(),
+            statement_index,
+            instance_path: None,
+            error_path: error_path.to_owned(),
+            at_statement_root: false,
+        };
+        let result = evaluator.eval_expr(expr, &ctx);
+        let limit_exceeded = evaluator.step_exceeded;
+        let value = if limit_exceeded {
+            Value::Null
+        } else {
+            result.node.to_plain_value().unwrap_or(Value::Null)
+        };
+        let mut diagnostics = std::mem::take(&mut evaluator.diagnostics);
+        if limit_exceeded {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::LIMIT_EXCEEDED,
+                format!(
+                    "evaluation exceeds limit of {} steps",
+                    limits.max_eval_steps()
+                ),
+            ));
+        }
+        ExprEvaluation {
+            value,
+            state: EvalState {
+                values: evaluator.state,
+                pristine: evaluator.pristine,
+            },
+            diagnostics,
+            limit_exceeded,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +350,7 @@ pub(super) fn analyze_staged<'a>(
         step_exceeded: false,
         streaming,
         pending_index: stage.pending_index(),
+        action_plans: BTreeMap::new(),
     };
 
     evaluator.collect_static_unresolved();
@@ -222,6 +473,16 @@ pub(super) fn analyze_staged<'a>(
             .then_with(|| left.code().cmp(right.code()))
     });
 
+    let mut statements = Vec::new();
+    for (index, ast) in asts.iter().enumerate() {
+        if evaluator.last.get(ast.name.as_str()) == Some(&index) {
+            statements.push((*ast).clone());
+        }
+    }
+    let runtime_program = RuntimeProgram {
+        statements,
+        plans: std::mem::take(&mut evaluator.action_plans),
+    };
     Evaluation {
         entry,
         unresolved: evaluator.unresolved,
@@ -229,6 +490,7 @@ pub(super) fn analyze_staged<'a>(
         tree,
         state_defaults: evaluator.state,
         diagnostics,
+        runtime_program,
     }
 }
 
@@ -291,6 +553,7 @@ struct EvalResult {
     unresolved: bool,
     absent: bool,
     unknown_component: bool,
+    plan: Option<ActionPlan>,
 }
 
 #[derive(Clone)]
@@ -464,6 +727,7 @@ fn eval_step_failure(limit: usize, state_defaults: Object) -> Evaluation {
             codes::LIMIT_EXCEEDED,
             format!("evaluation exceeds limit of {limit} steps"),
         )],
+        runtime_program: RuntimeProgram::default(),
     }
 }
 
@@ -489,6 +753,7 @@ struct Evaluator<'a> {
     step_exceeded: bool,
     streaming: bool,
     pending_index: Option<usize>,
+    action_plans: BTreeMap<(String, String), ActionPlan>,
 }
 
 impl Evaluator<'_> {
@@ -510,6 +775,15 @@ impl Evaluator<'_> {
             self.state.insert(name.to_owned(), value);
             self.pristine.insert(name.to_owned());
         }
+    }
+
+    fn state_default_expr(&self, name: &str) -> Option<Expr> {
+        let &index = self.last.get(name)?;
+        let ast = *self.asts.get(index)?;
+        if ast.kind != StatementKind::State {
+            return None;
+        }
+        Some(ast.expr.clone())
     }
 
     fn collect_static_unresolved(&mut self) {
@@ -580,6 +854,7 @@ impl Evaluator<'_> {
                 unresolved: true,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         };
         let expr = self.asts[index].expr.clone();
@@ -620,6 +895,7 @@ impl Evaluator<'_> {
                 unresolved: false,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         if self.active.len() >= self.traversal_depth_limit() {
@@ -643,6 +919,7 @@ impl Evaluator<'_> {
             unresolved: true,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -660,6 +937,7 @@ impl Evaluator<'_> {
                 unresolved: false,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         };
         if self.active_set.contains(name) {
@@ -669,6 +947,7 @@ impl Evaluator<'_> {
                 unresolved: true,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         if self.active.len() >= self.traversal_depth_limit() {
@@ -678,6 +957,7 @@ impl Evaluator<'_> {
                 unresolved: true,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         let ref_ctx = ctx.for_referenced_statement(name, index);
@@ -763,6 +1043,7 @@ impl Evaluator<'_> {
             unresolved: true,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -777,7 +1058,7 @@ impl Evaluator<'_> {
             Expr::Literal(literal) => literal_result(literal),
             Expr::Reference { name, .. } => self.eval_reference_expr(name, ctx, value_position),
             Expr::Binding { name, value } => self.eval_binding_expr(name, value),
-            Expr::Array(items) => array_result(self.eval_array(items, ctx)),
+            Expr::Array(items) => self.eval_array(items, ctx),
             Expr::Object(entries) => self.eval_object_expr(entries, ctx),
             Expr::Call { target, args, .. } => self.eval_call(target, args, ctx, value_position),
             Expr::Group(inner) => self.eval_expr_positioned(inner, ctx, value_position),
@@ -836,6 +1117,7 @@ impl Evaluator<'_> {
             unresolved: false,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -864,6 +1146,7 @@ impl Evaluator<'_> {
             unresolved: false,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -879,6 +1162,7 @@ impl Evaluator<'_> {
             unresolved: inner.unresolved,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -942,6 +1226,7 @@ impl Evaluator<'_> {
             unresolved: left_result.unresolved || right_result.unresolved,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -1077,6 +1362,7 @@ impl Evaluator<'_> {
             unresolved: result.unresolved,
             absent: false,
             unknown_component: result.unknown_component,
+            plan: None,
         }
     }
 
@@ -1089,20 +1375,31 @@ impl Evaluator<'_> {
             unresolved: object_result.unresolved || index_result.unresolved,
             absent: false,
             unknown_component: object_result.unknown_component || index_result.unknown_component,
+            plan: None,
         }
     }
 
-    fn eval_array(&mut self, items: &[Expr], ctx: &EvalContext) -> Vec<Node> {
+    fn eval_array(&mut self, items: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut nodes = Vec::with_capacity(items.len());
+        let mut steps = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let element_ctx = ctx.with_array_element(index);
             let result = self.eval_value_position(item, &element_ctx);
             if result.unresolved || result.absent {
                 continue;
             }
+            if let Some(plan) = result.plan {
+                steps.extend(plan.steps);
+            }
             nodes.push(result.node);
         }
-        nodes
+        EvalResult {
+            node: Node::Array(nodes),
+            unresolved: false,
+            absent: false,
+            unknown_component: false,
+            plan: (!steps.is_empty()).then_some(ActionPlan { steps }),
+        }
     }
 
     #[inline(never)]
@@ -1138,6 +1435,7 @@ impl Evaluator<'_> {
             unresolved: false,
             absent: true,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -1187,6 +1485,7 @@ impl Evaluator<'_> {
                 unresolved: false,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         let mut evaluated = Vec::with_capacity(args.len());
@@ -1207,6 +1506,7 @@ impl Evaluator<'_> {
                 unresolved: true,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         EvalResult {
@@ -1214,12 +1514,14 @@ impl Evaluator<'_> {
             unresolved,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
     fn eval_action_wrapper(&mut self, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
         let mut calls = Vec::new();
+        let mut steps = Vec::new();
         for (index, argument) in args.iter().enumerate() {
             let argument_ctx = ctx.with_argument(index);
             let result = self.eval_value_position(argument, &argument_ctx);
@@ -1229,11 +1531,17 @@ impl Evaluator<'_> {
                     unresolved: true,
                     absent: false,
                     unknown_component: false,
+                    plan: None,
                 };
             }
             unresolved |= result.unresolved;
             if result.absent {
                 continue;
+            }
+            if let Some(plan) = result.plan {
+                if !result.unresolved {
+                    steps.extend(plan.steps);
+                }
             }
             collect_action_calls(&result.node, &mut calls);
         }
@@ -1242,11 +1550,13 @@ impl Evaluator<'_> {
             unresolved,
             absent: false,
             unknown_component: false,
+            plan: Some(ActionPlan { steps }),
         }
     }
 
     fn eval_builtin_action(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
+        let mut step = None;
         let call = match name {
             "Set" => {
                 let Some(target) = args.first().and_then(state_target_name) else {
@@ -1255,13 +1565,23 @@ impl Evaluator<'_> {
                 let Some(value_expr) = args.get(1) else {
                     return no_action(false);
                 };
-                let value = self.eval_value_position(value_expr, &ctx.with_argument(1));
+                let value_ctx = ctx.with_argument(1);
+                let value = self.eval_value_position(value_expr, &value_ctx);
                 unresolved |= value.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
                 }
                 if value.absent {
                     return no_action(unresolved);
+                }
+                if !unresolved {
+                    step = Some(ActionStep::Set(SetStep {
+                        target: target.clone(),
+                        value: Box::new(value_expr.clone()),
+                        loop_bindings: self.loop_bindings.clone(),
+                        statement_id: ctx.statement_id.clone(),
+                        error_path: value_ctx.error_path.clone(),
+                    }));
                 }
                 ActionCall::new("Set", vec![Node::Value(Value::String(target)), value.node])
             }
@@ -1270,18 +1590,33 @@ impl Evaluator<'_> {
                     return no_action(false);
                 }
                 let mut call_args = Vec::with_capacity(args.len());
+                let mut targets = Vec::with_capacity(args.len());
                 for argument in args {
                     let Some(target) = state_target_name(argument) else {
                         return no_action(false);
                     };
-                    call_args.push(Node::Value(Value::String(target)));
+                    call_args.push(Node::Value(Value::String(target.clone())));
+                    let default = self.state_default_expr(&target).map(Box::new);
+                    targets.push(ResetTarget {
+                        statement_id: target.clone(),
+                        name: target,
+                        default,
+                        error_path: String::new(),
+                    });
                 }
+                step = Some(ActionStep::Reset(ResetStep {
+                    targets,
+                    loop_bindings: self.loop_bindings.clone(),
+                }));
                 ActionCall::new("Reset", call_args)
             }
             "Run" => {
                 let Some(target) = args.first().and_then(statement_target_name) else {
                     return no_action(false);
                 };
+                step = Some(ActionStep::Run {
+                    target: target.clone(),
+                });
                 ActionCall::new("Run", vec![Node::Value(Value::String(target))])
             }
             "ToAssistant" => {
@@ -1296,7 +1631,9 @@ impl Evaluator<'_> {
                 if message.absent {
                     return no_action(unresolved);
                 }
+                let message_text = ops::to_string_coerced(&message.node);
                 let mut call_args = vec![message.node];
+                let mut context_value = None;
                 if let Some(context_expr) = args.get(1) {
                     let context = self.eval_value_position(context_expr, &ctx.with_argument(1));
                     unresolved |= context.unresolved;
@@ -1304,8 +1641,15 @@ impl Evaluator<'_> {
                         return step_exceeded_action();
                     }
                     if !context.absent && !matches!(context.node, Node::Value(Value::Null)) {
+                        context_value = context.node.to_plain_value();
                         call_args.push(context.node);
                     }
+                }
+                if !unresolved {
+                    step = Some(ActionStep::ContinueConversation {
+                        message: message_text,
+                        context: context_value,
+                    });
                 }
                 ActionCall::new("ToAssistant", call_args)
             }
@@ -1321,15 +1665,27 @@ impl Evaluator<'_> {
                 if url.absent {
                     return no_action(unresolved);
                 }
+                let url_text = ops::to_string_coerced(&url.node);
+                if !unresolved {
+                    step = Some(ActionStep::OpenUrl { url: url_text });
+                }
                 ActionCall::new("OpenUrl", vec![url.node])
             }
             _ => return no_action(false),
+        };
+        let plan = if unresolved {
+            ActionPlan::empty()
+        } else if let Some(step) = step {
+            ActionPlan::single(step)
+        } else {
+            ActionPlan::empty()
         };
         EvalResult {
             node: Node::Action(EvaluatedAction::single(call)),
             unresolved,
             absent: false,
             unknown_component: false,
+            plan: Some(plan),
         }
     }
 
@@ -1474,10 +1830,22 @@ impl Evaluator<'_> {
         while matches!(resolved.last(), Some(None)) {
             resolved.pop();
         }
+        let mut params = Object::new();
+        for (param, slot) in action.params.iter().zip(resolved.iter()) {
+            params.insert(param.name.clone(), slot.clone().unwrap_or(Value::Null));
+        }
         let call_args = resolved
-            .into_iter()
-            .map(|slot| Node::Value(slot.unwrap_or(Value::Null)))
+            .iter()
+            .map(|slot| Node::Value(slot.clone().unwrap_or(Value::Null)))
             .collect();
+        let plan = if unresolved {
+            ActionPlan::empty()
+        } else {
+            ActionPlan::single(ActionStep::CustomAction {
+                name: action.name.clone(),
+                params,
+            })
+        };
         EvalResult {
             node: Node::Action(EvaluatedAction::single(ActionCall::new(
                 action.name.clone(),
@@ -1486,6 +1854,7 @@ impl Evaluator<'_> {
             unresolved,
             absent: false,
             unknown_component: false,
+            plan: Some(plan),
         }
     }
 
@@ -1567,6 +1936,7 @@ impl Evaluator<'_> {
                             unresolved: true,
                             absent: false,
                             unknown_component: false,
+                            plan: None,
                         };
                     }
                     if result.absent {
@@ -1603,6 +1973,7 @@ impl Evaluator<'_> {
                 unresolved: true,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         if !call_valid {
@@ -1611,6 +1982,7 @@ impl Evaluator<'_> {
                 unresolved,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
 
@@ -1628,6 +2000,7 @@ impl Evaluator<'_> {
                 unresolved,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         };
         if !self.charge_step() {
@@ -1636,6 +2009,7 @@ impl Evaluator<'_> {
                 unresolved: true,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| implementation.call(&evaluated)));
@@ -1704,6 +2078,7 @@ impl Evaluator<'_> {
             unresolved,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -1886,6 +2261,7 @@ impl Evaluator<'_> {
                 unresolved: false,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         let arg_ctx = ctx.with_argument(0);
@@ -1897,6 +2273,7 @@ impl Evaluator<'_> {
                 unresolved,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         };
         let Some(var_name) = each_var_name(&args[1]) else {
@@ -1905,10 +2282,12 @@ impl Evaluator<'_> {
                 unresolved,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         };
         let template = &args[2];
         let mut output = Vec::with_capacity(items.len());
+        let mut steps = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
             if !self.charge_step() {
                 break;
@@ -1923,6 +2302,9 @@ impl Evaluator<'_> {
             if result.unresolved || result.absent {
                 continue;
             }
+            if let Some(plan) = result.plan {
+                steps.extend(plan.steps);
+            }
             output.push(result.node);
         }
         EvalResult {
@@ -1930,6 +2312,7 @@ impl Evaluator<'_> {
             unresolved,
             absent: false,
             unknown_component: false,
+            plan: (!steps.is_empty()).then_some(ActionPlan { steps }),
         }
     }
 
@@ -1978,6 +2361,7 @@ impl Evaluator<'_> {
                 unresolved: false,
                 absent: false,
                 unknown_component: false,
+                plan: None,
             };
         }
         if name == "Action" {
@@ -2012,6 +2396,7 @@ impl Evaluator<'_> {
             unresolved: false,
             absent: !computed,
             unknown_component: computed,
+            plan: None,
         }
     }
 
@@ -2059,6 +2444,7 @@ impl Evaluator<'_> {
             unresolved: false,
             absent: false,
             unknown_component: false,
+            plan: None,
         }
     }
 
@@ -2085,6 +2471,10 @@ impl Evaluator<'_> {
         ctx: &EvalContext,
     ) -> ComponentPropsOutcome {
         let hint = signature_hint(&component.name, &component.props);
+        let component_path = ctx
+            .instance_path
+            .clone()
+            .unwrap_or_else(|| component.name.clone());
         let mut props = Vec::new();
         let mut drop_component = false;
         for (index, prop_schema) in component.props.iter().enumerate() {
@@ -2093,8 +2483,21 @@ impl Evaluator<'_> {
             if self.step_exceeded {
                 return ComponentPropsOutcome::StepExceeded;
             }
+            let action_plan = evaluated.as_ref().and_then(|result| {
+                if result.unresolved {
+                    Some(ActionPlan::empty())
+                } else {
+                    result.plan.clone()
+                }
+            });
             match self.resolve_prop(component, prop_schema, &hint, evaluated, &prop_ctx) {
                 PropResolution::Keep(node) => {
+                    if matches!(node, Node::Action(_)) {
+                        if let Some(plan) = action_plan {
+                            self.action_plans
+                                .insert((component_path.clone(), prop_schema.name.clone()), plan);
+                        }
+                    }
                     props.push(EvaluatedProp::new(prop_schema.name.clone(), node));
                 }
                 PropResolution::Omit => {}
@@ -2124,6 +2527,7 @@ impl Evaluator<'_> {
                     unresolved: false,
                     absent: false,
                     unknown_component: false,
+                    plan: None,
                 });
             }
         }
@@ -2360,15 +2764,7 @@ fn literal_result(literal: &Literal) -> EvalResult {
         unresolved: false,
         absent: false,
         unknown_component: false,
-    }
-}
-
-fn array_result(nodes: Vec<Node>) -> EvalResult {
-    EvalResult {
-        node: Node::Array(nodes),
-        unresolved: false,
-        absent: false,
-        unknown_component: false,
+        plan: None,
     }
 }
 
@@ -2378,6 +2774,7 @@ fn resolved_result(node: Node) -> EvalResult {
         unresolved: false,
         absent: false,
         unknown_component: false,
+        plan: None,
     }
 }
 
@@ -2387,6 +2784,7 @@ fn absent_result() -> EvalResult {
         unresolved: false,
         absent: true,
         unknown_component: false,
+        plan: None,
     }
 }
 
@@ -2396,6 +2794,7 @@ fn unresolved_null_result() -> EvalResult {
         unresolved: true,
         absent: false,
         unknown_component: false,
+        plan: None,
     }
 }
 
@@ -2405,6 +2804,7 @@ fn no_action(unresolved: bool) -> EvalResult {
         unresolved,
         absent: false,
         unknown_component: false,
+        plan: None,
     }
 }
 
@@ -2414,6 +2814,7 @@ fn step_exceeded_action() -> EvalResult {
         unresolved: true,
         absent: false,
         unknown_component: false,
+        plan: None,
     }
 }
 
