@@ -383,6 +383,37 @@ fn unknown_non_field_and_malformed_field_change_targets_are_noops() {
 }
 
 #[test]
+fn streaming_pending_partial_state_references_do_not_leak_into_ready_state() {
+    let runtime = reference_runtime();
+    let source = "$name = \"Ada\"\n$note = \"\"\nroot = Stack([field, Text($name)])\nfield = Input(\"name\", \"Name\", $name)\n";
+    let cut = source.find("$name)]").expect("cut point") + "$n".len();
+    let (mut streaming, _) = runtime.streaming();
+    let preview = streaming.push_source(&source[..cut]);
+    assert_eq!(preview.mode, RuntimeMode::Streaming);
+    assert!(preview.effects.is_empty());
+    assert!(preview.events.is_empty());
+    let finished = streaming.push_source(&source[cut..]);
+    assert_eq!(finished.mode, RuntimeMode::Streaming);
+    let ready = streaming.finish_source();
+    assert_eq!(ready.mode, RuntimeMode::Ready);
+
+    let (batch, _) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(
+        streaming.snapshot().state(),
+        batch.snapshot().state(),
+        "partial pending identifiers must not leave stale state keys"
+    );
+    assert_eq!(
+        streaming.snapshot().evaluated_tree(),
+        batch.snapshot().evaluated_tree()
+    );
+    assert!(
+        streaming.snapshot().state().get("$n").is_none(),
+        "the partial `$n` identifier must not survive finish"
+    );
+}
+
+#[test]
 fn streaming_defaults_replace_pristine_values_until_user_writes_them() {
     let runtime = reference_runtime();
     let (mut session, _) = runtime.streaming();

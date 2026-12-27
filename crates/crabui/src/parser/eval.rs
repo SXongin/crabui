@@ -602,6 +602,17 @@ pub(super) fn analyze_staged<'a>(
 
     evaluator.collect_static_unresolved();
 
+    // Streaming previews recompute pristine defaults from the whole current
+    // source on every pass so partial pending identifiers cannot leak state
+    // keys into the final Ready snapshot; non-pristine user state stays fixed.
+    if streaming {
+        let pristine_keys: Vec<String> = evaluator.pristine.iter().cloned().collect();
+        for key in pristine_keys {
+            evaluator.state.remove(&key);
+        }
+        evaluator.pristine.clear();
+    }
+
     // Declared pristine keys are recomputed from scratch on every pass so a
     // new or completed default is evaluated in source order like a batch
     // parse, while non-pristine user state and keys whose declarations were

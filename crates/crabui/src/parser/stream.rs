@@ -151,12 +151,18 @@ impl StreamParser {
         if let Some(snapshot) = self.latched {
             return snapshot.program;
         }
+        let mut state = self.state;
+        let pristine_keys: Vec<String> = state.pristine.iter().cloned().collect();
+        for key in pristine_keys {
+            state.values.remove(&key);
+        }
+        state.pristine.clear();
         super::parse_with_state_and_limits(
             &self.source,
             &self.library,
             &self.functions,
             &self.limits,
-            &self.state,
+            &state,
         )
     }
 

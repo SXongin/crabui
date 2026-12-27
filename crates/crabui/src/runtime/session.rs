@@ -186,6 +186,7 @@ impl Session {
         let source = stream.source().to_owned();
         self.source = source;
         let program = stream.finish();
+        self.persisted = PersistedMessageState::default();
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
@@ -985,6 +986,7 @@ impl Session {
     fn commit_streaming(&mut self, program: ProgramSnapshot) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
         self.runtime_program = program.runtime_program().clone();
+        self.persisted = PersistedMessageState::default();
         self.persisted
             .update_from_evaluated(program.state_defaults());
         self.revision = self.revision.saturating_add(1);
