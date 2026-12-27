@@ -879,6 +879,9 @@ impl Session {
                     if evaluation.limit_exceeded {
                         return self.action_limit_abort(diagnostics, location);
                     }
+                    if evaluation.unresolved {
+                        continue;
+                    }
                     working.replace_eval_state(&evaluation.state);
                     let value = evaluation.value;
                     working.write_state(step.target(), value.clone());

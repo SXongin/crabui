@@ -169,6 +169,7 @@ pub(crate) struct ExprEvaluation {
     pub(crate) state: EvalState,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) limit_exceeded: bool,
+    pub(crate) unresolved: bool,
 }
 
 /// Evaluation result of one `@Reset` step's declared defaults.
@@ -435,6 +436,7 @@ impl RuntimeProgram {
                 state: seed.clone(),
                 diagnostics: Vec::new(),
                 limit_exceeded: false,
+                unresolved: false,
             };
         };
         self.evaluate_expr(
@@ -575,6 +577,7 @@ impl RuntimeProgram {
         };
         let result = evaluator.eval_expr(expr, &ctx);
         let limit_exceeded = evaluator.step_exceeded;
+        let unresolved = result.unresolved;
         let value = if limit_exceeded {
             Value::Null
         } else {
@@ -598,6 +601,7 @@ impl RuntimeProgram {
             },
             diagnostics,
             limit_exceeded,
+            unresolved,
         }
     }
 }
@@ -1898,6 +1902,154 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Computes a side-effect-free action-call summary for a deferred `@Set`
+    /// value without evaluating it through the revision budget or invoking
+    /// functions. Expressions containing any call or referencing a derived
+    /// statement are summarized with a deterministic `null` placeholder; the
+    /// retained [`SetStep`] still evaluates the full expression when the step
+    /// runs.
+    fn preview_set_value(&self, expr: &Expr) -> Option<Node> {
+        self.preview_set_value_at(expr, 0)
+    }
+
+    fn preview_set_value_at(&self, expr: &Expr, depth: usize) -> Option<Node> {
+        if depth >= HARD_EVAL_DEPTH_CEILING {
+            return None;
+        }
+        let next_depth = depth + 1;
+        match expr {
+            Expr::Literal(literal) => Some(Node::Value(literal_value(literal))),
+            Expr::Reference { name, .. } => {
+                if let Some(node) = self.lookup_loop_binding(name) {
+                    return Some(node.clone());
+                }
+                if name.starts_with('$') {
+                    return Some(Node::Value(
+                        self.state.get(name).cloned().unwrap_or(Value::Null),
+                    ));
+                }
+                None
+            }
+            Expr::Binding { name, .. } => Some(Node::Binding(Binding::new(name.clone()))),
+            Expr::Array(items) => {
+                let mut nodes = Vec::with_capacity(items.len());
+                for item in items {
+                    nodes.push(self.preview_set_value_at(item, next_depth)?);
+                }
+                Some(Node::Array(nodes))
+            }
+            Expr::Object(entries) => {
+                let mut converted = Vec::with_capacity(entries.len());
+                for (key, value) in entries {
+                    converted.push((key.clone(), self.preview_set_value_at(value, next_depth)?));
+                }
+                if converted
+                    .iter()
+                    .all(|(_, value)| value.to_plain_value().is_some())
+                {
+                    let mut object = Object::with_capacity(converted.len());
+                    for (key, value) in converted {
+                        object.insert(key, value.to_plain_value().unwrap_or(Value::Null));
+                    }
+                    Some(Node::Value(Value::Object(object)))
+                } else {
+                    Some(Node::Object(converted))
+                }
+            }
+            Expr::Call { .. } => None,
+            Expr::Group(inner) => self.preview_set_value_at(inner, next_depth),
+            Expr::Unary { op, expr } => {
+                let inner = self.preview_set_value_at(expr, next_depth)?;
+                let node = match op {
+                    UnaryOp::Not => Node::Value(Value::Bool(!ops::is_truthy(&inner))),
+                    UnaryOp::Negate => ops::negate(&inner),
+                };
+                Some(node)
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => match *op {
+                BinaryOp::Or => {
+                    let left = self.preview_set_value_at(left, next_depth)?;
+                    if ops::is_truthy(&left) {
+                        Some(left)
+                    } else {
+                        self.preview_set_value_at(right, next_depth)
+                    }
+                }
+                BinaryOp::And => {
+                    let left = self.preview_set_value_at(left, next_depth)?;
+                    if !ops::is_truthy(&left) {
+                        Some(left)
+                    } else {
+                        self.preview_set_value_at(right, next_depth)
+                    }
+                }
+                operation => {
+                    let left_node = self.preview_set_value_at(left, next_depth)?;
+                    let right_node = self.preview_set_value_at(right, next_depth)?;
+                    let loose_equal = if matches!(operation, BinaryOp::Equal | BinaryOp::NotEqual) {
+                        self.loose_equal_expressions(&left_node, &right_node, left, right)
+                    } else {
+                        false
+                    };
+                    let node = match operation {
+                        BinaryOp::Equal => Node::Value(Value::Bool(loose_equal)),
+                        BinaryOp::NotEqual => Node::Value(Value::Bool(!loose_equal)),
+                        BinaryOp::Greater => {
+                            Node::Value(Value::Bool(ops::greater(&left_node, &right_node)))
+                        }
+                        BinaryOp::Less => {
+                            Node::Value(Value::Bool(ops::less(&left_node, &right_node)))
+                        }
+                        BinaryOp::GreaterEqual => {
+                            Node::Value(Value::Bool(ops::greater_equal(&left_node, &right_node)))
+                        }
+                        BinaryOp::LessEqual => {
+                            Node::Value(Value::Bool(ops::less_equal(&left_node, &right_node)))
+                        }
+                        BinaryOp::Add => ops::add(&left_node, &right_node),
+                        BinaryOp::Subtract => ops::subtract(&left_node, &right_node),
+                        BinaryOp::Multiply => ops::multiply(&left_node, &right_node),
+                        BinaryOp::Divide => ops::divide(&left_node, &right_node),
+                        BinaryOp::Remainder => ops::remainder(&left_node, &right_node),
+                        BinaryOp::Or | BinaryOp::And => unreachable!(),
+                    };
+                    Some(node)
+                }
+            },
+            Expr::Ternary {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = self.preview_set_value_at(condition, next_depth)?;
+                if ops::is_truthy(&condition) {
+                    self.preview_set_value_at(then_branch, next_depth)
+                } else {
+                    self.preview_set_value_at(else_branch, next_depth)
+                }
+            }
+            Expr::Member { object, field } => {
+                let object = self.preview_set_value_at(object, next_depth)?;
+                if is_reserved_query_key(field) {
+                    Some(Node::Value(Value::Null))
+                } else {
+                    Some(ops::member(&object, field))
+                }
+            }
+            Expr::Index { object, index } => {
+                let object = self.preview_set_value_at(object, next_depth)?;
+                let index = self.preview_set_value_at(index, next_depth)?;
+                if is_reserved_query_key(&ops::to_string_coerced(&index)) {
+                    Some(Node::Value(Value::Null))
+                } else {
+                    Some(ops::index(&object, &index))
+                }
+            }
+        }
+    }
+
     fn eval_builtin_action(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
         let mut step = None;
@@ -1910,24 +2062,31 @@ impl Evaluator<'_> {
                     return no_action(false);
                 };
                 let value_ctx = ctx.with_argument(1);
-                let value = self.eval_value_position(value_expr, &value_ctx);
-                unresolved |= value.unresolved;
-                if self.step_exceeded {
-                    return step_exceeded_action();
+                let mut inner = value_expr;
+                while let Expr::Group(grouped) = inner {
+                    inner = grouped;
                 }
-                if value.absent {
-                    return no_action(unresolved);
+                if let Expr::Call {
+                    target: CallTarget::Component(reserved),
+                    ..
+                } = inner
+                {
+                    if reserved == "Query" || reserved == "Mutation" {
+                        let _ = self.reject_inline_reserved(reserved, &value_ctx);
+                        return no_action(false);
+                    }
                 }
-                if !unresolved {
-                    step = Some(ActionStep::Set(SetStep {
-                        target: target.clone(),
-                        value: Box::new(value_expr.clone()),
-                        loop_bindings: self.loop_bindings.clone(),
-                        statement_id: ctx.statement_id.clone(),
-                        error_path: value_ctx.error_path.clone(),
-                    }));
-                }
-                ActionCall::new("Set", vec![Node::Value(Value::String(target)), value.node])
+                let value_node = self
+                    .preview_set_value(value_expr)
+                    .unwrap_or_else(ops::null_value);
+                step = Some(ActionStep::Set(SetStep {
+                    target: target.clone(),
+                    value: Box::new(value_expr.clone()),
+                    loop_bindings: self.loop_bindings.clone(),
+                    statement_id: ctx.statement_id.clone(),
+                    error_path: value_ctx.error_path.clone(),
+                }));
+                ActionCall::new("Set", vec![Node::Value(Value::String(target)), value_node])
             }
             "Reset" => {
                 if args.is_empty() {
