@@ -5,8 +5,9 @@ mod common;
 
 use common::load_validated_library;
 use crabui::{
-    Command, HostEffect, HostEvent, InstancePath, MutationState, Object, PersistedMessageState,
-    Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, ToolCatalog, ToolKind, Value,
+    Command, HostEffect, HostEventKind, InstancePath, MutationState, Object, PersistedMessageState,
+    Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, ToolCatalog, ToolError, ToolKind,
+    ToolOutcome, Value,
 };
 
 fn runtime_with_tools(tools: &[&str]) -> Runtime {
@@ -140,9 +141,112 @@ fn mutation_starts_idle_and_run_emits_tool_call_loading_and_suspends() {
         text_at(&session, "root.children[1]"),
         Some(string("loading"))
     );
-    let _ = reference_runtime();
-    let _: Option<HostEvent> = None;
-    let _ = number(0.0);
-    let _: Option<Object> = None;
-    let _ = object(Vec::new());
+}
+
+#[test]
+fn success_resolution_updates_result_and_resumes_remaining_steps_in_order() {
+    let runtime = runtime_with_tools(&["createTicket", "fetchStats"]);
+    let source = r#"$note = "before"
+root = Stack([contact, statusText])
+contact = Form("contact", [noteField, send])
+noteField = Input("note", "Note", $note)
+send = Button("Send", Action([@Run(newTicket), @Set($note, "first"), @ToAssistant("one"), @Set($note, "second"), @ToAssistant("two"), @Run(stats)]))
+statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : "error"))
+newTicket = Mutation("createTicket", {title: "Bug"})
+stats = Query("fetchStats", {}, {count: 0})
+"#;
+    let (mut session, _) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("idle:clear")));
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0].children[1]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(triggered.events.is_empty());
+    let calls = tool_calls(&triggered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "createTicket");
+    let request_id = calls[0].request_id();
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("id", number(7.0))]))),
+    });
+    assert_eq!(resolved.mode, RuntimeMode::Ready);
+    assert_eq!(resolved.revision, 2);
+    assert!(resolved.diagnostics.is_empty(), "{:?}", resolved.diagnostics);
+
+    let calls = tool_calls(&resolved);
+    assert_eq!(
+        calls.len(),
+        1,
+        "resumed query effect only; original mutation call is not re-emitted"
+    );
+    assert_eq!(calls[0].tool(), "fetchStats");
+    assert_eq!(calls[0].kind(), ToolKind::Query);
+    assert_eq!(resolved.events.len(), 2);
+    let first = &resolved.events[0];
+    assert_eq!(
+        first.kind(),
+        &HostEventKind::ContinueConversation {
+            message: "one".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(first.form_name(), Some("contact"));
+    let form_state = first.form_state();
+    assert_eq!(form_state.get("$note"), None);
+    let note_entry = match form_state.get("note") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected form field entry, got {other:?}"),
+    };
+    assert_eq!(note_entry.get("value"), Some(&string("first")));
+    assert_eq!(note_entry.get("componentType"), Some(&string("input")));
+
+    let second = &resolved.events[1];
+    assert_eq!(
+        second.kind(),
+        &HostEventKind::ContinueConversation {
+            message: "two".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(second.form_name(), Some("contact"));
+    let note_entry = match second.form_state().get("note") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected form field entry, got {other:?}"),
+    };
+    assert_eq!(note_entry.get("value"), Some(&string("second")));
+
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Success);
+    assert!(status.is_success());
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("id", number(7.0))]))
+    );
+    assert_eq!(status.error(), None);
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("success:clear"))
+    );
+    assert_eq!(session.snapshot().state().get("$note"), Some(&string("second")));
+    let note_field = session
+        .snapshot()
+        .field_values()
+        .into_iter()
+        .find(|field| field.name() == "note")
+        .expect("note field");
+    assert_eq!(note_field.value(), &string("second"));
+    assert_eq!(
+        session
+            .snapshot()
+            .query_status("stats")
+            .expect("stats status")
+            .loading(),
+        true
+    );
 }
