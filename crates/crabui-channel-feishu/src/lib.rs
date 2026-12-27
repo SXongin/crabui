@@ -2,13 +2,14 @@
 //!
 //! The crate's model-facing contract is the Feishu component [`LibrarySpec`]
 //! returned by [`feishu_library`], the [`RuntimeProfile`] returned by
-//! [`feishu_profile`], and the Feishu system prompt generated from the core
-//! OpenUI 1.0 prompt rules.
+//! [`feishu_profile`], and the Feishu system prompt returned by
+//! [`feishu_system_prompt`].
 
 #![forbid(unsafe_code)]
 
 mod library;
 mod profile;
+mod prompt;
 
 pub use crabui::prompt::ToolDescriptor;
 pub use crabui::{
@@ -18,6 +19,7 @@ pub use crabui::{
 };
 pub use library::feishu_library;
 pub use profile::feishu_profile;
+pub use prompt::feishu_system_prompt;
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
