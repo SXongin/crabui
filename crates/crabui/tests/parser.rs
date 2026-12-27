@@ -179,6 +179,34 @@ fn as_component(node: &Node) -> &crabui::parser::ComponentInstance {
 }
 
 #[test]
+fn double_quoted_unicode_escapes_decode_json_surrogate_pairs_and_replace_lone_surrogates() {
+    let library = load_validated_library();
+    let cases = [
+        (r#"root = Text("\uD83D\uDE00")"#, "😀"),
+        (r#"root = Text("a\uD83D\uDE00b\u0041c")"#, "a😀bAc"),
+        (r#"root = Text("\uD83D\uDE00\uD83D\uDE00")"#, "😀😀"),
+        (r#"root = Text("\uD83Dx")"#, "\u{FFFD}x"),
+        (r#"root = Text("\uDE00x")"#, "\u{FFFD}x"),
+        (r#"root = Text("\uD83D\u0041")"#, "\u{FFFD}A"),
+        (r#"root = Text("\uD83D\uD83D")"#, "\u{FFFD}\u{FFFD}"),
+        (r#"root = Text("\u12")"#, r"\u12"),
+        (r#"root = Text("\uZZZZ")"#, r"\uZZZZ"),
+        (r#"root = Text("\uD83D\u12")"#, "\u{FFFD}\\u12"),
+        (r#"root = Text('\uD83D\uDE00')"#, "uD83DuDE00"),
+    ];
+    for (source, expected) in cases {
+        let snapshot = parse(source, &library);
+        let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+        let text = root.prop("text").expect("text prop");
+        assert_eq!(
+            text,
+            &Node::Value(Value::String(expected.to_owned())),
+            "source {source:?}"
+        );
+    }
+}
+
+#[test]
 fn evaluated_tree_exposes_ordered_props_children_and_deterministic_paths() {
     let library = load_validated_library();
     let source = "root = Stack([t])\nt = Text(\"Hi\")\n";

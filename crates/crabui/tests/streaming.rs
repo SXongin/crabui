@@ -44,6 +44,36 @@ fn stream_parser_accumulates_chunks_and_finish_equals_batch_parse() {
 }
 
 #[test]
+fn streaming_surrogate_pair_escape_completes_across_chunks() {
+    let library = load_validated_library();
+    let mut parser = StreamParser::new(&library);
+    let first = parser.push("root = Stack([t])\nt = Text(\"\\uD83");
+    assert!(first.is_incomplete());
+    assert_eq!(
+        first
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some(r"\uD83")
+    );
+    let second = parser.push("D\\uDE00\")");
+    assert!(!second.is_incomplete());
+    assert_eq!(
+        second
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("😀")
+    );
+    let joined = "root = Stack([t])\nt = Text(\"\\uD83D\\uDE00\")";
+    assert_eq!(parser.finish(), parse(joined, &library));
+}
+
+#[test]
 fn pending_tail_implicitly_closes_strings_escapes_and_brackets() {
     let library = load_validated_library();
 
