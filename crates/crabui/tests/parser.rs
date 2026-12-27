@@ -806,6 +806,52 @@ fn zero_configured_nesting_limit_allows_depth_above_default_and_reports_stack_ce
 }
 
 #[test]
+fn configured_nesting_limit_above_stack_ceiling_is_clamped_and_reports_effective_bound() {
+    let library = load_validated_library();
+    let limits = Limits::default().with_max_nesting_depth(10_000);
+    let depth = 10_000usize;
+    for (open, close) in [("[", "]"), ("(", ")")] {
+        let source = format!(
+            "root = Text(\"ok\")\ndeep = {}1{}\n",
+            open.repeat(depth),
+            close.repeat(depth)
+        );
+        assert!(source.len() <= Limits::default().max_source_bytes());
+        let snapshot = parse_with(&source, &library, &limits);
+        assert_eq!(
+            snapshot
+                .statements()
+                .iter()
+                .map(|statement| statement.name())
+                .collect::<Vec<_>>(),
+            ["root"]
+        );
+        let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+        assert_eq!(root.component(), "Text");
+        let diagnostic = snapshot
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+            .expect("stack-safety ceiling diagnostic");
+        assert_eq!(diagnostic.statement_id(), Some("deep"));
+        assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+        assert_eq!(diagnostic.severity(), None);
+        assert!(
+            diagnostic.message().contains("stack-safety ceiling of 128"),
+            "configured limit above ceiling must report effective bound: {}",
+            diagnostic.message()
+        );
+        assert!(!diagnostic.message().contains("10000"));
+        assert!(
+            snapshot
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
+        );
+    }
+}
+
+#[test]
 fn zero_configured_reference_limit_reports_stack_safety_ceiling() {
     let library = load_validated_library();
     let mut source = String::from("root = Stack([a1099])\n");

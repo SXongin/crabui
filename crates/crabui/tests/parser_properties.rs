@@ -48,4 +48,45 @@ proptest! {
         );
         prop_assert!(small.statements().len() <= 2);
     }
+
+    #[test]
+    fn configured_nesting_limits_above_ceiling_stay_bounded_and_total(
+        configured in prop_oneof![
+            Just(129usize),
+            Just(1_000usize),
+            Just(10_000usize),
+            Just(usize::MAX),
+        ],
+        depth in 129usize..=260usize,
+        grouped in any::<bool>(),
+    ) {
+        let library = load_validated_library();
+        let (open, close) = if grouped { ("(", ")") } else { ("[", "]") };
+        let source = format!(
+            "root = Text(\"ok\")\ndeep = {}1{}\n",
+            open.repeat(depth),
+            close.repeat(depth)
+        );
+        let limits = Limits::default().with_max_nesting_depth(configured);
+        let snapshot = parse_with(&source, &library, &limits);
+        let repeated = parse_with(&source, &library, &limits);
+        prop_assert_eq!(&snapshot, &repeated);
+        prop_assert_eq!(snapshot.statements().len(), 1);
+        prop_assert!(snapshot.evaluated_tree().root().is_some());
+        let diagnostic = snapshot
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.code() == "limit-exceeded");
+        prop_assert!(diagnostic.is_some());
+        let diagnostic = diagnostic.unwrap();
+        prop_assert_eq!(diagnostic.statement_id(), Some("deep"));
+        prop_assert!(diagnostic.message().contains("stack-safety ceiling of 128"));
+        prop_assert!(!diagnostic.message().contains(&configured.to_string()));
+        prop_assert!(
+            snapshot
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.code() != "parse-exception")
+        );
+    }
 }

@@ -444,6 +444,51 @@ fn statement_count_limit_latches_stream_and_finish_matches_batch() {
 }
 
 #[test]
+fn streaming_nesting_limit_above_stack_ceiling_uses_effective_bound() {
+    let library = load_validated_library();
+    let limits = Limits::default().with_max_nesting_depth(10_000);
+    let depth = 200usize;
+    let source = format!(
+        "root = Text(\"ok\")\ndeep = {}1{}\ntail = Text(\"x\")\n",
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
+    let mut parser = StreamParser::with_limits(&library, &limits);
+    let snapshot = parser.push(&source);
+    let streaming_diagnostic = snapshot
+        .program()
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code() == "limit-exceeded" && diagnostic.statement_id() == Some("deep")
+        })
+        .expect("completed nesting limit diagnostic should surface");
+    assert!(
+        streaming_diagnostic
+            .message()
+            .contains("stack-safety ceiling of 128"),
+        "streaming must report effective bound: {}",
+        streaming_diagnostic.message()
+    );
+    assert!(!streaming_diagnostic.message().contains("10000"));
+
+    let finished = parser.finish();
+    assert_eq!(finished, parse_with(&source, &library, &limits));
+    let completed_diagnostic = finished
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code() == "limit-exceeded" && diagnostic.statement_id() == Some("deep")
+        })
+        .expect("finished nesting limit diagnostic");
+    assert!(
+        completed_diagnostic
+            .message()
+            .contains("stack-safety ceiling of 128")
+    );
+}
+
+#[test]
 fn zero_limits_disable_streaming_bounds() {
     let library = load_validated_library();
     let limits = Limits::default()
