@@ -191,11 +191,11 @@ impl Session {
         stream.set_runtime_state(seed);
         let source = stream.source().to_owned();
         self.source = source;
-        let program = stream.finish();
+        let mut budget = EvalBudget::new(&self.config.limits);
+        let program = stream.finish_with_budget(&mut budget);
         let persisted = PersistedMessageState::default();
         let next_request_id = self.next_request_id;
         let next_revision = self.revision.saturating_add(1);
-        let mut budget = EvalBudget::new(&self.config.limits);
         self.commit_ready(
             program,
             QueryRuntime::new(),

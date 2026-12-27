@@ -1216,6 +1216,75 @@ fn source_replacement_query_evaluation_step_overflow_aborts_atomically() {
 }
 
 #[test]
+fn streaming_finish_cumulative_evaluation_step_overflow_aborts_atomically_and_recovers() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(8);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    // Final evaluation of the streamed source consumes almost the whole step
+    // budget (7 of 8 steps); starting its query needs one more step and then
+    // overflows when its arguments are evaluated. Each phase alone would stay
+    // under the limit, so the budget must span finish and the Ready commit.
+    let source = "$kept = \"value\"\nroot = Stack([Text(\"ok\"), Text(\"hi\")])\nq = Query(\"get\", { marker: 1 })\n";
+    let (mut session, _) = runtime.streaming();
+    let pushed = session.push_source(source);
+    assert_eq!(pushed.mode, RuntimeMode::Streaming);
+    assert!(
+        pushed
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        pushed.diagnostics
+    );
+    assert!(
+        session.snapshot().evaluated_tree().root().is_some(),
+        "streamed preview must evaluate within the step limit: {:?}",
+        session.snapshot().diagnostics()
+    );
+    let persisted_before = session.persisted_state();
+    assert!(persisted_before != PersistedMessageState::default());
+
+    let finished = session.finish_source();
+    assert_eq!(finished.mode, RuntimeMode::Ready);
+    assert_eq!(finished.revision, pushed.revision + 1);
+    assert!(finished.effects.is_empty(), "{:?}", finished.effects);
+    assert!(finished.events.is_empty(), "{:?}", finished.events);
+    assert!(
+        finished
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        finished.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let recovered =
+        session.replace_source("$kept = \"value\"\nroot = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, finished.revision + 1);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert!(recovered.effects.is_empty());
+    assert!(recovered.events.is_empty());
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert_eq!(
+        session.snapshot().state().get("$kept"),
+        Some(&string("value"))
+    );
+}
+
+#[test]
 fn query_default_evaluation_step_overflow_aborts_atomically() {
     let mut config = RuntimeConfig::default();
     config.profile = RuntimeProfile::reference();
