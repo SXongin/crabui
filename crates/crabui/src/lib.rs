@@ -23,16 +23,22 @@
 #![forbid(unsafe_code)]
 
 pub mod diagnostics;
+pub mod effects;
 pub mod library;
 pub mod limits;
 pub mod message;
 pub mod parser;
 pub mod prompt;
+pub mod runtime;
 pub mod serialize;
 pub mod validation;
 pub mod value;
 
 pub use diagnostics::{Diagnostic, DiagnosticSource, Span};
+pub use effects::{
+    Command, HostEffect, HostEvent, HostEventKind, RefreshSchedule, RequestId, ToolCatalog,
+    ToolError, ToolKind, ToolOutcome, ToolRequest,
+};
 pub use library::{
     ComponentGroup, LibraryEntry, LibrarySpec, SpecError, SpecErrors, ValidatedLibrary,
 };
@@ -45,6 +51,10 @@ pub use parser::{
     merge_statements, parse, parse_with, parse_with_functions, parse_with_functions_and_limits,
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
+pub use runtime::{
+    ConfigError, FieldComponentProfile, FormComponentProfile, Runtime, RuntimeConfig, RuntimeMode,
+    RuntimeProfile, Session, TriggerActionProfile,
+};
 pub use serialize::{serialize, serialize_tree};
 pub use validation::{ValidationResult, ValidationRule, validate_value};
 pub use value::{Number, Object, Value};
