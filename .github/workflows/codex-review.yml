@@ -38,7 +38,8 @@
 #
 # Linked issues: the prompt carries every issue the PR references — the body's
 # closing/ref keywords and the commits' `Refs:` trailers, deduplicated, body
-# references first, capped (`CODEX_MAX_LINKED_ISSUES`). A PR that references
+# references first, capped (`CODEX_MAX_LINKED_ISSUES`, default 16 so
+# multi-ticket specs referencing more than 8 issues fit). A PR that references
 # nothing, or whose reference cannot be fetched, fails the prompt step before
 # Codex runs: the sandboxed reviewer can fetch nothing itself, and a review
 # that never saw a spec must not look complete. `edited` stays in the trigger
@@ -263,7 +264,9 @@ jobs:
 
           # The prompt embeds at most this many issues; further references are
           # listed by number only, so a reference never disappears silently.
-          : "${CODEX_MAX_LINKED_ISSUES:=8}"
+          # Multi-ticket specs can reference more than 8 issues (ten tickets
+          # plus the spec issue), so the default leaves headroom above 8.
+          : "${CODEX_MAX_LINKED_ISSUES:=16}"
 
           # The issue numbers stdin references with a closing/ref keyword, in
           # first-seen order and deduplicated, one per line; nothing when there
