@@ -53,35 +53,94 @@ fn has_runtime_error(result: &crabui_channel_feishu::RenderResult) -> bool {
     })
 }
 
-#[test]
-fn streaming_rejects_interactions_without_side_effects() {
-    let channel = channel_with_tools(&[]);
-    let (mut session, opened) = channel.open_streaming();
-    let pushed = session.push_source("root = Root([])");
-    let before = pushed.record.clone();
+fn refresh_schedules(effects: &[HostEffect]) -> Vec<&crabui_channel_feishu::RefreshSchedule> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            HostEffect::Refresh(schedule) => Some(schedule),
+            HostEffect::ToolCall(_) => None,
+        })
+        .collect()
+}
 
-    for result in [
+const STREAMING_SOURCE: &str = "$count = 0
+$name = \"\"
+root = Root([label, input, actions])
+label = Section(\"Count: \" + $count)
+input = TextInput(\"Name\", $name)
+actions = Actions([go])
+go = Button(\"Go\", Action([@Set($count, $count + 1)]))
+items = Query(\"fetch\", {n: $count}, {n: 0})
+";
+
+#[test]
+fn streaming_rejects_interactions_and_commands_without_side_effects() {
+    let channel = channel_with_tools(&["fetch"]);
+    let (mut session, opened) = channel.open_streaming();
+    let pushed = session.push_source(STREAMING_SOURCE);
+    assert_ne!(pushed.card, opened.card);
+    let before_snapshot = session.snapshot().clone();
+    let before_record = session.record();
+    let before_forms = pushed.forms.clone();
+
+    let rejections = [
         session.apply_interaction(Interaction {
-            action_id: Some("root".to_owned()),
+            action_id: Some("root.children[2].items[0]".to_owned()),
             value: None,
             patch: None,
         }),
-        session.apply_action("root"),
-        session.submit_form("root", patch(vec![])),
-    ] {
-        assert_eq!(result.card, opened.card);
-        assert_eq!(result.record, before);
+        session.apply_interaction(Interaction {
+            action_id: Some("root.children[1]".to_owned()),
+            value: Some(string("blocked")),
+            patch: None,
+        }),
+        session.apply_interaction(Interaction {
+            action_id: Some("root.children[2].items[0]".to_owned()),
+            value: Some(string("v")),
+            patch: Some(patch(vec![("name", string("n"))])),
+        }),
+        session.apply_action("root.children[2].items[0]"),
+        session.apply_action(""),
+        session.submit_form("root.children[0]", patch(vec![])),
+        session.dispatch_command(Command::Refresh {
+            query: "items".to_owned(),
+        }),
+        session.dispatch_command(Command::ResolveTool {
+            request_id: RequestId::new(999),
+            outcome: ToolOutcome::Success(Value::Null),
+        }),
+    ];
+    for result in rejections {
+        assert_eq!(result.card, pushed.card);
+        assert_eq!(result.record, before_record);
         assert!(result.effects.is_empty());
         assert!(result.events.is_empty());
-        assert!(has_runtime_error(&result), "{:?}", result.diagnostics);
-        assert!(
-            session
-                .snapshot()
-                .diagnostics()
-                .iter()
-                .all(|diagnostic| diagnostic.code() != "runtime-error")
-        );
+        assert_eq!(result.forms, before_forms);
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_runtime_error(&result.diagnostics[0]);
+        assert_eq!(session.snapshot(), &before_snapshot);
+        assert_eq!(session.record(), before_record);
+        assert!(session.snapshot().diagnostics().is_empty());
     }
+
+    let finished = session.finish_source();
+    assert!(
+        finished.diagnostics.is_empty(),
+        "{:?}",
+        finished.diagnostics
+    );
+    let calls = tool_calls(&finished.effects);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "fetch");
+    assert_eq!(finished.record.source, STREAMING_SOURCE);
+
+    let applied = session.apply_action("root.children[2].items[0]");
+    assert!(applied.diagnostics.is_empty(), "{:?}", applied.diagnostics);
+    assert_eq!(session.snapshot().state().get("$count"), Some(&number(1.0)));
+    assert_eq!(
+        applied.card.as_json()["body"]["elements"][0]["content"],
+        "Count: 1"
+    );
 }
 
 #[test]
@@ -422,4 +481,370 @@ items = Query("fetch", {n: $count, name: $name}, {n: 0})
         resolved.card.as_json()["body"]["elements"][2]["content"],
         "Count: 9 · Grace"
     );
+}
+
+#[test]
+fn apply_action_and_submit_form_are_thin_sugar_over_apply_interaction() {
+    let channel = channel_with_tools(&[]);
+    let source = r#"$count = 0
+$name = ""
+$saved = "no"
+root = Root([frm, actions, status])
+frm = Form("Task", "Save", [TextInput("Name", $name)], Action([@Set($saved, "yes")]))
+actions = Actions([inc])
+inc = Button("+1", Action([@Set($count, $count + 1)]))
+status = Section("Count: " + $count + " · Saved: " + $saved)
+"#;
+    let (mut direct_action, _) = channel.open_ready(&MessageRecord::new(source));
+    let (mut sugar_action, _) = channel.open_ready(&MessageRecord::new(source));
+
+    let from_sugar = sugar_action.apply_action("root.children[1].items[0]");
+    let from_primitive = direct_action.apply_interaction(Interaction {
+        action_id: Some("root.children[1].items[0]".to_owned()),
+        value: None,
+        patch: None,
+    });
+    assert_eq!(from_sugar, from_primitive);
+    assert_eq!(sugar_action.snapshot(), direct_action.snapshot());
+    assert_eq!(
+        from_sugar.card.as_json()["body"]["elements"][2]["content"],
+        "Count: 1 · Saved: no"
+    );
+
+    let form_patch = patch(vec![
+        ("name", string("Ada")),
+        ("unknown", string("ignored")),
+        ("$name", string("not-a-field-name")),
+    ]);
+    let from_form_sugar = sugar_action.submit_form("root.children[0]", form_patch.clone());
+    let from_form_primitive = direct_action.apply_interaction(Interaction {
+        action_id: Some("root.children[0]".to_owned()),
+        value: None,
+        patch: Some(form_patch),
+    });
+    assert_eq!(from_form_sugar, from_form_primitive);
+    assert_eq!(sugar_action.snapshot(), direct_action.snapshot());
+    assert_eq!(
+        sugar_action.snapshot().state().get("$name"),
+        Some(&string("Ada"))
+    );
+    assert_eq!(
+        sugar_action.snapshot().state().get("$saved"),
+        Some(&string("yes"))
+    );
+    assert_eq!(
+        from_form_sugar.card.as_json()["body"]["elements"][2]["content"],
+        "Count: 1 · Saved: yes"
+    );
+}
+
+#[test]
+fn malformed_interactions_leave_session_unchanged_and_are_one_shot() {
+    let source = r#"$count = 0
+$name = ""
+root = Root([label, input, actions, status])
+label = Section("Count: " + $count)
+input = TextInput("Name", $name)
+actions = Actions([inc])
+inc = Button("+1", Action([@Set($count, $count + 1)]))
+status = Section(123)
+"#;
+    let (mut session, opened) = ready_session(source);
+    let before_snapshot = session.snapshot().clone();
+    let before_record = session.record();
+    let before_diagnostics = session.snapshot().diagnostics().to_vec();
+    assert_eq!(opened.diagnostics, before_diagnostics);
+    assert!(!before_diagnostics.is_empty());
+    let before_forms = opened.forms.clone();
+
+    let malformed = [
+        Interaction {
+            action_id: Some("root.children[2].items[0]".to_owned()),
+            value: Some(string("v")),
+            patch: Some(patch(vec![("name", string("n"))])),
+        },
+        Interaction {
+            action_id: None,
+            value: None,
+            patch: None,
+        },
+        Interaction {
+            action_id: None,
+            value: Some(string("v")),
+            patch: None,
+        },
+        Interaction {
+            action_id: None,
+            value: None,
+            patch: Some(patch(vec![("name", string("n"))])),
+        },
+        Interaction {
+            action_id: Some(String::new()),
+            value: None,
+            patch: None,
+        },
+        Interaction {
+            action_id: Some(String::new()),
+            value: Some(string("v")),
+            patch: None,
+        },
+        Interaction {
+            action_id: Some(String::new()),
+            value: None,
+            patch: Some(patch(vec![("name", string("n"))])),
+        },
+        Interaction {
+            action_id: Some("root.children[99]".to_owned()),
+            value: None,
+            patch: Some(patch(vec![("name", string("n"))])),
+        },
+        Interaction {
+            action_id: Some("root.children[1]".to_owned()),
+            value: None,
+            patch: Some(patch(vec![("name", string("n"))])),
+        },
+        Interaction {
+            action_id: Some("root.children[1]".to_owned()),
+            value: None,
+            patch: None,
+        },
+    ];
+
+    for interaction in malformed {
+        let result = session.apply_interaction(interaction);
+        assert_eq!(result.card, opened.card);
+        assert_eq!(result.record, before_record);
+        assert_eq!(result.record.state, before_record.state);
+        assert!(result.effects.is_empty());
+        assert!(result.events.is_empty());
+        assert_eq!(result.forms, before_forms);
+        assert_eq!(
+            result.diagnostics.len(),
+            before_diagnostics.len() + 1,
+            "{:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            &result.diagnostics[..before_diagnostics.len()],
+            before_diagnostics.as_slice()
+        );
+        assert_runtime_error(result.diagnostics.last().expect("one-shot error"));
+        assert_eq!(session.snapshot(), &before_snapshot);
+        assert_eq!(session.record(), before_record);
+        assert_eq!(session.snapshot().revision(), before_snapshot.revision());
+        assert_eq!(
+            session.snapshot().diagnostics(),
+            before_diagnostics.as_slice()
+        );
+    }
+
+    let cleaned = session.apply_action("root.children[2].items[0]");
+    assert!(
+        cleaned
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "runtime-error"),
+        "one-shot malformed diagnostics must not persist: {:?}",
+        cleaned.diagnostics
+    );
+    assert_eq!(
+        cleaned.diagnostics, before_diagnostics,
+        "only persistent snapshot diagnostics remain"
+    );
+    assert_eq!(
+        session.snapshot().revision(),
+        before_snapshot.revision() + 1
+    );
+    assert_eq!(session.snapshot().state().get("$count"), Some(&number(1.0)));
+    assert_eq!(
+        cleaned.card.as_json()["body"]["elements"][0]["content"],
+        "Count: 1"
+    );
+    assert_eq!(cleaned.record, session.record());
+}
+
+#[test]
+fn parseable_unknown_targets_delegate_to_core_diagnostic_noops() {
+    let source = r#"$count = 0
+$name = ""
+root = Root([label, input, actions])
+label = Section("Count: " + $count)
+input = TextInput("Name", $name)
+actions = Actions([inc])
+inc = Button("+1", Action([@Set($count, $count + 1)]))
+"#;
+    let (mut session, opened) = ready_session(source);
+    assert!(opened.diagnostics.is_empty(), "{:?}", opened.diagnostics);
+    let before_snapshot = session.snapshot().clone();
+    let before_record = session.record();
+    let before_forms = opened.forms.clone();
+
+    let cases: [(&str, bool, &str); 4] = [
+        ("missing.action", false, "unknown action instance"),
+        ("root.children[0]", false, "has no trigger action"),
+        ("missing.field", true, "unknown field instance"),
+        ("root.children[0]", true, "is not a field component"),
+    ];
+
+    for (path, field_change, message_fragment) in cases {
+        let result = if field_change {
+            session.apply_interaction(Interaction {
+                action_id: Some(path.to_owned()),
+                value: Some(string("value")),
+                patch: None,
+            })
+        } else {
+            session.apply_action(path)
+        };
+        assert_eq!(result.card, opened.card, "{path}");
+        assert_eq!(result.record, before_record, "{path}");
+        assert!(result.effects.is_empty(), "{path}");
+        assert!(result.events.is_empty(), "{path}");
+        assert_eq!(result.forms, before_forms, "{path}");
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "{path}: {:?}",
+            result.diagnostics
+        );
+        assert_runtime_error(&result.diagnostics[0]);
+        assert_eq!(result.diagnostics[0].path(), Some(path), "{path}");
+        assert!(
+            result.diagnostics[0].message().contains(message_fragment),
+            "{path}: {:?}",
+            result.diagnostics[0]
+        );
+        assert_eq!(session.snapshot(), &before_snapshot, "{path}");
+        assert_eq!(session.record(), before_record, "{path}");
+    }
+
+    let cleaned = session.apply_action("root.children[2].items[0]");
+    assert!(cleaned.diagnostics.is_empty(), "{:?}", cleaned.diagnostics);
+    assert_eq!(session.snapshot().state().get("$count"), Some(&number(1.0)));
+}
+
+#[test]
+fn dispatch_command_resolves_query_updates_forms_and_refresh_schedule() {
+    let channel = channel_with_tools(&["fetch"]);
+    let source = r#"$count = 1
+$name = "Ada"
+root = Root([frm, status])
+frm = Form(items.name, "Save", [TextInput("Name", $name)], Action([@Set($name, $name)]))
+status = Section("Count: " + items.n)
+items = Query("fetch", {n: $count}, {name: "draftForm", n: 0}, 5)
+"#;
+    let (mut session, opened) = channel.open_ready(&MessageRecord::new(source));
+    assert!(opened.diagnostics.is_empty(), "{:?}", opened.diagnostics);
+    assert_eq!(opened.record, session.record());
+    assert_eq!(opened.record.source, source);
+    assert_eq!(opened.forms.len(), 1);
+    assert_eq!(opened.forms[0].name(), "draftForm");
+
+    let calls = tool_calls(&opened.effects);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "fetch");
+    assert_eq!(calls[0].arguments().get("n"), Some(&number(1.0)));
+    let first_request = calls[0].request_id();
+    let schedules = refresh_schedules(&opened.effects);
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].query(), "items");
+    assert_eq!(schedules[0].generation(), 1);
+    assert_eq!(schedules[0].interval_seconds(), 5.0);
+    assert_eq!(
+        opened.card.as_json()["body"]["elements"][1]["content"],
+        "Count: 0"
+    );
+
+    let resolved = session.dispatch_command(Command::ResolveTool {
+        request_id: first_request,
+        outcome: ToolOutcome::Success(Value::Object(patch(vec![
+            ("name", string("resolvedForm")),
+            ("n", number(7.0)),
+        ]))),
+    });
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert!(resolved.effects.is_empty(), "{:?}", resolved.effects);
+    assert!(resolved.events.is_empty());
+    assert_eq!(resolved.record, session.record());
+    assert_eq!(resolved.forms, session.snapshot().forms());
+    assert_eq!(resolved.forms.len(), 1);
+    assert_eq!(resolved.forms[0].name(), "resolvedForm");
+    assert_eq!(
+        resolved.card.as_json()["body"]["elements"][1]["content"],
+        "Count: 7"
+    );
+
+    let refreshed = session.dispatch_command(Command::Refresh {
+        query: "items".to_owned(),
+    });
+    assert!(
+        refreshed.diagnostics.is_empty(),
+        "{:?}",
+        refreshed.diagnostics
+    );
+    assert!(refreshed.events.is_empty());
+    assert_eq!(refreshed.record, session.record());
+    assert_eq!(refreshed.forms, session.snapshot().forms());
+    let calls = tool_calls(&refreshed.effects);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "fetch");
+    assert_eq!(calls[0].arguments().get("n"), Some(&number(1.0)));
+    assert_ne!(calls[0].request_id(), first_request);
+    let refresh_request = calls[0].request_id();
+    let schedules = refresh_schedules(&refreshed.effects);
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].query(), "items");
+    assert_eq!(schedules[0].generation(), 2);
+    assert_eq!(schedules[0].interval_seconds(), 5.0);
+    assert_eq!(
+        refreshed.card.as_json()["body"]["elements"][1]["content"],
+        "Count: 7"
+    );
+
+    let refreshed_result = session.dispatch_command(Command::ResolveTool {
+        request_id: refresh_request,
+        outcome: ToolOutcome::Success(Value::Object(patch(vec![
+            ("name", string("refreshedForm")),
+            ("n", number(9.0)),
+        ]))),
+    });
+    assert!(
+        refreshed_result.diagnostics.is_empty(),
+        "{:?}",
+        refreshed_result.diagnostics
+    );
+    assert_eq!(refreshed_result.record, session.record());
+    assert_eq!(refreshed_result.forms.len(), 1);
+    assert_eq!(refreshed_result.forms[0].name(), "refreshedForm");
+    assert_eq!(
+        refreshed_result.card.as_json()["body"]["elements"][1]["content"],
+        "Count: 9"
+    );
+
+    let before_snapshot = session.snapshot().clone();
+    let before_record = session.record();
+    let before_card = refreshed_result.card.clone();
+    for command in [
+        Command::Refresh {
+            query: "missing".to_owned(),
+        },
+        Command::ResolveTool {
+            request_id: RequestId::new(999),
+            outcome: ToolOutcome::Success(Value::Null),
+        },
+    ] {
+        let rejected = session.dispatch_command(command);
+        assert_eq!(rejected.card, before_card);
+        assert_eq!(rejected.record, before_record);
+        assert!(rejected.effects.is_empty());
+        assert!(rejected.events.is_empty());
+        assert_eq!(rejected.diagnostics.len(), 1, "{:?}", rejected.diagnostics);
+        assert_runtime_error(&rejected.diagnostics[0]);
+        assert_eq!(session.snapshot(), &before_snapshot);
+        assert_eq!(session.record(), before_record);
+    }
 }
