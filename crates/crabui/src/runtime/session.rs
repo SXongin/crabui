@@ -505,7 +505,7 @@ impl Session {
         let mutations = self.mutations.clone();
         let mutation_results = mutations.latest_results();
         let mut persisted = self.persisted.clone();
-        let mut next_request_id = self.next_request_id;
+        let next_request_id = self.next_request_id;
         let mut budget = EvalBudget::new(&self.config.limits);
         let effects = match queries.force_fetch(
             query_name,
@@ -513,7 +513,6 @@ impl Session {
             &self.library,
             &self.config,
             &mut persisted,
-            &mut next_request_id,
             &mutation_results,
             &mut budget,
         ) {
@@ -916,7 +915,6 @@ impl Session {
                             &self.library,
                             &self.config,
                             &mut working,
-                            &mut next_request_id,
                             &mutation_results,
                             budget,
                         ) {
@@ -1022,6 +1020,9 @@ impl Session {
                                 return self.action_limit_abort(diagnostics, location);
                             }
                             let next_revision = self.revision.saturating_add(1);
+                            self.queries.absorb_serial_high_watermark(
+                                working_queries.serial_high_watermark(),
+                            );
                             return self.commit_query_limit_abort(event_diagnostics, next_revision);
                         }
                     };
@@ -1050,6 +1051,9 @@ impl Session {
                                 return self.action_limit_abort(diagnostics, location);
                             }
                             let next_revision = self.revision.saturating_add(1);
+                            self.queries.absorb_serial_high_watermark(
+                                working_queries.serial_high_watermark(),
+                            );
                             return self.commit_query_limit_abort(event_diagnostics, next_revision);
                         }
                     };
@@ -1075,6 +1079,9 @@ impl Session {
                                 return self.action_limit_abort(diagnostics, location);
                             }
                             let next_revision = self.revision.saturating_add(1);
+                            self.queries.absorb_serial_high_watermark(
+                                working_queries.serial_high_watermark(),
+                            );
                             return self.commit_query_limit_abort(event_diagnostics, next_revision);
                         }
                     };
@@ -1297,7 +1304,7 @@ impl Session {
         mut queries: QueryRuntime,
         mut mutations: MutationRuntime,
         mut persisted: PersistedMessageState,
-        mut next_request_id: u64,
+        next_request_id: u64,
         mut effects: Vec<HostEffect>,
         events: Vec<HostEvent>,
         extra_diagnostics: Vec<Diagnostic>,
@@ -1307,6 +1314,8 @@ impl Session {
     ) -> (RuntimeOutcome, bool) {
         if program.eval_step_limit_exceeded() {
             let diagnostics = program.diagnostics().to_vec();
+            self.queries
+                .absorb_serial_high_watermark(queries.serial_high_watermark());
             return (self.commit_query_limit_abort(diagnostics, revision), true);
         }
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
@@ -1322,11 +1331,12 @@ impl Session {
                 &self.library,
                 &self.config,
                 &mut persisted,
-                &mut next_request_id,
                 &mutation_results,
                 budget,
             );
             if let Some(diagnostics) = query_sync.limit_abort {
+                self.queries
+                    .absorb_serial_high_watermark(queries.serial_high_watermark());
                 return (self.commit_query_limit_abort(diagnostics, revision), true);
             }
             effects.extend(query_sync.effects);
@@ -1342,6 +1352,8 @@ impl Session {
         ) {
             Ok(statuses) => statuses,
             Err(diagnostics) => {
+                self.queries
+                    .absorb_serial_high_watermark(queries.serial_high_watermark());
                 return (self.commit_query_limit_abort(diagnostics, revision), true);
             }
         };
@@ -1388,7 +1400,7 @@ impl Session {
     ) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
         self.runtime_program = Arc::new(RuntimeProgram::default());
-        self.queries = QueryRuntime::new();
+        self.queries = self.queries.reset_preserving_serials();
         self.mutations = MutationRuntime::new();
         // Resetting the mutation runtime drops its pending requests, so any
         // suspended plan referencing one is orphaned and must be cleared too.

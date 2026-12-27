@@ -845,7 +845,7 @@ fn superseding_a_pending_fetch_before_first_success_discards_the_old_request() {
 }
 
 #[test]
-fn stale_query_results_are_consumed_once_and_repeated_supersession_stays_bounded() {
+fn stale_query_generations_remain_silent_forever_across_repeated_supersession() {
     let runtime = runtime_with_tools(&["listTickets"]);
     let source = "$status = \"open\"\nroot = Stack([statusField, Text(tickets.rows[0].title)])\nstatusField = Input(\"status\", \"Status\", $status)\ntickets = Query(\"listTickets\", {status: $status}, {rows: [{title: \"default\"}]})\n";
     let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
@@ -867,32 +867,17 @@ fn stale_query_results_are_consumed_once_and_repeated_supersession_stays_bounded
         assert_eq!(calls[0].arguments().get("status"), Some(&string(&value)));
 
         let before_stale = session.snapshot().clone();
-        let stale = session.dispatch(Command::ResolveTool {
-            request_id: current,
-            outcome: ToolOutcome::Success(error_row(b"Stale")),
-        });
-        assert_eq!(stale.revision, revision);
-        assert!(stale.effects.is_empty());
-        assert!(stale.events.is_empty());
-        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
-        assert_eq!(session.snapshot(), &before_stale);
-
-        // The stale id is consumed by its first resolution; resolving it
-        // again is an unknown/already-resolved diagnostic no-op.
-        let repeated = session.dispatch(Command::ResolveTool {
-            request_id: current,
-            outcome: ToolOutcome::Success(error_row(b"Again")),
-        });
-        assert_eq!(repeated.revision, revision);
-        assert!(repeated.effects.is_empty());
-        assert!(repeated.events.is_empty());
-        assert_eq!(repeated.diagnostics.len(), 1);
-        assert_eq!(
-            repeated.diagnostics[0].source(),
-            crabui::DiagnosticSource::Runtime
-        );
-        assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
-        assert_eq!(session.snapshot(), &before_stale);
+        for body in [b"Stale".as_slice(), b"Again".as_slice()] {
+            let stale = session.dispatch(Command::ResolveTool {
+                request_id: current,
+                outcome: ToolOutcome::Success(error_row(body)),
+            });
+            assert_eq!(stale.revision, revision);
+            assert!(stale.effects.is_empty());
+            assert!(stale.events.is_empty());
+            assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+            assert_eq!(session.snapshot(), &before_stale);
+        }
         current = next;
     }
 
@@ -1031,6 +1016,22 @@ fn explicit_refresh_query_evaluation_step_overflow_aborts_atomically_and_recover
     );
     assert_eq!(session.persisted_state(), persisted_before);
 
+    // The pending request cleared by the abort remains a silent stale discard
+    // forever rather than becoming an unknown request diagnostic.
+    let aborted_id = initial_calls[0].request_id();
+    let before_abort_stale = session.snapshot().clone();
+    for body in [b"Aborted".as_slice(), b"Again".as_slice()] {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: aborted_id,
+            outcome: ToolOutcome::Success(error_row(body)),
+        });
+        assert_eq!(stale.revision, 2);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &before_abort_stale);
+    }
+
     let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
     assert_eq!(recovered.revision, 3);
     assert!(
@@ -1042,6 +1043,20 @@ fn explicit_refresh_query_evaluation_step_overflow_aborts_atomically_and_recover
         recovered.diagnostics
     );
     assert!(session.snapshot().evaluated_tree().root().is_some());
+    let after_recovery = session.snapshot().clone();
+    let still_stale = session.dispatch(Command::ResolveTool {
+        request_id: aborted_id,
+        outcome: ToolOutcome::Success(error_row(b"StillAborted")),
+    });
+    assert_eq!(still_stale.revision, 3);
+    assert!(still_stale.effects.is_empty());
+    assert!(still_stale.events.is_empty());
+    assert!(
+        still_stale.diagnostics.is_empty(),
+        "{:?}",
+        still_stale.diagnostics
+    );
+    assert_eq!(session.snapshot(), &after_recovery);
 }
 
 #[test]
@@ -1400,7 +1415,7 @@ fn snapshot_query_diagnostics_are_ordered_by_path_then_code() {
 }
 
 #[test]
-fn unresolved_repeated_refreshes_keep_superseded_request_retention_bounded() {
+fn unresolved_repeated_refreshes_keep_old_stale_ids_silent_without_eviction() {
     let runtime = runtime_with_tools(&["listTickets"]);
     let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\n";
     let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
@@ -1409,14 +1424,15 @@ fn unresolved_repeated_refreshes_keep_superseded_request_retention_bounded() {
     let persisted_before = session.persisted_state();
 
     // Leave every request unresolved while repeatedly superseding the live
-    // generation. The retained superseded-id window is bounded, so this must
-    // stay memory-bounded while leaving visible state untouched.
-    let cycles = 256;
+    // generation. Query-stale detection must not depend on a fixed per-id
+    // retention window, so this must stay memory-bounded and leave visible
+    // state untouched.
+    let cycles = 256usize;
     for cycle in 0..cycles {
         let refreshed = session.dispatch(Command::Refresh {
             query: "tickets".to_owned(),
         });
-        assert_eq!(refreshed.revision, cycle + 1);
+        assert_eq!(refreshed.revision, cycle as u64 + 1);
         assert!(
             refreshed.diagnostics.is_empty(),
             "{:?}",
@@ -1432,54 +1448,43 @@ fn unresolved_repeated_refreshes_keep_superseded_request_retention_bounded() {
         );
         assert_eq!(session.persisted_state(), persisted_before);
     }
-    let final_revision = cycles;
+    let final_revision = cycles as u64;
     let status = session.snapshot().query_status("tickets").expect("status");
     assert!(status.loading());
-    assert_eq!(status.generation(), cycles + 1);
+    assert_eq!(status.generation(), cycles as u64 + 1);
     assert_eq!(status.latest_data(), None);
 
     let before = session.snapshot().clone();
 
-    // The oldest superseded id has been evicted from the bounded retention
-    // window and takes the unknown-request diagnostic no-op path.
-    let evicted = session.dispatch(Command::ResolveTool {
-        request_id: requests[0],
-        outcome: ToolOutcome::Success(error_row(b"Evicted")),
-    });
-    assert_eq!(evicted.revision, final_revision);
-    assert!(evicted.effects.is_empty());
-    assert!(evicted.events.is_empty());
-    assert_eq!(evicted.diagnostics.len(), 1);
-    assert_eq!(
-        evicted.diagnostics[0].source(),
-        crabui::DiagnosticSource::Runtime
-    );
-    assert_eq!(evicted.diagnostics[0].code(), "runtime-error");
-    assert_eq!(session.snapshot(), &before);
+    // Ids from many generations ago, including ids more than 64 supersessions
+    // old, are silent stale discards forever.
+    for old_id in [requests[0], requests[cycles / 2]] {
+        for body in [b"Old".as_slice(), b"Again".as_slice()] {
+            let stale = session.dispatch(Command::ResolveTool {
+                request_id: old_id,
+                outcome: ToolOutcome::Success(error_row(body)),
+            });
+            assert_eq!(stale.revision, final_revision);
+            assert!(stale.effects.is_empty());
+            assert!(stale.events.is_empty());
+            assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+            assert_eq!(session.snapshot(), &before);
+        }
+    }
 
-    // A recently superseded id still inside the retained window is discarded
-    // silently without changing state, and is consumed once.
+    // A recently superseded id is also a silent stale discard forever.
     let recent = requests[requests.len() - 2];
-    let stale = session.dispatch(Command::ResolveTool {
-        request_id: recent,
-        outcome: ToolOutcome::Success(error_row(b"Stale")),
-    });
-    assert_eq!(stale.revision, final_revision);
-    assert!(stale.effects.is_empty());
-    assert!(stale.events.is_empty());
-    assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
-    assert_eq!(session.snapshot(), &before);
-
-    let repeated = session.dispatch(Command::ResolveTool {
-        request_id: recent,
-        outcome: ToolOutcome::Success(error_row(b"Again")),
-    });
-    assert_eq!(repeated.revision, final_revision);
-    assert!(repeated.effects.is_empty());
-    assert!(repeated.events.is_empty());
-    assert_eq!(repeated.diagnostics.len(), 1);
-    assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
-    assert_eq!(session.snapshot(), &before);
+    for body in [b"Stale".as_slice(), b"Again".as_slice()] {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: recent,
+            outcome: ToolOutcome::Success(error_row(body)),
+        });
+        assert_eq!(stale.revision, final_revision);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &before);
+    }
 
     // The surviving live request still resolves and updates state normally.
     let live_id = *requests.last().expect("live request");
@@ -1493,4 +1498,117 @@ fn unresolved_repeated_refreshes_keep_superseded_request_retention_bounded() {
     assert!(live.events.is_empty());
     assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
     assert_eq!(session.persisted_state(), persisted_before);
+
+    // Re-resolving the live generation after it already resolved is an
+    // unknown/already-resolved diagnostic no-op, not a silent stale discard.
+    let after_live = session.snapshot().clone();
+    let repeated_live = session.dispatch(Command::ResolveTool {
+        request_id: live_id,
+        outcome: ToolOutcome::Success(error_row(b"Again")),
+    });
+    assert_eq!(repeated_live.revision, final_revision + 1);
+    assert!(repeated_live.effects.is_empty());
+    assert!(repeated_live.events.is_empty());
+    assert_eq!(repeated_live.diagnostics.len(), 1);
+    assert_eq!(
+        repeated_live.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(repeated_live.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &after_live);
+    assert_eq!(session.persisted_state(), persisted_before);
+}
+
+#[test]
+fn removed_or_replaced_query_ids_remain_stale_and_forged_ids_stay_diagnostic() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let initial_id = tool_calls(&open)[0].request_id();
+
+    // Replacing the query definition supersedes the initial generation.
+    let replaced = session.replace_source(
+        "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {extra: 1}, {rows: [{title: \"default\"}]})\n",
+    );
+    let replaced_id = tool_calls(&replaced)[0].request_id();
+    assert_ne!(initial_id, replaced_id);
+    let after_replace = session.snapshot().clone();
+    let stale = session.dispatch(Command::ResolveTool {
+        request_id: initial_id,
+        outcome: ToolOutcome::Success(error_row(b"StaleReplaced")),
+    });
+    assert_eq!(stale.revision, replaced.revision);
+    assert!(stale.effects.is_empty());
+    assert!(stale.events.is_empty());
+    assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+    assert_eq!(session.snapshot(), &after_replace);
+
+    // Removing the query retires its state; its pending request stays stale.
+    let removed = session.replace_source("root = Stack([Text(\"gone\")])\n");
+    assert!(removed.effects.is_empty());
+    let after_removed = session.snapshot().clone();
+    for old_id in [initial_id, replaced_id] {
+        for body in [b"StaleRemoved".as_slice(), b"Again".as_slice()] {
+            let stale = session.dispatch(Command::ResolveTool {
+                request_id: old_id,
+                outcome: ToolOutcome::Success(error_row(body)),
+            });
+            assert_eq!(stale.revision, removed.revision);
+            assert!(stale.effects.is_empty());
+            assert!(stale.events.is_empty());
+            assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+            assert_eq!(session.snapshot(), &after_removed);
+        }
+    }
+
+    // Re-adding the same query name allocates a fresh state; every earlier
+    // id stays stale while the new live request resolves normally.
+    let readded = session.replace_source(
+        "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"fresh\"}]})\n",
+    );
+    let fresh_id = tool_calls(&readded)[0].request_id();
+    assert_ne!(fresh_id, initial_id);
+    assert_ne!(fresh_id, replaced_id);
+    let after_readd = session.snapshot().clone();
+    for old_id in [initial_id, replaced_id] {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: old_id,
+            outcome: ToolOutcome::Success(error_row(b"StaleReadded")),
+        });
+        assert_eq!(stale.revision, readded.revision);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &after_readd);
+    }
+
+    // Unknown, forged, and future request ids take the diagnostic no-op path.
+    for forged_id in [
+        RequestId::new(999),
+        RequestId::new(1 << 63),
+        RequestId::new(u64::MAX),
+    ] {
+        let unknown = session.dispatch(Command::ResolveTool {
+            request_id: forged_id,
+            outcome: ToolOutcome::Success(error_row(b"Forged")),
+        });
+        assert_eq!(unknown.revision, readded.revision);
+        assert!(unknown.effects.is_empty());
+        assert!(unknown.events.is_empty());
+        assert_eq!(unknown.diagnostics.len(), 1);
+        assert_eq!(
+            unknown.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(unknown.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &after_readd);
+    }
+
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: fresh_id,
+        outcome: ToolOutcome::Success(error_row(b"Fresh")),
+    });
+    assert_eq!(live.revision, readded.revision + 1);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
 }
