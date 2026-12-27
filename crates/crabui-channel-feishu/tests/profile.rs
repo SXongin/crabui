@@ -9,6 +9,15 @@ fn string(value: &str) -> Value {
     Value::String(value.to_owned())
 }
 
+type FieldSummary<'a> = (
+    &'a str,
+    &'a str,
+    bool,
+    bool,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
 #[test]
 fn feishu_profile_maps_form_and_all_five_field_components() {
     let profile = feishu_profile();
@@ -22,7 +31,7 @@ fn feishu_profile_maps_form_and_all_five_field_components() {
     assert_eq!(form.submit_prop(), Some("submit"));
     assert_eq!(form.action_prop(), Some("action"));
 
-    let field_summaries: Vec<(&str, &str, bool, bool, Option<&str>, Option<&str>)> = profile
+    let field_summaries: Vec<FieldSummary<'_>> = profile
         .fields()
         .iter()
         .map(|field| {
