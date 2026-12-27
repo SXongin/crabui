@@ -38,6 +38,12 @@ impl PersistedMessageState {
         self.pristine.clear();
     }
 
+    /// Replaces the state store and pristine markers from an evaluation.
+    pub(crate) fn replace_eval_state(&mut self, state: &EvalState) {
+        self.state = state.values.clone();
+        self.pristine = state.pristine.clone();
+    }
+
     /// Replaces the store with the evaluated state and marks newly introduced
     /// keys pristine. Existing keys keep their pristine marker, and no key is
     /// ever deleted.

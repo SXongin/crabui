@@ -313,6 +313,14 @@ pub struct HostEvent {
 }
 
 impl HostEvent {
+    pub(crate) fn new(kind: HostEventKind, form_name: Option<String>, form_state: Object) -> Self {
+        Self {
+            kind,
+            form_name,
+            form_state,
+        }
+    }
+
     /// Typed event payload.
     pub fn kind(&self) -> &HostEventKind {
         &self.kind

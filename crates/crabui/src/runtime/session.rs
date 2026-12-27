@@ -1,11 +1,13 @@
 //! Per-message runtime sessions and revision transitions.
 
+use std::sync::Arc;
+
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::effects::Command;
+use crate::effects::{Command, HostEvent, HostEventKind};
 use crate::library::ValidatedLibrary;
 use crate::parser::{
-    ComponentInstance, EvalState, EvaluatedTree, InstancePath, Node, ProgramSnapshot, StreamParser,
-    merge_statements_with_options, parse_with_state_and_limits,
+    ActionStep, ComponentInstance, EvalState, EvaluatedTree, InstancePath, Node, ProgramSnapshot,
+    RuntimeProgram, StreamParser, merge_statements_with_options, parse_with_state_and_limits,
 };
 use crate::value::{Object, Value};
 
@@ -32,6 +34,7 @@ pub struct Session {
     stream: Option<StreamParser>,
     snapshot: RuntimeSnapshot,
     persisted: PersistedMessageState,
+    runtime_program: Arc<RuntimeProgram>,
 }
 
 impl Session {
@@ -69,6 +72,7 @@ impl Session {
             stream: Some(stream),
             snapshot,
             persisted: PersistedMessageState::default(),
+            runtime_program: Arc::new(RuntimeProgram::default()),
         };
         (session, outcome)
     }
@@ -83,6 +87,7 @@ impl Session {
         persisted.mark_loaded_non_pristine();
         let seed = persisted.eval_state();
         let program = parse_program(&library, &config, source, &seed);
+        let runtime_program = program.runtime_program().clone();
         persisted.update_from_evaluated(program.state_defaults());
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
         let field_values = collect_field_values(
@@ -116,6 +121,7 @@ impl Session {
             stream: None,
             snapshot,
             persisted,
+            runtime_program,
         };
         (session, outcome)
     }
@@ -240,14 +246,7 @@ impl Session {
         }
         match command {
             Command::FieldChange { target, value } => self.field_change(target, value),
-            Command::TriggerAction { component } => self.noop(
-                Diagnostic::new(
-                    DiagnosticSource::Runtime,
-                    codes::RUNTIME_ERROR,
-                    format!("unknown action instance \"{component}\""),
-                )
-                .with_path(component.as_str()),
-            ),
+            Command::TriggerAction { component } => self.trigger_action(component),
             Command::SubmitForm { form, .. } => self.noop(
                 Diagnostic::new(
                     DiagnosticSource::Runtime,
@@ -319,6 +318,171 @@ impl Session {
         self.commit(program, RuntimeMode::Ready)
     }
 
+    fn trigger_action(&mut self, component_path: InstancePath) -> RuntimeOutcome {
+        let plan = {
+            let tree = self.snapshot.evaluated_tree();
+            let Some(component) = find_component(tree.root(), &component_path) else {
+                return self.noop(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("unknown action instance \"{component_path}\""),
+                    )
+                    .with_path(component_path.as_str()),
+                );
+            };
+            let Some(prop) = self.config.profile.trigger_action(component.component()) else {
+                return self.noop(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("component instance \"{component_path}\" has no trigger action"),
+                    )
+                    .with_path(component_path.as_str()),
+                );
+            };
+            let Some(plan) = self
+                .runtime_program
+                .action_plan(component_path.as_str(), prop)
+                .cloned()
+            else {
+                return self.noop(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!(
+                            "component instance \"{component_path}\" has no valid action prop \"{prop}\""
+                        ),
+                    )
+                    .with_path(component_path.as_str()),
+                );
+            };
+            plan
+        };
+        let program = Arc::clone(&self.runtime_program);
+        let mut working = self.persisted.clone();
+        let mut events = Vec::new();
+        let mut diagnostics = Vec::new();
+        for step in &plan.steps {
+            match step {
+                ActionStep::Set(step) => {
+                    let evaluation = program.evaluate_set(
+                        step,
+                        &working.eval_state(),
+                        &self.library,
+                        &self.config.custom_functions,
+                        &self.config.limits,
+                    );
+                    diagnostics.extend(evaluation.diagnostics);
+                    if evaluation.limit_exceeded {
+                        return self.action_limit_abort(diagnostics, &component_path);
+                    }
+                    working.replace_eval_state(&evaluation.state);
+                    working.write_state(step.target(), evaluation.value);
+                }
+                ActionStep::Reset(step) => {
+                    let evaluation = program.evaluate_reset(
+                        step,
+                        &working.eval_state(),
+                        &self.library,
+                        &self.config.custom_functions,
+                        &self.config.limits,
+                    );
+                    diagnostics.extend(evaluation.diagnostics);
+                    if evaluation.limit_exceeded {
+                        return self.action_limit_abort(diagnostics, &component_path);
+                    }
+                    working.replace_eval_state(&evaluation.state);
+                    for (name, value) in evaluation.values {
+                        working.write_state(&name, value);
+                    }
+                }
+                ActionStep::Run { target } => {
+                    let _ = target;
+                }
+                ActionStep::ContinueConversation { message, context } => {
+                    let form_state = page_form_state(
+                        self.snapshot.evaluated_tree(),
+                        &self.config.profile,
+                        &working,
+                    );
+                    events.push(HostEvent::new(
+                        HostEventKind::ContinueConversation {
+                            message: message.clone(),
+                            context: context.clone(),
+                        },
+                        None,
+                        form_state,
+                    ));
+                }
+                ActionStep::OpenUrl { url } => {
+                    let form_state = page_form_state(
+                        self.snapshot.evaluated_tree(),
+                        &self.config.profile,
+                        &working,
+                    );
+                    events.push(HostEvent::new(
+                        HostEventKind::OpenUrl { url: url.clone() },
+                        None,
+                        form_state,
+                    ));
+                }
+                ActionStep::CustomAction { name, params } => {
+                    let form_state = page_form_state(
+                        self.snapshot.evaluated_tree(),
+                        &self.config.profile,
+                        &working,
+                    );
+                    events.push(HostEvent::new(
+                        HostEventKind::CustomAction {
+                            name: name.clone(),
+                            params: params.clone(),
+                        },
+                        None,
+                        form_state,
+                    ));
+                }
+            }
+        }
+        self.persisted = working;
+        let seed = self.persisted.eval_state();
+        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let mut outcome = self.commit(program, RuntimeMode::Ready);
+        outcome.events = events;
+        for diagnostic in diagnostics {
+            if !outcome.diagnostics.contains(&diagnostic) {
+                outcome.diagnostics.push(diagnostic);
+            }
+        }
+        outcome
+    }
+
+    fn action_limit_abort(
+        &self,
+        diagnostics: Vec<Diagnostic>,
+        component_path: &InstancePath,
+    ) -> RuntimeOutcome {
+        let diagnostics = if diagnostics.is_empty() {
+            vec![
+                Diagnostic::new(
+                    DiagnosticSource::Runtime,
+                    codes::LIMIT_EXCEEDED,
+                    "action evaluation exceeds step limit",
+                )
+                .with_path(component_path.as_str()),
+            ]
+        } else {
+            diagnostics
+        };
+        RuntimeOutcome {
+            effects: Vec::new(),
+            events: Vec::new(),
+            diagnostics,
+            mode: self.mode,
+            revision: self.revision,
+        }
+    }
+
     /// Current immutable snapshot.
     pub fn snapshot(&self) -> &RuntimeSnapshot {
         &self.snapshot
@@ -346,6 +510,7 @@ impl Session {
 
     fn commit(&mut self, program: ProgramSnapshot, mode: RuntimeMode) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
+        self.runtime_program = program.runtime_program().clone();
         self.persisted
             .update_from_evaluated(program.state_defaults());
         self.revision = self.revision.saturating_add(1);
@@ -510,6 +675,97 @@ fn derive_field_value(
         }
         Some(node) => node.to_plain_value(),
         None => Some(Value::Null),
+    }
+}
+
+fn page_form_state(
+    tree: &EvaluatedTree,
+    profile: &RuntimeProfile,
+    persisted: &PersistedMessageState,
+) -> Object {
+    let mut form_state = Object::new();
+    for (name, value) in persisted.state() {
+        form_state.insert(name, value.clone());
+    }
+    if let Some(root) = tree.root() {
+        collect_page_fields(
+            root,
+            profile,
+            persisted,
+            persisted.state(),
+            false,
+            &mut form_state,
+        );
+    }
+    form_state
+}
+
+fn collect_page_fields(
+    node: &Node,
+    profile: &RuntimeProfile,
+    persisted: &PersistedMessageState,
+    state: &Object,
+    inside_form: bool,
+    form_state: &mut Object,
+) {
+    match node {
+        Node::Component(component) => {
+            let inside_form =
+                inside_form || profile.form_component(component.component()).is_some();
+            if !inside_form {
+                if let Some(descriptor) = profile.field_component(component.component()) {
+                    if let Some(name) = field_name(component, descriptor) {
+                        let value = persisted
+                            .field_value(component.path().as_str(), name)
+                            .cloned()
+                            .or_else(|| derive_field_value(component, descriptor, state))
+                            .unwrap_or(Value::Null);
+                        let mut entry = Object::with_capacity(2);
+                        entry.insert("value", value);
+                        entry.insert(
+                            "componentType",
+                            Value::String(descriptor.component_type().to_owned()),
+                        );
+                        form_state.insert(name.to_owned(), Value::Object(entry));
+                    }
+                }
+            }
+            for prop in component.props() {
+                collect_page_fields(
+                    prop.value(),
+                    profile,
+                    persisted,
+                    state,
+                    inside_form,
+                    form_state,
+                );
+            }
+        }
+        Node::Array(items) => {
+            for item in items {
+                collect_page_fields(item, profile, persisted, state, inside_form, form_state);
+            }
+        }
+        Node::Object(entries) => {
+            for (_, value) in entries {
+                collect_page_fields(value, profile, persisted, state, inside_form, form_state);
+            }
+        }
+        Node::Action(action) => {
+            for call in action.calls() {
+                for argument in call.args() {
+                    collect_page_fields(
+                        argument,
+                        profile,
+                        persisted,
+                        state,
+                        inside_form,
+                        form_state,
+                    );
+                }
+            }
+        }
+        Node::Value(_) | Node::Binding(_) => {}
     }
 }
 
