@@ -385,7 +385,10 @@ impl MutationRuntime {
                 let diagnostic = mutation_error_diagnostic(&pending.name, &pending.tool, &error);
                 let code = diagnostic.code().to_owned();
                 let message = diagnostic.message().to_owned();
-                self.states[index].set_error(code, message, vec![diagnostic]);
+                let state = &mut self.states[index];
+                let mut diagnostics = std::mem::take(&mut state.evaluation_diagnostics);
+                extend_unique_diagnostics(&mut diagnostics, std::slice::from_ref(&diagnostic));
+                state.set_error(code, message, diagnostics);
                 MutationResolution::Failure
             }
         }

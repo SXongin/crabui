@@ -745,6 +745,131 @@ save = Mutation("lookup", {filter: @NoSuchFunction()})
 }
 
 #[test]
+fn mutation_failure_resolution_preserves_argument_diagnostics_and_clears_on_rerun() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = r#"root = Stack([run, statusText])
+run = Button("Run", Action([@Run(save)]))
+statusText = Text(save.status + ":" + (save.data == null ? "null" : "set") + ":" + (save.error == null ? "clear" : save.error.code))
+save = Mutation("lookup", {filter: @NoSuchFunction()})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let calls = tool_calls(&triggered);
+    assert_eq!(calls.len(), 1);
+    let request_id = calls[0].request_id();
+    assert_eq!(
+        triggered.diagnostics.len(),
+        1,
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(triggered.diagnostics[0].code(), "unknown-function");
+    assert_eq!(triggered.diagnostics[0].statement_id(), Some("save"));
+    assert_eq!(session.snapshot().diagnostics(), &triggered.diagnostics);
+
+    let failed = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Error(ToolError::new("lookup failed")),
+    });
+    assert_eq!(failed.revision, 2);
+    assert_eq!(failed.diagnostics.len(), 1, "{:?}", failed.diagnostics);
+    assert_eq!(failed.diagnostics[0].code(), "tool-error");
+    assert_eq!(failed.diagnostics[0].statement_id(), Some("save"));
+    assert_eq!(failed.diagnostics[0].tool_name(), Some("lookup"));
+    assert_eq!(failed.diagnostics[0].message(), "lookup failed");
+    let snapshot_diagnostics = session.snapshot().diagnostics();
+    let codes: Vec<_> = snapshot_diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code())
+        .collect();
+    assert_eq!(codes, ["unknown-function", "tool-error"]);
+    assert_eq!(
+        snapshot_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1
+    );
+    assert_eq!(
+        snapshot_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "tool-error")
+            .count(),
+        1
+    );
+    let status = session
+        .snapshot()
+        .mutation_status("save")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert_eq!(status.data(), &Value::Null);
+    let error = status.error().expect("structured error");
+    assert_eq!(error.code(), "tool-error");
+    assert_eq!(error.message(), "lookup failed");
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:null:tool-error"))
+    );
+
+    let rerun = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(rerun.revision, 3);
+    let calls = tool_calls(&rerun);
+    assert_eq!(calls.len(), 1);
+    let retry_request_id = calls[0].request_id();
+    assert_ne!(retry_request_id, request_id);
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("mutation status")
+            .status(),
+        MutationState::Loading
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1
+    );
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: retry_request_id,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(resolved.revision, 4);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "unchanged diagnostics must not repeat in the outcome: {:?}",
+        resolved.diagnostics
+    );
+    let snapshot_diagnostics = session.snapshot().diagnostics();
+    assert_eq!(snapshot_diagnostics.len(), 1, "{:?}", snapshot_diagnostics);
+    assert_eq!(snapshot_diagnostics[0].code(), "unknown-function");
+    assert_eq!(snapshot_diagnostics[0].statement_id(), Some("save"));
+    let status = session
+        .snapshot()
+        .mutation_status("save")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Success);
+    assert_eq!(status.data(), &Value::Null);
+    assert_eq!(status.error(), None);
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("success:null:clear"))
+    );
+}
+
+#[test]
 fn resumed_plan_mutation_argument_diagnostic_is_propagated_once() {
     let runtime = runtime_with_tools(&["lookup"]);
     let source = r#"root = Stack([run, statusText])
