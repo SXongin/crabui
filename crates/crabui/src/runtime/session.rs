@@ -1090,6 +1090,10 @@ impl Session {
         extra_diagnostics: Vec<Diagnostic>,
         revision: u64,
     ) -> (RuntimeOutcome, bool) {
+        if program.eval_step_limit_exceeded() {
+            let diagnostics = program.diagnostics().to_vec();
+            return (self.commit_query_limit_abort(diagnostics, revision), true);
+        }
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
         let runtime_program = program.runtime_program().clone();
         persisted.update_from_evaluated(program.state_defaults());
