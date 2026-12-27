@@ -36,7 +36,11 @@ fn object(entries: Vec<(&str, Value)>) -> Object {
     object
 }
 
-fn query_request_id(serial: u64, generation: u64) -> RequestId {
+fn query_request_id(sequence: u64) -> RequestId {
+    RequestId::new((1u64 << 63) | sequence)
+}
+
+fn old_encoding_query_request_id(serial: u64, generation: u64) -> RequestId {
     RequestId::new((1u64 << 63) | (serial << 32) | generation)
 }
 
@@ -1593,34 +1597,36 @@ fn unresolved_repeated_refreshes_keep_old_stale_ids_silent_without_eviction() {
 }
 
 #[test]
-fn retired_query_serial_forged_future_generation_is_unknown_while_issued_stays_stale() {
+fn retired_query_issued_ids_stay_stale_while_future_and_old_encoding_ids_are_unknown() {
     let runtime = runtime_with_tools(&["listTickets"]);
     let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\n";
     let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
     let issued_id = tool_calls(&open)[0].request_id();
-    assert_eq!(issued_id, query_request_id(1, 1));
+    assert_eq!(issued_id, query_request_id(1));
 
     let removed = session.replace_source("root = Stack([Text(\"gone\")])\n");
     let after_removed = session.snapshot().clone();
 
-    // A never-issued future generation for the retired serial is a forged id,
-    // not a stale request, even though its serial is below the high-watermark.
-    let forged = session.dispatch(Command::ResolveTool {
-        request_id: query_request_id(1, 2),
-        outcome: ToolOutcome::Success(error_row(b"ForgedRetired")),
-    });
-    assert_eq!(forged.revision, removed.revision);
-    assert!(forged.effects.is_empty());
-    assert!(forged.events.is_empty());
-    assert_eq!(forged.diagnostics.len(), 1);
-    assert_eq!(
-        forged.diagnostics[0].source(),
-        crabui::DiagnosticSource::Runtime
-    );
-    assert_eq!(forged.diagnostics[0].code(), "runtime-error");
-    assert_eq!(session.snapshot(), &after_removed);
+    // Never-issued future sequences and old encoding-shaped values are forged
+    // ids, not stale requests, even after their serial is retired.
+    for forged_id in [query_request_id(2), old_encoding_query_request_id(1, 2)] {
+        let forged = session.dispatch(Command::ResolveTool {
+            request_id: forged_id,
+            outcome: ToolOutcome::Success(error_row(b"ForgedRetired")),
+        });
+        assert_eq!(forged.revision, removed.revision);
+        assert!(forged.effects.is_empty());
+        assert!(forged.events.is_empty());
+        assert_eq!(forged.diagnostics.len(), 1);
+        assert_eq!(
+            forged.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(forged.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &after_removed);
+    }
 
-    // The generation that was actually issued stays a silent stale discard
+    // The sequence that was actually issued stays a silent stale discard
     // forever after the query is removed.
     for body in [b"StaleRetired".as_slice(), b"Again".as_slice()] {
         let stale = session.dispatch(Command::ResolveTool {
@@ -1634,15 +1640,18 @@ fn retired_query_serial_forged_future_generation_is_unknown_while_issued_stays_s
         assert_eq!(session.snapshot(), &after_removed);
     }
 
-    // Re-adding the query allocates a fresh serial and a new live request.
+    // Re-adding the query allocates a fresh sequence and a new live request.
     let readded = session.replace_source(source);
     let fresh_id = tool_calls(&readded)[0].request_id();
-    assert_eq!(fresh_id, query_request_id(2, 1));
+    assert_eq!(fresh_id, query_request_id(2));
     let after_readd = session.snapshot().clone();
 
-    // Both the retired serial's future generation and the live serial's
-    // future generation remain diagnostic no-ops.
-    for forged_id in [query_request_id(1, 2), query_request_id(2, 2)] {
+    // Future sequences and old encoding-like values remain diagnostic no-ops.
+    for forged_id in [
+        query_request_id(3),
+        old_encoding_query_request_id(1, 2),
+        old_encoding_query_request_id(2, 2),
+    ] {
         let forged = session.dispatch(Command::ResolveTool {
             request_id: forged_id,
             outcome: ToolOutcome::Success(error_row(b"ForgedFuture")),
@@ -1659,7 +1668,7 @@ fn retired_query_serial_forged_future_generation_is_unknown_while_issued_stays_s
         assert_eq!(session.snapshot(), &after_readd);
     }
 
-    // The retired serial's issued generation is still silent stale.
+    // The retired issued sequence is still silent stale.
     let stale_after_readd = session.dispatch(Command::ResolveTool {
         request_id: issued_id,
         outcome: ToolOutcome::Success(error_row(b"StaleReadded")),
@@ -1751,6 +1760,9 @@ fn removed_or_replaced_query_ids_remain_stale_and_forged_ids_stay_diagnostic() {
         RequestId::new(999),
         RequestId::new(1 << 63),
         RequestId::new(u64::MAX),
+        query_request_id(4),
+        old_encoding_query_request_id(1, 2),
+        old_encoding_query_request_id(2, 2),
     ] {
         let unknown = session.dispatch(Command::ResolveTool {
             request_id: forged_id,
@@ -1773,6 +1785,239 @@ fn removed_or_replaced_query_ids_remain_stale_and_forged_ids_stay_diagnostic() {
         outcome: ToolOutcome::Success(error_row(b"Fresh")),
     });
     assert_eq!(live.revision, readded.revision + 1);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
+}
+
+#[test]
+fn resolved_query_id_becomes_stale_silent_after_refetch_while_repeat_is_diagnostic() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let first = tool_calls(&open)[0].request_id();
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: first,
+        outcome: ToolOutcome::Success(error_row(b"One")),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("One")));
+
+    // Re-resolving the live resolved id is a diagnostic no-op.
+    let after_resolved = session.snapshot().clone();
+    let repeated = session.dispatch(Command::ResolveTool {
+        request_id: first,
+        outcome: ToolOutcome::Success(error_row(b"Again")),
+    });
+    assert_eq!(repeated.revision, 1);
+    assert!(repeated.effects.is_empty());
+    assert!(repeated.events.is_empty());
+    assert_eq!(repeated.diagnostics.len(), 1);
+    assert_eq!(
+        repeated.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &after_resolved);
+
+    // A refetch supersedes the resolved identity; the old id becomes a
+    // silent stale discard even though that state was resolved before.
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "tickets".to_owned(),
+    });
+    assert_eq!(refreshed.revision, 2);
+    let second = tool_calls(&refreshed)[0].request_id();
+    assert_ne!(second, first);
+    let after_refresh = session.snapshot().clone();
+    for body in [b"Stale".as_slice(), b"Again".as_slice()] {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: first,
+            outcome: ToolOutcome::Success(error_row(body)),
+        });
+        assert_eq!(stale.revision, 2);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &after_refresh);
+    }
+
+    let current = session.dispatch(Command::ResolveTool {
+        request_id: second,
+        outcome: ToolOutcome::Success(error_row(b"Two")),
+    });
+    assert_eq!(current.revision, 3);
+    assert!(current.diagnostics.is_empty(), "{:?}", current.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Two")));
+
+    let after_current = session.snapshot().clone();
+    let repeated_current = session.dispatch(Command::ResolveTool {
+        request_id: second,
+        outcome: ToolOutcome::Success(error_row(b"Again")),
+    });
+    assert_eq!(repeated_current.revision, 3);
+    assert!(repeated_current.effects.is_empty());
+    assert!(repeated_current.events.is_empty());
+    assert_eq!(repeated_current.diagnostics.len(), 1);
+    assert_eq!(repeated_current.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &after_current);
+}
+
+#[test]
+fn repeated_replace_source_cycles_keep_retired_query_ids_stale_without_unbounded_state() {
+    // Query identity classification is encoded in dense per-fetch sequences
+    // plus live runtime state only, so thousands of add/edit/remove cycles
+    // cannot accumulate retired-request bookkeeping. This public-seam stress
+    // test verifies retired issued ids stay silent stale forever while never
+    // issued ids stay diagnostic no-ops.
+    let runtime = runtime_with_tools(&["listTickets", "fetchStats"]);
+    let empty = "root = Stack([Text(\"idle\")])\n";
+    let added = "root = Stack([Text(tickets.rows[0].title), Text(stats.count + \"\")])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\nstats = Query(\"fetchStats\", {}, {count: 0})\n";
+    let edited = "root = Stack([Text(tickets.rows[0].title), Text(stats.count + \"\")])\ntickets = Query(\"listTickets\", {extra: 1}, {rows: [{title: \"default\"}]})\nstats = Query(\"fetchStats\", {}, {count: 0})\n";
+
+    let (mut session, _) = runtime.ready(empty, PersistedMessageState::default());
+    // 512 cycles with two queries each remove 1024 query states.
+    const CYCLES: usize = 512;
+    let mut retired_ids = Vec::with_capacity(CYCLES * 3);
+    let mut max_sequence = 0u64;
+    let sequence_mask = (1u64 << 63) - 1;
+    let mut record_sequence = |request_id: RequestId| -> u64 {
+        let sequence = request_id.as_u64() & sequence_mask;
+        max_sequence = max_sequence.max(sequence);
+        sequence
+    };
+
+    for cycle in 0..CYCLES {
+        let added_outcome = session.replace_source(added);
+        let added_calls = tool_calls(&added_outcome);
+        assert_eq!(added_calls.len(), 2, "cycle {cycle}");
+        for call in &added_calls {
+            assert!(record_sequence(call.request_id()) > 0);
+            retired_ids.push(call.request_id());
+        }
+
+        // Resolve one live query so both pending and resolved ids are retired
+        // by the edit/removal below.
+        let resolved = session.dispatch(Command::ResolveTool {
+            request_id: added_calls[0].request_id(),
+            outcome: ToolOutcome::Success(error_row(b"Loaded")),
+        });
+        assert!(
+            resolved.diagnostics.is_empty(),
+            "cycle {cycle}: {:?}",
+            resolved.diagnostics
+        );
+
+        let edited_outcome = session.replace_source(edited);
+        let edited_calls = tool_calls(&edited_outcome);
+        assert_eq!(edited_calls.len(), 1, "cycle {cycle}");
+        assert!(record_sequence(edited_calls[0].request_id()) > 0);
+        retired_ids.push(edited_calls[0].request_id());
+
+        let removed = session.replace_source(empty);
+        assert!(
+            removed.effects.is_empty(),
+            "cycle {cycle}: {:?}",
+            removed.effects
+        );
+        assert!(removed.diagnostics.is_empty(), "cycle {cycle}");
+        assert!(session.snapshot().query_statuses().is_empty());
+    }
+
+    assert_eq!(retired_ids.len(), CYCLES * 3);
+    let unique_count = retired_ids
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert_eq!(unique_count, retired_ids.len());
+    assert_eq!(
+        max_sequence,
+        u64::try_from(retired_ids.len()).expect("fits")
+    );
+
+    let after_cycles = session.snapshot().clone();
+    let sampled: Vec<RequestId> = retired_ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index == 0 || *index == retired_ids.len() - 1 || index % 173 == 0)
+        .map(|(_, request_id)| *request_id)
+        .collect();
+    for request_id in &sampled {
+        for body in [b"Retired".as_slice(), b"Again".as_slice()] {
+            let stale = session.dispatch(Command::ResolveTool {
+                request_id: *request_id,
+                outcome: ToolOutcome::Success(error_row(body)),
+            });
+            assert_eq!(stale.revision, CYCLES as u64 * 4);
+            assert!(stale.effects.is_empty());
+            assert!(stale.events.is_empty());
+            assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+            assert_eq!(session.snapshot(), &after_cycles);
+        }
+    }
+
+    // Never-issued future sequences and old encoding-shaped values remain
+    // diagnostic no-ops after all the churn.
+    let forged_ids = [
+        RequestId::new((1u64 << 63) | (max_sequence + 1)),
+        old_encoding_query_request_id(1, 2),
+        RequestId::new(0),
+        RequestId::new(1 << 63),
+    ];
+    for forged_id in forged_ids {
+        let forged = session.dispatch(Command::ResolveTool {
+            request_id: forged_id,
+            outcome: ToolOutcome::Success(error_row(b"Forged")),
+        });
+        assert_eq!(forged.revision, CYCLES as u64 * 4);
+        assert!(forged.effects.is_empty());
+        assert!(forged.events.is_empty());
+        assert_eq!(forged.diagnostics.len(), 1);
+        assert_eq!(
+            forged.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(forged.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &after_cycles);
+    }
+
+    // Re-adding after a thousand-plus removals still allocates fresh live ids
+    // while every retired id stays silently stale.
+    let readded = session.replace_source(added);
+    let fresh_calls = tool_calls(&readded);
+    assert_eq!(fresh_calls.len(), 2);
+    assert_ne!(fresh_calls[0].request_id(), fresh_calls[1].request_id());
+    let after_readd = session.snapshot().clone();
+    for request_id in &sampled {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: *request_id,
+            outcome: ToolOutcome::Success(error_row(b"StillRetired")),
+        });
+        assert_eq!(stale.revision, CYCLES as u64 * 4 + 1);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &after_readd);
+    }
+    let future_after_readd = RequestId::new((1u64 << 63) | (max_sequence + 3));
+    let forged_future = session.dispatch(Command::ResolveTool {
+        request_id: future_after_readd,
+        outcome: ToolOutcome::Success(error_row(b"ForgedFuture")),
+    });
+    assert_eq!(forged_future.revision, CYCLES as u64 * 4 + 1);
+    assert_eq!(forged_future.diagnostics.len(), 1);
+    assert_eq!(forged_future.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &after_readd);
+
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: fresh_calls[0].request_id(),
+        outcome: ToolOutcome::Success(error_row(b"Fresh")),
+    });
+    assert_eq!(live.revision, CYCLES as u64 * 4 + 2);
     assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
     assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
 }

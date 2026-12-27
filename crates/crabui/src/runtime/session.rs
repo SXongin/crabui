@@ -1086,8 +1086,8 @@ impl Session {
                                 return self.action_limit_abort(diagnostics, location);
                             }
                             let next_revision = self.revision.saturating_add(1);
-                            self.queries.absorb_serial_high_watermark(
-                                working_queries.serial_high_watermark(),
+                            self.queries.absorb_sequence_high_watermark(
+                                working_queries.sequence_high_watermark(),
                             );
                             return PlanRunOutcome::Committed(
                                 self.commit_query_limit_abort(event_diagnostics, next_revision),
@@ -1119,8 +1119,8 @@ impl Session {
                                 return self.action_limit_abort(diagnostics, location);
                             }
                             let next_revision = self.revision.saturating_add(1);
-                            self.queries.absorb_serial_high_watermark(
-                                working_queries.serial_high_watermark(),
+                            self.queries.absorb_sequence_high_watermark(
+                                working_queries.sequence_high_watermark(),
                             );
                             return PlanRunOutcome::Committed(
                                 self.commit_query_limit_abort(event_diagnostics, next_revision),
@@ -1149,8 +1149,8 @@ impl Session {
                                 return self.action_limit_abort(diagnostics, location);
                             }
                             let next_revision = self.revision.saturating_add(1);
-                            self.queries.absorb_serial_high_watermark(
-                                working_queries.serial_high_watermark(),
+                            self.queries.absorb_sequence_high_watermark(
+                                working_queries.sequence_high_watermark(),
                             );
                             return PlanRunOutcome::Committed(
                                 self.commit_query_limit_abort(event_diagnostics, next_revision),
@@ -1388,7 +1388,7 @@ impl Session {
         if program.eval_step_limit_exceeded() {
             let diagnostics = program.diagnostics().to_vec();
             self.queries
-                .absorb_serial_high_watermark(queries.serial_high_watermark());
+                .absorb_sequence_high_watermark(queries.sequence_high_watermark());
             return (self.commit_query_limit_abort(diagnostics, revision), true);
         }
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
@@ -1409,7 +1409,7 @@ impl Session {
             );
             if let Some(diagnostics) = query_sync.limit_abort {
                 self.queries
-                    .absorb_serial_high_watermark(queries.serial_high_watermark());
+                    .absorb_sequence_high_watermark(queries.sequence_high_watermark());
                 return (self.commit_query_limit_abort(diagnostics, revision), true);
             }
             effects.extend(query_sync.effects);
@@ -1426,7 +1426,7 @@ impl Session {
             Ok(statuses) => statuses,
             Err(diagnostics) => {
                 self.queries
-                    .absorb_serial_high_watermark(queries.serial_high_watermark());
+                    .absorb_sequence_high_watermark(queries.sequence_high_watermark());
                 return (self.commit_query_limit_abort(diagnostics, revision), true);
             }
         };
@@ -1474,7 +1474,7 @@ impl Session {
     ) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
         self.runtime_program = Arc::new(RuntimeProgram::default());
-        self.queries = self.queries.reset_preserving_serials();
+        self.queries = self.queries.reset_preserving_sequences();
         self.mutations = MutationRuntime::new();
         // Resetting the mutation runtime drops its pending requests, so any
         // suspended plan referencing one is orphaned and must be cleared too.
