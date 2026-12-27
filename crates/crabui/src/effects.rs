@@ -247,6 +247,14 @@ pub struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
+    pub(crate) fn new(query: impl Into<String>, generation: u64, interval_seconds: f64) -> Self {
+        Self {
+            query: query.into(),
+            generation,
+            interval_seconds,
+        }
+    }
+
     /// Query statement identity this schedule belongs to.
     pub fn query(&self) -> &str {
         &self.query
@@ -365,5 +373,10 @@ pub enum Command {
         request_id: RequestId,
         /// Host-provided success or failure outcome.
         outcome: ToolOutcome,
+    },
+    /// Forces a named Query statement to fetch again when it is known.
+    Refresh {
+        /// Query statement identity from a [`RefreshSchedule`] or snapshot.
+        query: String,
     },
 }

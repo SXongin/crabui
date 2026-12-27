@@ -29,6 +29,7 @@ impl PersistedMessageState {
         EvalState {
             values: self.state.clone(),
             pristine: self.pristine.clone(),
+            query_results: std::collections::BTreeMap::new(),
         }
     }
 

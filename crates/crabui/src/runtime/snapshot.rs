@@ -7,6 +7,7 @@ use crate::value::{Object, Value};
 
 use super::RuntimeMode;
 use super::forms::{FormSpec, ValidationIssue};
+use super::queries::QueryStatus;
 
 /// Read-only page-level field value with its profile component type.
 ///
@@ -62,8 +63,8 @@ impl FieldValue {
 ///
 /// A snapshot exposes the evaluated tree, current public state values, source
 /// state defaults, field values with their profile component types, form
-/// descriptors, field validation issues, the full ordered diagnostics list,
-/// the lifecycle mode, and the monotonic session revision.
+/// descriptors, field validation issues, query status views, the full ordered
+/// diagnostics list, the lifecycle mode, and the monotonic session revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
     evaluated_tree: EvaluatedTree,
@@ -72,6 +73,7 @@ pub struct RuntimeSnapshot {
     field_values: Vec<FieldValue>,
     forms: Vec<FormSpec>,
     field_issues: Vec<ValidationIssue>,
+    queries: Vec<QueryStatus>,
     diagnostics: Vec<Diagnostic>,
     mode: RuntimeMode,
     revision: u64,
@@ -86,6 +88,7 @@ impl RuntimeSnapshot {
         field_values: Vec<FieldValue>,
         forms: Vec<FormSpec>,
         field_issues: Vec<ValidationIssue>,
+        queries: Vec<QueryStatus>,
         diagnostics: Vec<Diagnostic>,
         mode: RuntimeMode,
         revision: u64,
@@ -97,6 +100,7 @@ impl RuntimeSnapshot {
             field_values,
             forms,
             field_issues,
+            queries,
             diagnostics,
             mode,
             revision,
@@ -152,6 +156,30 @@ impl RuntimeSnapshot {
     /// Alias for [`RuntimeSnapshot::field_issues`].
     pub fn validation_issues(&self) -> &[ValidationIssue] {
         &self.field_issues
+    }
+
+    /// Query status views in deterministic statement source order.
+    pub fn query_statuses(&self) -> &[QueryStatus] {
+        &self.queries
+    }
+
+    /// Query status views in deterministic statement source order.
+    ///
+    /// Alias for [`RuntimeSnapshot::query_statuses`].
+    pub fn queries(&self) -> &[QueryStatus] {
+        &self.queries
+    }
+
+    /// Looks up one query status view by query statement name.
+    pub fn query_status(&self, name: &str) -> Option<&QueryStatus> {
+        self.queries.iter().find(|status| status.name() == name)
+    }
+
+    /// Looks up one query status view by query statement name.
+    ///
+    /// Alias for [`RuntimeSnapshot::query_status`].
+    pub fn query(&self, name: &str) -> Option<&QueryStatus> {
+        self.query_status(name)
     }
 
     /// Full ordered diagnostics for the current revision.
