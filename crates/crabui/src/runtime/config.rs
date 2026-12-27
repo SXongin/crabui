@@ -160,6 +160,12 @@ pub(crate) fn validate_profile(
         if let Some(action_prop) = &form.action_prop {
             require_prop(component, action_prop)?;
         }
+        if let Some(title_prop) = &form.title_prop {
+            require_prop(component, title_prop)?;
+        }
+        if let Some(submit_prop) = &form.submit_prop {
+            require_prop(component, submit_prop)?;
+        }
     }
     for (index, field) in profile.fields().iter().enumerate() {
         if profile.form_component(&field.component).is_some() {

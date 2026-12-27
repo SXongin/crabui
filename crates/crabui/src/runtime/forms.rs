@@ -112,7 +112,8 @@ impl FormFieldSpec {
 ///
 /// The descriptor exposes the form instance path, the form name from the
 /// profile-declared name prop, ordered [`FormFieldSpec`] fields belonging to
-/// this form (excluding nested forms), and the profile-declared descriptor
+/// this form (excluding nested forms), optional title and submit metadata from
+/// the profile-declared metadata props, and the profile-declared descriptor
 /// action prop metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -120,6 +121,8 @@ pub struct FormSpec {
     instance_path: InstancePath,
     name: String,
     fields: Vec<FormFieldSpec>,
+    title: Option<String>,
+    submit: Option<String>,
     action_prop: Option<String>,
     has_action: bool,
 }
@@ -129,6 +132,8 @@ impl FormSpec {
         instance_path: InstancePath,
         name: String,
         fields: Vec<FormFieldSpec>,
+        title: Option<String>,
+        submit: Option<String>,
         action_prop: Option<String>,
         has_action: bool,
     ) -> Self {
@@ -136,6 +141,8 @@ impl FormSpec {
             instance_path,
             name,
             fields,
+            title,
+            submit,
             action_prop,
             has_action,
         }
@@ -164,6 +171,17 @@ impl FormSpec {
     /// Looks up a direct field descriptor by field name.
     pub fn field(&self, name: &str) -> Option<&FormFieldSpec> {
         self.fields.iter().find(|field| field.name == name)
+    }
+
+    /// Optional title metadata captured from the profile-declared title prop.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Optional submit label metadata captured from the profile-declared
+    /// submit prop.
+    pub fn submit(&self) -> Option<&str> {
+        self.submit.as_deref()
     }
 
     /// Profile-declared descriptor action prop, when configured.
@@ -277,6 +295,8 @@ impl FieldEntry {
 pub(crate) struct FormEntry {
     pub(crate) instance_path: InstancePath,
     pub(crate) name: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) submit: Option<String>,
     pub(crate) action_prop: Option<String>,
     pub(crate) has_action: bool,
     pub(crate) field_indices: Vec<usize>,
@@ -337,6 +357,12 @@ impl Analysis {
         if let Some(form_profile) = profile.form_component(component.component()) {
             let form_index = self.forms.len();
             let name = form_name(component, form_profile.name_prop());
+            let title = form_profile
+                .title_prop()
+                .and_then(|prop| string_prop(component, prop));
+            let submit = form_profile
+                .submit_prop()
+                .and_then(|prop| string_prop(component, prop));
             let action_prop = form_profile.action_prop().map(str::to_owned);
             let has_action = action_prop
                 .as_deref()
@@ -345,6 +371,8 @@ impl Analysis {
             self.forms.push(FormEntry {
                 instance_path: component.path().clone(),
                 name,
+                title,
+                submit,
                 action_prop,
                 has_action,
                 field_indices: Vec::new(),
@@ -451,6 +479,8 @@ impl Analysis {
                     form.instance_path.clone(),
                     form.name.clone().unwrap_or_default(),
                     fields,
+                    form.title.clone(),
+                    form.submit.clone(),
                     form.action_prop.clone(),
                     form.has_action,
                 )
@@ -575,8 +605,12 @@ impl Analysis {
 }
 
 fn form_name(component: &ComponentInstance, name_prop: &str) -> Option<String> {
-    match component.prop(name_prop) {
-        Some(Node::Value(Value::String(name))) => Some(name.clone()),
+    string_prop(component, name_prop)
+}
+
+fn string_prop(component: &ComponentInstance, prop: &str) -> Option<String> {
+    match component.prop(prop) {
+        Some(Node::Value(Value::String(value))) => Some(value.clone()),
         _ => None,
     }
 }

@@ -3,10 +3,12 @@
 #[allow(dead_code)]
 mod common;
 
-use common::load_validated_library;
+use common::{load_library_text, load_validated_library};
 use crabui::{
-    FieldComponentProfile, PersistedMessageState, Runtime, RuntimeConfig, RuntimeProfile,
+    FieldComponentProfile, FormComponentProfile, LibrarySpec, PersistedMessageState, Runtime,
+    RuntimeConfig, RuntimeProfile, ValidatedLibrary,
 };
+use serde_json::json;
 
 #[test]
 fn binding_derived_field_profile_uses_variable_name_without_dollar() {
@@ -127,4 +129,87 @@ teamField = Select("Team", [SelectItem("core", "Core"), SelectItem("ops", "Ops")
     };
     assert_eq!(second.get("value"), Some(&string("ops")));
     assert_eq!(second.get("label"), Some(&string("Ops")));
+}
+
+fn metadata_library() -> ValidatedLibrary {
+    let text = load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    let form = &mut value["schema"]["$defs"]["Form"]["properties"];
+    form["title"] = json!({ "type": "string" });
+    form["submit"] = json!({ "type": "string" });
+    value["components"]["Form"]["signature"] =
+        json!("Form(name: string, children: any[], title?: string, submit?: string)");
+    LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+#[test]
+fn form_descriptors_expose_profile_declared_title_and_submit_metadata() {
+    let library = metadata_library();
+    let profile = RuntimeProfile::new()
+        .with_form(
+            FormComponentProfile::new("Form", "name")
+                .with_title_prop("title")
+                .with_submit_prop("submit"),
+        )
+        .with_field(FieldComponentProfile::from_binding(
+            "Input", "value", "text",
+        ));
+    let mut config = RuntimeConfig::default();
+    config.profile = profile;
+    let runtime = Runtime::new(library, config).expect("profile with form metadata is valid");
+
+    let source = r#"$email = ""
+root = Form("signup", [Input("ignored", "Email", $email)], "Sign up", "Create")
+"#;
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let forms = session.snapshot().forms();
+    assert_eq!(forms.len(), 1, "{forms:?}");
+    assert_eq!(forms[0].name(), "signup");
+    assert_eq!(forms[0].title(), Some("Sign up"));
+    assert_eq!(forms[0].submit(), Some("Create"));
+    assert_eq!(forms[0].action_prop(), None);
+    assert!(!forms[0].has_action());
+}
+
+#[test]
+fn form_metadata_props_are_validated_against_the_library() {
+    let library = load_validated_library();
+    let runtime_with = |form: FormComponentProfile| {
+        let mut config = RuntimeConfig::default();
+        config.profile = RuntimeProfile::new().with_form(form);
+        Runtime::new(library.clone(), config)
+    };
+
+    let error = runtime_with(FormComponentProfile::new("Form", "name").with_title_prop("missing"))
+        .expect_err("missing title prop");
+    assert_eq!(error.code(), "unknown-prop");
+    assert_eq!(error.prop(), Some("missing"));
+
+    let error = runtime_with(FormComponentProfile::new("Form", "name").with_submit_prop("missing"))
+        .expect_err("missing submit prop");
+    assert_eq!(error.code(), "unknown-prop");
+    assert_eq!(error.prop(), Some("missing"));
+
+    let runtime_with_field = |field: FieldComponentProfile| {
+        let mut config = RuntimeConfig::default();
+        config.profile = RuntimeProfile::new().with_field(field);
+        Runtime::new(library.clone(), config)
+    };
+    let error = runtime_with_field(
+        FieldComponentProfile::new("Input", "name", "value", "text").with_label_prop("missing"),
+    )
+    .expect_err("missing label prop");
+    assert_eq!(error.code(), "unknown-prop");
+    assert_eq!(error.prop(), Some("missing"));
+    let error = runtime_with_field(
+        FieldComponentProfile::new("Input", "name", "value", "text").with_options_prop("missing"),
+    )
+    .expect_err("missing options prop");
+    assert_eq!(error.code(), "unknown-prop");
+    assert_eq!(error.prop(), Some("missing"));
 }

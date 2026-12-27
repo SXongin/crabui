@@ -15,6 +15,10 @@ pub struct FormComponentProfile {
     pub name_prop: String,
     /// Optional prop holding the form descriptor's action plan.
     pub action_prop: Option<String>,
+    /// Optional prop holding the form descriptor's title metadata.
+    pub title_prop: Option<String>,
+    /// Optional prop holding the form descriptor's submit label metadata.
+    pub submit_prop: Option<String>,
 }
 
 impl FormComponentProfile {
@@ -24,6 +28,8 @@ impl FormComponentProfile {
             component: component.into(),
             name_prop: name_prop.into(),
             action_prop: None,
+            title_prop: None,
+            submit_prop: None,
         }
     }
 
@@ -31,6 +37,20 @@ impl FormComponentProfile {
     #[must_use]
     pub fn with_action_prop(mut self, action_prop: impl Into<String>) -> Self {
         self.action_prop = Some(action_prop.into());
+        self
+    }
+
+    /// Attaches the optional form descriptor title prop.
+    #[must_use]
+    pub fn with_title_prop(mut self, title_prop: impl Into<String>) -> Self {
+        self.title_prop = Some(title_prop.into());
+        self
+    }
+
+    /// Attaches the optional form descriptor submit label prop.
+    #[must_use]
+    pub fn with_submit_prop(mut self, submit_prop: impl Into<String>) -> Self {
+        self.submit_prop = Some(submit_prop.into());
         self
     }
 
@@ -47,6 +67,16 @@ impl FormComponentProfile {
     /// Optional prop holding the form descriptor's action plan.
     pub fn action_prop(&self) -> Option<&str> {
         self.action_prop.as_deref()
+    }
+
+    /// Optional prop holding the form descriptor's title metadata.
+    pub fn title_prop(&self) -> Option<&str> {
+        self.title_prop.as_deref()
+    }
+
+    /// Optional prop holding the form descriptor's submit label metadata.
+    pub fn submit_prop(&self) -> Option<&str> {
+        self.submit_prop.as_deref()
     }
 }
 
