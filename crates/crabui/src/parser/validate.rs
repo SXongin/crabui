@@ -116,7 +116,7 @@ fn schema_matches_with_slots(
             return false;
         }
     }
-    true
+    object_node_matches_schema(library, object, node)
 }
 
 fn is_component_only_slot(library: &ValidatedLibrary, schema: &serde_json::Value) -> bool {
@@ -239,6 +239,220 @@ fn object_has_key(node: &Node, key: &str) -> bool {
         Node::Object(entries) => entries.iter().any(|(entry_key, _)| entry_key == key),
         _ => false,
     }
+}
+
+fn object_node_matches_schema(
+    library: &ValidatedLibrary,
+    schema_object: &serde_json::Map<String, serde_json::Value>,
+    node: &Node,
+) -> bool {
+    match node {
+        Node::Value(OpenValue::Object(map)) => {
+            if !object_node_constraints_match(schema_object, node, map.len()) {
+                return false;
+            }
+            let properties = schema_object
+                .get("properties")
+                .and_then(serde_json::Value::as_object);
+            if let Some(properties) = properties {
+                for (key, property_schema) in properties {
+                    if let Some(value) = map.get(key) {
+                        if !value_matches_schema(library, property_schema, value) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            additional_properties_match_plain(library, schema_object, map)
+        }
+        Node::Object(entries) => {
+            if !object_node_constraints_match(schema_object, node, entries.len()) {
+                return false;
+            }
+            let properties = schema_object
+                .get("properties")
+                .and_then(serde_json::Value::as_object);
+            if let Some(properties) = properties {
+                for (key, property_schema) in properties {
+                    if let Some((_, value)) = entries.iter().find(|(entry_key, _)| entry_key == key)
+                    {
+                        if !node_matches_schema_strict(library, property_schema, value) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            additional_properties_match_nodes(library, schema_object, entries)
+        }
+        _ => true,
+    }
+}
+
+fn object_node_constraints_match(
+    schema_object: &serde_json::Map<String, serde_json::Value>,
+    node: &Node,
+    len: usize,
+) -> bool {
+    if let Some(required) = schema_object
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+    {
+        if !required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .all(|name| object_has_key(node, name))
+        {
+            return false;
+        }
+    }
+    if let Some(min_properties) = schema_object
+        .get("minProperties")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if len < min_properties as usize {
+            return false;
+        }
+    }
+    if let Some(max_properties) = schema_object
+        .get("maxProperties")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if len > max_properties as usize {
+            return false;
+        }
+    }
+    true
+}
+
+fn additional_properties_match_plain(
+    library: &ValidatedLibrary,
+    schema_object: &serde_json::Map<String, serde_json::Value>,
+    map: &crate::value::Object,
+) -> bool {
+    let Some(additional) = schema_object.get("additionalProperties") else {
+        return true;
+    };
+    let properties = schema_object
+        .get("properties")
+        .and_then(serde_json::Value::as_object);
+    if additional == &serde_json::Value::Bool(false) {
+        if let Some(properties) = properties {
+            return map.keys().all(|key| properties.contains_key(key));
+        }
+        return map.is_empty();
+    }
+    if additional.is_object() {
+        for (key, value) in map.iter() {
+            if !properties.is_some_and(|properties| properties.contains_key(key))
+                && !value_matches_schema(library, additional, value)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn additional_properties_match_nodes(
+    library: &ValidatedLibrary,
+    schema_object: &serde_json::Map<String, serde_json::Value>,
+    entries: &[(String, Node)],
+) -> bool {
+    let Some(additional) = schema_object.get("additionalProperties") else {
+        return true;
+    };
+    let properties = schema_object
+        .get("properties")
+        .and_then(serde_json::Value::as_object);
+    if additional == &serde_json::Value::Bool(false) {
+        if let Some(properties) = properties {
+            return entries.iter().all(|(key, _)| properties.contains_key(key));
+        }
+        return entries.is_empty();
+    }
+    if additional.is_object() {
+        for (key, value) in entries {
+            if !properties.is_some_and(|properties| properties.contains_key(key))
+                && !node_matches_schema_strict(library, additional, value)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn node_matches_schema_strict(
+    library: &ValidatedLibrary,
+    schema: &serde_json::Value,
+    node: &Node,
+) -> bool {
+    match node {
+        Node::Value(value) => value_matches_schema(library, schema, value),
+        Node::Array(_) => {
+            if !schema_matches_with_slots(library, schema, node, true) {
+                return false;
+            }
+            let Some(object) = schema.as_object() else {
+                return true;
+            };
+            node_array_matches_schema(library, object, node)
+        }
+        _ => schema_matches_with_slots(library, schema, node, true),
+    }
+}
+
+fn node_array_matches_schema(
+    library: &ValidatedLibrary,
+    object: &serde_json::Map<String, serde_json::Value>,
+    node: &Node,
+) -> bool {
+    let Node::Array(items) = node else {
+        return true;
+    };
+    if let Some(items_schema) = object.get("items") {
+        if items_schema.is_object() {
+            if !items
+                .iter()
+                .all(|item| node_matches_schema_strict(library, items_schema, item))
+            {
+                return false;
+            }
+        } else if let Some(tuple) = items_schema.as_array() {
+            if !items.iter().enumerate().all(|(index, item)| {
+                tuple
+                    .get(index)
+                    .is_none_or(|schema| node_matches_schema_strict(library, schema, item))
+            }) {
+                return false;
+            }
+            if tuple.len() < items.len() {
+                match object.get("additionalItems") {
+                    Some(serde_json::Value::Bool(false)) => return false,
+                    Some(additional)
+                        if additional.is_object()
+                            && !items[tuple.len()..].iter().all(|item| {
+                                node_matches_schema_strict(library, additional, item)
+                            }) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(min_items) = object.get("minItems").and_then(serde_json::Value::as_u64) {
+        if items.len() < min_items as usize {
+            return false;
+        }
+    }
+    if let Some(max_items) = object.get("maxItems").and_then(serde_json::Value::as_u64) {
+        if items.len() > max_items as usize {
+            return false;
+        }
+    }
+    true
 }
 
 fn node_matches_json(node: &Node, expected: &serde_json::Value) -> bool {

@@ -345,6 +345,37 @@ fn library_with_param_functions() -> crabui::ValidatedLibrary {
         "signature": "Keep(items: string[]) → string[]",
         "description": "Keep an array"
     });
+    value["schema"]["functions"]["Submit"] = serde_json::json!({
+        "description": "Submit a structured payload",
+        "params": {
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "properties": {
+                        "qty": { "type": "number" },
+                        "meta": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" } },
+                            "required": ["name"]
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        }
+                    },
+                    "required": ["qty"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["payload"]
+        },
+        "returns": { "type": "string" }
+    });
+    value["functions"]["Submit"] = serde_json::json!({
+        "signature": "Submit(payload: object) → string",
+        "description": "Submit a structured payload"
+    });
     crabui::LibrarySpec::from_json_str(&value.to_string())
         .expect("parse library")
         .validate()
@@ -1025,4 +1056,89 @@ fn custom_function_return_schema_scalar_constraints_apply_conjunctively() {
             .iter()
             .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
     );
+}
+
+#[test]
+fn custom_function_object_arguments_validate_nested_properties() {
+    let library = library_with_param_functions();
+    let mut functions = CustomFunctions::new();
+    functions.insert("Submit", |args: &[Value]| match args {
+        [Value::Object(payload)] if payload.get("qty").is_some() => {
+            Ok(Value::String("accepted".to_owned()))
+        }
+        _ => Err(CustomFunctionError::new("invalid payload")),
+    });
+
+    let valid = parse_with_functions(
+        "root = Stack([t])\nt = Text(@Submit({qty: 2, meta: {name: \"ok\"}, tags: [\"a\"]}) == null ? \"null\" : \"value\")\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&valid).map(as_text), Some("value"));
+    assert!(
+        valid.diagnostics().is_empty(),
+        "valid nested object argument must be accepted: {:?}",
+        valid.diagnostics()
+    );
+
+    let runtime_valid = parse_with_functions(
+        "root = Stack([t])\nt = Text(@Submit({qty: 1 + 1}) == null ? \"null\" : \"value\")\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&runtime_valid).map(as_text), Some("value"));
+    assert!(runtime_valid.diagnostics().is_empty());
+
+    let literal_invalid = parse_with_functions(
+        "root = Stack([t])\nt = Text(@Submit({qty: \"bad\"}) == null ? \"null\" : \"value\")\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&literal_invalid).map(as_text), Some("null"));
+    let diagnostic = literal_invalid
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .expect("literal nested property mismatch");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+    assert!(
+        diagnostic
+            .path()
+            .is_some_and(|path| path.ends_with("/payload")),
+        "expected /payload path: {:?}",
+        diagnostic.path()
+    );
+
+    let runtime_invalid = parse_with_functions(
+        "root = Stack([t])\nt = Text(@Submit({qty: \"b\" + \"ad\"}) == null ? \"null\" : \"value\")\n",
+        &library,
+        &functions,
+    );
+    assert_eq!(text_prop(&runtime_invalid).map(as_text), Some("null"));
+    let diagnostic = runtime_invalid
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .expect("runtime nested property mismatch");
+    assert_eq!(diagnostic.source(), DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+
+    for source in [
+        "root = Stack([t])\nt = Text(@Submit({qty: 1, meta: {}}) == null ? \"null\" : \"value\")\n",
+        "root = Stack([t])\nt = Text(@Submit({qty: 1, extra: 2}) == null ? \"null\" : \"value\")\n",
+        "root = Stack([t])\nt = Text(@Submit({qty: 1, tags: [1]}) == null ? \"null\" : \"value\")\n",
+    ] {
+        let snapshot = parse_with_functions(source, &library, &functions);
+        assert_eq!(text_prop(&snapshot).map(as_text), Some("null"), "{source}");
+        assert!(
+            snapshot
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH
+                    && diagnostic.source() == DiagnosticSource::Parser),
+            "expected literal type-mismatch for {source}: {:?}",
+            snapshot.diagnostics()
+        );
+    }
 }
