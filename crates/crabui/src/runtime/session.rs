@@ -1164,6 +1164,9 @@ impl Session {
         self.runtime_program = Arc::new(RuntimeProgram::default());
         self.queries = QueryRuntime::new();
         self.mutations = MutationRuntime::new();
+        // Resetting the mutation runtime drops its pending requests, so any
+        // suspended plan referencing one is orphaned and must be cleared too.
+        self.suspended = None;
         self.revision = revision;
         self.mode = RuntimeMode::Ready;
         let state = self.persisted.state().clone();

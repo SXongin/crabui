@@ -932,3 +932,198 @@ fn limit_abort_while_resuming_commits_success_and_clears_suspended_plan() {
     assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
     assert_eq!(session.snapshot(), &before);
 }
+
+#[test]
+fn query_limit_abort_while_suspended_via_refresh_clears_plan_and_recovers() {
+    let expensive = format!(
+        "@Count(@Filter([{}], \"\", \">\", 0))",
+        (1..=20)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let source = format!(
+        "$flag = false\nargs = {{ n: $flag ? {expensive} : 1 }}\nroot = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Set($flag, true), @Run(save)]))\nstatusText = Text(save.status)\nsave = Mutation(\"save\", {{}})\nq = Query(\"get\", args, {{n: 0}})\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save", "get"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert_eq!(tool_calls(&open).len(), 1);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(tool_calls(&triggered).len(), 1);
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Loading
+    );
+    let persisted_before = session.persisted_state();
+
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "q".to_owned(),
+    });
+    assert_eq!(refreshed.revision, 2);
+    assert!(refreshed.effects.is_empty(), "{:?}", refreshed.effects);
+    assert!(refreshed.events.is_empty(), "{:?}", refreshed.events);
+    assert!(
+        refreshed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        refreshed.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+    assert!(session.snapshot().mutation_statuses().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let recovered = session.replace_source(
+        "root = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Run(save)]))\nstatusText = Text(save.status)\nsave = Mutation(\"save\", {})\n",
+    );
+    assert_eq!(
+        recovered.revision, 3,
+        "replace_source must not be rejected by a stale suspended plan: {:?}",
+        recovered.diagnostics
+    );
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("idle")));
+
+    let retriggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(retriggered.revision, 4);
+    assert_eq!(tool_calls(&retriggered).len(), 1);
+}
+
+#[test]
+fn query_limit_abort_while_suspended_via_query_resolution_clears_plan_and_recovers() {
+    let expensive = format!(
+        "@Count(@Filter([{}], \"\", \">\", 0))",
+        (1..=20)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let source = format!(
+        "root = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Run(save), @ToAssistant(\"after\")]))\nstatusText = Text(save.status)\nsave = Mutation(\"save\", {{}})\nq1 = Query(\"get\", {{}}, {{ n: 1 }})\nq2 = Query(\"get\", {{}}, {{ n: q1.n == 999 ? {expensive} : 0 }})\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save", "get"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert!(
+        open.diagnostics.is_empty(),
+        "query defaults must stay under the limit until resolution: {:?}",
+        open.diagnostics
+    );
+    let open_calls = tool_calls(&open);
+    assert_eq!(open_calls.len(), 2);
+    let query_request = open_calls[0].request_id();
+    assert_eq!(open_calls[0].tool(), "get");
+    assert_eq!(open_calls[1].tool(), "get");
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(tool_calls(&triggered)[0].tool(), "save");
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Loading
+    );
+    let persisted_before = session.persisted_state();
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: query_request,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("n", number(999.0))]))),
+    });
+    assert_eq!(resolved.revision, 2);
+    assert!(resolved.effects.is_empty(), "{:?}", resolved.effects);
+    assert!(resolved.events.is_empty(), "{:?}", resolved.events);
+    assert!(
+        resolved
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+    assert!(session.snapshot().mutation_statuses().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let recovered = session.apply_edit("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(
+        recovered.revision, 3,
+        "apply_edit must not be rejected by a stale suspended plan: {:?}",
+        recovered.diagnostics
+    );
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert_eq!(
+        text_at(&session, "root.children[0]"),
+        Some(string("recovered"))
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Idle
+    );
+}
