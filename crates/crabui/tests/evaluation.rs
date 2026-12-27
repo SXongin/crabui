@@ -91,6 +91,54 @@ fn operator_precedence_associativity_and_grouping_match_openui() {
 }
 
 #[test]
+fn subtraction_after_object_and_array_literals_parses_and_evaluates() {
+    let library = load_validated_library();
+    let values = eval_expressions(
+        &[
+            "{a: 1} - 2",
+            "{a: 1}-2",
+            "{a: 1} -2",
+            "{a: 1} - -2",
+            "[1, 2]-2",
+        ],
+        &library,
+    );
+    assert_eq!(
+        values,
+        vec![
+            number(-2.0),
+            number(-2.0),
+            number(-2.0),
+            number(2.0),
+            number(-2.0),
+        ]
+    );
+
+    let source = "x = {a: 1} - 2\ntight = {a:1}-2\narr = [1, 2]-2\nroot = Stack([Table([Col(\"d\", [x, tight, arr])])])\n";
+    let snapshot = parse(source, &library);
+    let names: Vec<&str> = snapshot
+        .statements()
+        .iter()
+        .map(|statement| statement.name())
+        .collect();
+    assert_eq!(names, ["x", "tight", "arr", "root"]);
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::PARSE_FAILED)
+    );
+    let columns = table_columns(&snapshot);
+    assert_eq!(
+        col_data(&columns[0]),
+        vec![number(-2.0), number(-2.0), number(-2.0)]
+    );
+
+    let unary = eval_expressions(&["-{a: 1}", "-[1, 2]"], &library);
+    assert_eq!(unary, vec![number(0.0), number(0.0)]);
+}
+
+#[test]
 fn ecma_coercion_loose_equality_and_arithmetic_semantics_match_openui() {
     let library = load_validated_library();
     let values = eval_expressions(

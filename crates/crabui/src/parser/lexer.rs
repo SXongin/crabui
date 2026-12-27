@@ -263,7 +263,7 @@ pub(super) fn lex(source: &str, start: usize, end: usize) -> Vec<Token> {
             b'}' => {
                 index += 1;
                 tokens.push(token(TokenKind::RBrace, start, token_start, index));
-                previous_is_value = false;
+                previous_is_value = true;
             }
             _ => {
                 let width = slice[index..].chars().next().map_or(1, char::len_utf8);
