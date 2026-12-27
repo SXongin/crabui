@@ -582,6 +582,93 @@ fn non_fatal_nesting_limit_still_applies_surviving_state_defaults() {
 }
 
 #[test]
+fn fatal_merge_after_oversized_replace_keeps_stored_source() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    let max = crabui::Limits::default().max_source_bytes();
+    let oversized = "x".repeat(max + 1);
+    let (mut session, _) = runtime.ready(
+        "root = Text(\"ok\")\n",
+        crabui::PersistedMessageState::default(),
+    );
+
+    let replaced = session.replace_source(&oversized);
+    assert_eq!(replaced.revision, 1);
+    assert!(
+        replaced
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded")
+    );
+    assert!(session.source() == oversized);
+
+    let failed = session.apply_edit("root = Text(\"x\")\n");
+    assert_eq!(failed.revision, 2);
+    assert!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded")
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(
+        session.source() == oversized,
+        "fatal merge must retain the stored source"
+    );
+
+    let still_fatal = session.apply_edit("root = Text(\"y\")\n");
+    assert_eq!(still_fatal.revision, 3);
+    assert!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded")
+    );
+    assert!(session.source() == oversized);
+}
+
+#[test]
+fn fatal_merge_preserves_stored_source_for_subsequent_edits() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    let source = "$v = \"kept\"\nroot = Stack([Text(\"a\")])\n";
+    let (mut session, _) = runtime.ready(source, crabui::PersistedMessageState::default());
+
+    let oversized_patch = "x = 1\n".repeat(45_000);
+    assert!(oversized_patch.len() > crabui::Limits::default().max_source_bytes());
+    let failed = session.apply_edit(&oversized_patch);
+    assert_eq!(failed.revision, 1);
+    assert!(
+        failed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded")
+    );
+    assert_eq!(session.source(), source);
+    assert!(session.snapshot().evaluated_tree().is_empty());
+
+    let edited = session.apply_edit("root = Stack([Text(\"b\")])\n");
+    assert_eq!(edited.revision, 2);
+    assert!(edited.diagnostics.is_empty());
+    assert_eq!(
+        session.source(),
+        "$v = \"kept\"\nroot = Stack([Text(\"b\")])\n"
+    );
+    assert_eq!(
+        session.snapshot().state().get("$v"),
+        Some(&crabui::Value::String("kept".to_owned()))
+    );
+    let root = session
+        .snapshot()
+        .evaluated_tree()
+        .root()
+        .expect("edited root");
+    assert!(matches!(root, crabui::Node::Component(component) if component.component() == "Stack"));
+}
+
+#[test]
 fn persisted_state_is_opaque_cloneable_default_serializable_and_debuggable() {
     fn assert_traits<T>()
     where
