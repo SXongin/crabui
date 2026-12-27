@@ -465,3 +465,96 @@ fn deeply_nested_values_convert_to_json_without_stack_overflow() {
     let map = object.to_json();
     assert!(matches!(map.get("deep"), Some(serde_json::Value::Array(_))));
 }
+
+fn nested_values(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+fn drop_value_iteratively(value: Value) {
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(object) => {
+                for (_, child) in object {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn value_serialization_is_depth_bounded() {
+    let max = crabui::value::MAX_JSON_NESTING_DEPTH;
+    let allowed = nested_values(max);
+    let serialized = serde_json::to_string(&allowed).expect("max depth serializes");
+    assert!(serialized.starts_with("[["));
+    assert!(serde_json::to_value(&allowed).is_ok());
+    assert_eq!(
+        Value::from_json(allowed.to_json()).expect("canonical JSON converts back"),
+        allowed
+    );
+    drop_value_iteratively(allowed);
+
+    let too_deep = nested_values(max + 1);
+    let error = serde_json::to_string(&too_deep).expect_err("max+1 must fail");
+    assert!(
+        error
+            .to_string()
+            .contains(&JsonError::NestingTooDeep.to_string()),
+        "unexpected serializer error: {error}"
+    );
+    assert!(serde_json::to_value(&too_deep).is_err());
+    let mut output = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut output);
+    assert!(serde::Serialize::serialize(&too_deep, &mut serializer).is_err());
+    drop_value_iteratively(too_deep);
+
+    let very_deep = nested_values(10_000);
+    assert!(serde_json::to_string(&very_deep).is_err());
+    assert!(serde_json::to_value(&very_deep).is_err());
+    drop_value_iteratively(very_deep);
+}
+
+#[test]
+fn object_serialization_is_depth_bounded() {
+    let max = crabui::value::MAX_JSON_NESTING_DEPTH;
+    let mut allowed = Object::new();
+    allowed.insert("value", nested_values(max - 1));
+    assert!(serde_json::to_string(&allowed).is_ok());
+    assert!(serde_json::to_value(&allowed).is_ok());
+    for (_, child) in allowed {
+        drop_value_iteratively(child);
+    }
+
+    let mut too_deep = Object::new();
+    too_deep.insert("value", nested_values(max));
+    let error = serde_json::to_string(&too_deep).expect_err("object + max arrays must fail");
+    assert!(
+        error
+            .to_string()
+            .contains(&JsonError::NestingTooDeep.to_string()),
+        "unexpected serializer error: {error}"
+    );
+    assert!(serde_json::to_value(&too_deep).is_err());
+    let mut output = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut output);
+    assert!(serde::Serialize::serialize(&too_deep, &mut serializer).is_err());
+    for (_, child) in too_deep {
+        drop_value_iteratively(child);
+    }
+
+    let mut very_deep = Object::new();
+    very_deep.insert("deep", nested_values(10_000));
+    assert!(serde_json::to_string(&very_deep).is_err());
+    assert!(serde_json::to_value(&very_deep).is_err());
+    for (_, child) in very_deep {
+        drop_value_iteratively(child);
+    }
+}
