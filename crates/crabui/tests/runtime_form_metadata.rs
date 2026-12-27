@@ -38,6 +38,32 @@ fn binding_derived_field_profile_uses_variable_name_without_dollar() {
 }
 
 #[test]
+fn binding_derived_field_profile_accepts_field_changes_by_component_path() {
+    let library = load_validated_library();
+    let profile = RuntimeProfile::new()
+        .with_form_component("Form", "name")
+        .with_field(FieldComponentProfile::from_binding(
+            "Input", "value", "text",
+        ));
+    let mut config = RuntimeConfig::default();
+    config.profile = profile;
+    let runtime = Runtime::new(library, config).expect("binding-derived profile is valid");
+    let source = "$email = \"\"\nroot = Input(\"ignored\", \"Email\", $email)\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let field_path = session.snapshot().field_values()[0].instance_path().clone();
+    let changed = session.dispatch(crabui::Command::FieldChange {
+        target: field_path,
+        value: string("a@b.co"),
+    });
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+}
+
+#[test]
 fn binding_derived_field_profile_validates_only_referenced_props() {
     let library = load_validated_library();
     let runtime_with = |field: FieldComponentProfile| {
