@@ -13,6 +13,13 @@
 > `RuntimeSnapshot`-facing `serialize(&RuntimeSnapshot, &ValidatedLibrary)`
 > convenience will delegate to the Spec 2 serializer rather than replacing it.
 
+> **Amendment (2026-12-27) — `StreamParser` custom functions:** `StreamParser`
+> also accepts `with_functions(library, functions)` and
+> `with_limits_and_functions(library, limits, functions)`. The stored registry
+> is used for staged snapshots and `finish`, so streaming evaluation matches
+> `parse_with_functions` / `parse_with_functions_and_limits`; `new` and
+> `with_limits` keep the empty registry behavior.
+
 CrabUI's `crabui` crate is a module-first public API (`library`, `parser`,
 `message`, `prompt`, `value`, `runtime`, `effects`, `serialize`, `diagnostics`,
 `limits`) with curated root re-exports of the primary host vocabulary and entry

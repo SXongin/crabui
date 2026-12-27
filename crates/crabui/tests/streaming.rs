@@ -4,7 +4,9 @@
 mod common;
 
 use common::load_validated_library;
-use crabui::parser::{StreamParser, parse};
+use crabui::diagnostics::codes;
+use crabui::parser::{StreamParser, parse, parse_with_functions};
+use crabui::{CustomFunctionError, CustomFunctions};
 
 #[test]
 fn stream_parser_accumulates_chunks_and_finish_equals_batch_parse() {
@@ -572,4 +574,194 @@ fn completed_nesting_limit_diagnostics_surface_during_streaming() {
     );
     let source = parser.source().to_owned();
     assert_eq!(parser.finish(), parse_with(&source, &library, &limits));
+}
+
+fn upper_functions() -> CustomFunctions {
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", |args: &[crabui::value::Value]| match args {
+        [crabui::value::Value::String(text)] => {
+            Ok(crabui::value::Value::String(text.to_uppercase()))
+        }
+        _ => Err(CustomFunctionError::new("Upper expects one string")),
+    });
+    functions
+}
+
+#[test]
+fn streaming_parser_uses_registered_custom_functions_in_preview_and_finish() {
+    let library = load_validated_library();
+    let functions = upper_functions();
+    let source = "root = Stack([t])\nt = Text(@Upper(\"hi\"))\nu = Text(\"tail\")\n";
+
+    let mut parser = StreamParser::with_functions(&library, &functions);
+    let preview = parser.push(source);
+    assert_eq!(
+        preview
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("HI")
+    );
+    assert!(
+        preview
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+    assert_eq!(
+        parser.finish(),
+        parse_with_functions(source, &library, &functions)
+    );
+
+    let mut limited =
+        StreamParser::with_limits_and_functions(&library, &crabui::Limits::default(), &functions);
+    let preview = limited.push(source);
+    assert_eq!(
+        preview
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("HI")
+    );
+    assert_eq!(
+        limited.finish(),
+        parse_with_functions(source, &library, &functions)
+    );
+}
+
+#[test]
+fn streaming_defers_custom_function_runtime_errors_until_finish() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(@Upper(\"hi\") == null ? \"null\" : \"value\")\nu = Text(\"tail\")\n";
+
+    let mut error_functions = CustomFunctions::new();
+    error_functions.insert(
+        "Upper",
+        |_args: &[crabui::value::Value]| -> Result<crabui::value::Value, CustomFunctionError> {
+            Err(CustomFunctionError::new("host failure"))
+        },
+    );
+    let mut error_parser = StreamParser::with_functions(&library, &error_functions);
+    let preview = error_parser.push(source);
+    assert_eq!(
+        preview
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("null")
+    );
+    assert!(
+        preview
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR),
+        "runtime-error must wait for finish: {:?}",
+        preview.program().diagnostics()
+    );
+    let finished = error_parser.finish();
+    assert_eq!(
+        finished,
+        parse_with_functions(source, &library, &error_functions)
+    );
+    let diagnostic = finished
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .expect("finish reports host function error");
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.statement_id(), Some("t"));
+    assert!(diagnostic.message().contains("host failure"));
+
+    let mut invalid_functions = CustomFunctions::new();
+    invalid_functions.insert("Upper", |_args: &[crabui::value::Value]| {
+        Ok(crabui::value::Value::from_f64(42.0))
+    });
+    let mut invalid_parser = StreamParser::with_functions(&library, &invalid_functions);
+    let preview = invalid_parser.push(source);
+    assert_eq!(
+        preview
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("null")
+    );
+    assert!(
+        preview
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR),
+        "invalid return error must wait for finish: {:?}",
+        preview.program().diagnostics()
+    );
+    let finished = invalid_parser.finish();
+    assert_eq!(
+        finished,
+        parse_with_functions(source, &library, &invalid_functions)
+    );
+    assert!(
+        finished
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR
+                && diagnostic.source() == crabui::DiagnosticSource::Runtime),
+        "finish reports invalid return runtime-error: {:?}",
+        finished.diagnostics()
+    );
+}
+
+#[test]
+fn streaming_without_functions_keeps_empty_registry_behavior() {
+    let library = load_validated_library();
+    let source = "root = Stack([t])\nt = Text(@Upper(\"hi\") == null ? \"null\" : \"value\")\nu = Text(\"tail\")\n";
+
+    let mut parser = StreamParser::new(&library);
+    let preview = parser.push(source);
+    assert_eq!(
+        preview
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("null")
+    );
+    assert!(
+        preview
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+    assert_eq!(parser.finish(), parse(source, &library));
+
+    let mut parser = StreamParser::with_limits(&library, &crabui::Limits::default());
+    let preview = parser.push(source);
+    assert_eq!(
+        preview
+            .program()
+            .evaluated_tree()
+            .root()
+            .map(root_text)
+            .as_deref(),
+        Some("null")
+    );
+    assert!(
+        preview
+            .program()
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+    assert_eq!(parser.finish(), parse(source, &library));
 }

@@ -5,7 +5,7 @@ use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
 
 use super::boundary;
-use super::{ProgramSnapshot, StatementSummary, eval, source, syntax};
+use super::{CustomFunctions, ProgramSnapshot, StatementSummary, eval, source, syntax};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedStatement {
@@ -50,6 +50,7 @@ impl StreamSnapshot {
 pub struct StreamParser {
     library: ValidatedLibrary,
     limits: Limits,
+    functions: CustomFunctions,
     source: String,
     completed: Vec<CachedStatement>,
     completed_diagnostics: Vec<CachedDiagnostic>,
@@ -58,16 +59,43 @@ pub struct StreamParser {
 }
 
 impl StreamParser {
-    /// Creates a streaming parser with default limits.
+    /// Creates a streaming parser with default limits and an empty custom
+    /// function registry.
     pub fn new(library: &ValidatedLibrary) -> Self {
-        Self::with_limits(library, &Limits::default())
+        Self::with_limits_and_functions(library, &Limits::default(), &CustomFunctions::new())
     }
 
-    /// Creates a streaming parser with explicit limits.
+    /// Creates a streaming parser with explicit limits and an empty custom
+    /// function registry.
     pub fn with_limits(library: &ValidatedLibrary, limits: &Limits) -> Self {
+        Self::with_limits_and_functions(library, limits, &CustomFunctions::new())
+    }
+
+    /// Creates a streaming parser with host-supplied custom functions and
+    /// default limits.
+    ///
+    /// Staged snapshots evaluate declared custom functions through `functions`
+    /// exactly as batch evaluation does, and [`StreamParser::finish`] re-parses
+    /// with the same registry.
+    pub fn with_functions(library: &ValidatedLibrary, functions: &CustomFunctions) -> Self {
+        Self::with_limits_and_functions(library, &Limits::default(), functions)
+    }
+
+    /// Creates a streaming parser with explicit limits and host-supplied
+    /// custom functions.
+    ///
+    /// Staged snapshots evaluate declared custom functions through `functions`
+    /// exactly as batch evaluation does, and [`StreamParser::finish`] re-parses
+    /// with the same registry.
+    pub fn with_limits_and_functions(
+        library: &ValidatedLibrary,
+        limits: &Limits,
+        functions: &CustomFunctions,
+    ) -> Self {
         Self {
             library: library.clone(),
             limits: limits.clone(),
+            functions: functions.clone(),
             source: String::new(),
             completed: Vec::new(),
             completed_diagnostics: Vec::new(),
@@ -116,7 +144,12 @@ impl StreamParser {
         if let Some(snapshot) = self.latched {
             return snapshot.program;
         }
-        super::parse_with(&self.source, &self.library, &self.limits)
+        super::parse_with_functions_and_limits(
+            &self.source,
+            &self.library,
+            &self.functions,
+            &self.limits,
+        )
     }
 
     fn snapshot(&mut self) -> StreamSnapshot {
@@ -228,7 +261,7 @@ impl StreamParser {
         let evaluation = eval::analyze_staged(
             &asts,
             &self.library,
-            &super::CustomFunctions::new(),
+            &self.functions,
             max_nesting_depth,
             self.limits.max_eval_steps(),
             eval::AnalysisStage::Streaming { pending_index },
