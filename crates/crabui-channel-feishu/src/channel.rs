@@ -158,10 +158,15 @@ impl FeishuSession {
 
     /// Applies one normalized interaction and renders the updated snapshot.
     ///
-    /// In Streaming mode, malformed interactions, and unresolved form paths
-    /// leave the snapshot and record unchanged and return the current card with
-    /// a one-shot `runtime-error` diagnostic. Parseable unknown targets are
-    /// delegated to the core runtime's diagnostic no-op.
+    /// A present `patch` routes to `SubmitForm` (the action id must resolve to
+    /// a served form instance path), a present `value` routes to `FieldChange`,
+    /// and an action id alone routes to `TriggerAction`. In Streaming mode,
+    /// malformed interactions (both value and patch, missing or unparseable
+    /// action id or form path, or a missing field value), and unresolved form
+    /// paths leave the snapshot and record unchanged and return the current
+    /// card with a one-shot `runtime-error` diagnostic that is never stored in
+    /// the snapshot or record. Parseable unknown targets are delegated to the
+    /// core runtime's diagnostic no-op.
     pub fn apply_interaction(&mut self, interaction: Interaction) -> RenderResult {
         if self.session.snapshot().mode() != RuntimeMode::Ready {
             return self
@@ -238,6 +243,21 @@ impl FeishuSession {
                 target: path,
                 value,
             })
+        } else if self
+            .session
+            .snapshot()
+            .field_values()
+            .iter()
+            .any(|field| field.instance_path() == &path)
+        {
+            Routed::Malformed(
+                Diagnostic::new(
+                    DiagnosticSource::Runtime,
+                    codes::RUNTIME_ERROR,
+                    format!("field interaction \"{action_id}\" requires a value"),
+                )
+                .with_path(action_id),
+            )
         } else {
             Routed::Command(Command::TriggerAction { component: path })
         }

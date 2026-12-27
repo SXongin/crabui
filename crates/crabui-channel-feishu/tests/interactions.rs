@@ -1,8 +1,8 @@
 //! Public-API tests for Feishu interaction routing, commands, and streaming.
 
 use crabui_channel_feishu::{
-    Command, DiagnosticSource, FeishuChannel, FeishuConfig, FeishuSession, HostEffect, Interaction,
-    MessageRecord, Object, RequestId, ToolCatalog, ToolOutcome, Value,
+    Command, Diagnostic, DiagnosticSource, FeishuChannel, FeishuConfig, FeishuSession, HostEffect,
+    Interaction, MessageRecord, Object, RequestId, ToolCatalog, ToolOutcome, Value,
 };
 
 fn channel_with_tools(tools: &[&str]) -> FeishuChannel {
@@ -40,6 +40,11 @@ fn tool_calls(effects: &[HostEffect]) -> Vec<&crabui_channel_feishu::ToolRequest
             HostEffect::Refresh(_) => None,
         })
         .collect()
+}
+
+fn assert_runtime_error(diagnostic: &Diagnostic) {
+    assert_eq!(diagnostic.source(), DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "runtime-error");
 }
 
 fn has_runtime_error(result: &crabui_channel_feishu::RenderResult) -> bool {
@@ -255,6 +260,40 @@ fn malformed_interactions_return_unchanged_card_and_one_shot_error() {
 
     let clean = session.apply_action("root.children[0]");
     assert!(clean.diagnostics.is_empty(), "{:?}", clean.diagnostics);
+    assert_eq!(session.snapshot().state().get("$count"), Some(&number(1.0)));
+}
+
+#[test]
+fn missing_field_value_interaction_is_a_malformed_one_shot_noop() {
+    let source = "$count = 0\n$name = \"\"\nroot = Root([input, actions, status])\ninput = TextInput(\"Name\", $name)\nactions = Actions([inc])\ninc = Button(\"+1\", Action([@Set($count, $count + 1)]))\nstatus = Section(\"Count: \" + $count)";
+    let (mut session, opened) = ready_session(source);
+    assert!(opened.diagnostics.is_empty(), "{:?}", opened.diagnostics);
+    let before_snapshot = session.snapshot().clone();
+    let before_record = session.record();
+
+    let result = session.apply_interaction(Interaction {
+        action_id: Some("root.children[0]".to_owned()),
+        value: None,
+        patch: None,
+    });
+
+    assert_eq!(result.card, opened.card);
+    assert_eq!(result.record, before_record);
+    assert!(result.effects.is_empty());
+    assert!(result.events.is_empty());
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_runtime_error(&result.diagnostics[0]);
+    assert_eq!(result.diagnostics[0].path(), Some("root.children[0]"));
+    assert!(
+        result.diagnostics[0].message().contains("requires a value"),
+        "{:?}",
+        result.diagnostics[0]
+    );
+    assert_eq!(session.snapshot(), &before_snapshot);
+    assert_eq!(session.record(), before_record);
+
+    let cleaned = session.apply_action("root.children[1].items[0]");
+    assert!(cleaned.diagnostics.is_empty(), "{:?}", cleaned.diagnostics);
     assert_eq!(session.snapshot().state().get("$count"), Some(&number(1.0)));
 }
 
