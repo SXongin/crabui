@@ -621,3 +621,90 @@ go = Button("Go", Action([@Set($a, 5), @Set($out, doubled)]))
     assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
     assert_eq!(session.snapshot().state().get("$out"), Some(&number(10.0)));
 }
+
+#[test]
+fn unresolved_action_steps_become_noops_while_later_steps_run() {
+    let runtime = reference_runtime();
+    let source = r#"$x = 0
+root = Stack([arrayGo, wrappedGo, nestedGo, lone, conditional])
+arrayGo = Button("Array", Action([@Set($x, missing), @ToAssistant("array after")]))
+wrappedGo = Button("Wrapped", Action(@Set($x, missing), @ToAssistant("wrapped after")))
+nestedGo = Button("Nested", Action(Action(@Set($x, missing), @ToAssistant("inner")), @ToAssistant("outer")))
+lone = Button("Lone", @Set($x, missing))
+conditional = Button("Conditional", missing ? @ToAssistant("yes") : @ToAssistant("no"))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let array = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(array.revision, 1);
+    assert_eq!(array.events.len(), 1);
+    assert_eq!(
+        array.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "array after".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(array.events[0].form_state().get("$x"), Some(&number(0.0)));
+
+    let wrapped = session.dispatch(Command::TriggerAction {
+        component: target("root.children[1]"),
+    });
+    assert_eq!(wrapped.revision, 2);
+    assert_eq!(wrapped.events.len(), 1);
+    assert_eq!(
+        wrapped.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "wrapped after".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(
+        session.snapshot().state().get("$x"),
+        Some(&number(0.0)),
+        "unresolved @Set must not run"
+    );
+
+    let nested = session.dispatch(Command::TriggerAction {
+        component: target("root.children[2]"),
+    });
+    assert_eq!(nested.revision, 3);
+    assert_eq!(nested.events.len(), 2);
+    assert_eq!(
+        nested.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "inner".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(
+        nested.events[1].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "outer".to_owned(),
+            context: None,
+        }
+    );
+
+    let lone = session.dispatch(Command::TriggerAction {
+        component: target("root.children[3]"),
+    });
+    assert_eq!(lone.revision, 4);
+    assert!(lone.events.is_empty());
+    assert!(lone.diagnostics.is_empty(), "{:?}", lone.diagnostics);
+    assert_eq!(session.snapshot().state().get("$x"), Some(&number(0.0)));
+
+    let conditional = session.dispatch(Command::TriggerAction {
+        component: target("root.children[4]"),
+    });
+    assert_eq!(conditional.revision, 5);
+    assert!(conditional.events.is_empty());
+    assert!(
+        conditional.diagnostics.is_empty(),
+        "{:?}",
+        conditional.diagnostics
+    );
+    assert_eq!(session.snapshot().state().get("$x"), Some(&number(0.0)));
+}
