@@ -18,6 +18,13 @@
 //! wire value, and [`limits`] defines the [`Limits`] safety configuration.
 //! Runtime and channel modules arrive with later feature specs.
 //!
+//! The [`runtime`] module provides the immutable [`Runtime`], per-message
+//! [`Session`] transitions between Streaming and Ready modes, immutable
+//! [`RuntimeSnapshot`] values, and revision [`RuntimeOutcome`] deltas. The
+//! [`effects`] module defines the host-facing [`HostEffect`], [`HostEvent`],
+//! [`ToolCatalog`], and [`Command`] vocabulary; channel crates arrive with
+//! later feature specs.
+//!
 //! [OpenUI Lang]: https://github.com/thesysdev/openui
 
 #![forbid(unsafe_code)]

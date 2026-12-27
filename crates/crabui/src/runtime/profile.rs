@@ -160,6 +160,13 @@ impl FieldComponentProfile {
         self.bindable
     }
 
+    /// Whether the value prop is a two-way binding.
+    ///
+    /// Alias for [`FieldComponentProfile::bindable`].
+    pub fn binding(&self) -> bool {
+        self.bindable
+    }
+
     /// Optional validation-rules prop.
     pub fn rules_prop(&self) -> Option<&str> {
         self.rules_prop.as_deref()
@@ -361,12 +368,33 @@ impl RuntimeProfile {
             .find(|field| field.component == component)
     }
 
+    /// Looks up a form component descriptor by library component name.
+    ///
+    /// Alias for [`RuntimeProfile::form_component`].
+    pub fn form(&self, component: &str) -> Option<&FormComponentProfile> {
+        self.form_component(component)
+    }
+
+    /// Looks up a field component descriptor by library component name.
+    ///
+    /// Alias for [`RuntimeProfile::field_component`].
+    pub fn field(&self, component: &str) -> Option<&FieldComponentProfile> {
+        self.field_component(component)
+    }
+
     /// Looks up the trigger action prop for a library component name.
     pub fn trigger_action(&self, component: &str) -> Option<&str> {
         self.triggers
             .iter()
             .find(|trigger| trigger.component == component)
             .map(|trigger| trigger.prop.as_str())
+    }
+
+    /// Looks up the trigger action prop for a library component name.
+    ///
+    /// Alias for [`RuntimeProfile::trigger_action`].
+    pub fn trigger_prop(&self, component: &str) -> Option<&str> {
+        self.trigger_action(component)
     }
 
     /// Looks up the trigger-action descriptor for a library component name.
