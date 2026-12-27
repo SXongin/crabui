@@ -148,6 +148,13 @@ impl StreamParser {
 
     /// Ends the stream and returns the batch-equivalent program snapshot.
     pub fn finish(self) -> ProgramSnapshot {
+        let mut budget = eval::EvalBudget::new(&self.limits);
+        self.finish_with_budget(&mut budget)
+    }
+
+    /// Ends the stream using a caller-owned evaluation-step budget so the
+    /// finalized evaluation shares its limit with the promotion that follows.
+    pub(crate) fn finish_with_budget(self, budget: &mut eval::EvalBudget) -> ProgramSnapshot {
         if let Some(snapshot) = self.latched {
             return snapshot.program;
         }
@@ -157,12 +164,13 @@ impl StreamParser {
             state.values.remove(&key);
         }
         state.pristine.clear();
-        super::parse_with_state_and_limits(
+        super::parse_with_state_and_limits_and_budget(
             &self.source,
             &self.library,
             &self.functions,
             &self.limits,
             &state,
+            budget,
         )
     }
 
