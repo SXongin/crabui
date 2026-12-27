@@ -158,7 +158,7 @@ fn bool_node(value: bool) -> Node {
 }
 
 #[test]
-fn object_like_loose_equality_is_structural_and_negates_consistently() {
+fn distinct_object_like_values_compare_unequal_under_loose_equality() {
     let library = load_validated_library();
     let values = eval_expressions(
         &[
@@ -171,21 +171,25 @@ fn object_like_loose_equality_is_structural_and_negates_consistently() {
             "{a: 1} != {a: 1}",
             "[] == []",
             "{} == {}",
+            "[] != []",
+            "Text(\"a\") == Text(\"a\")",
         ],
         &library,
     );
     assert_eq!(
         values,
         vec![
+            bool_node(false),
+            bool_node(false),
+            bool_node(false),
+            bool_node(false),
+            bool_node(false),
             bool_node(true),
+            bool_node(true),
+            bool_node(false),
             bool_node(false),
             bool_node(true),
             bool_node(false),
-            bool_node(true),
-            bool_node(true),
-            bool_node(false),
-            bool_node(true),
-            bool_node(true),
         ]
     );
 }
@@ -193,7 +197,7 @@ fn object_like_loose_equality_is_structural_and_negates_consistently() {
 #[test]
 fn referenced_objects_arrays_and_components_compare_equal_to_themselves() {
     let library = load_validated_library();
-    let source = "obj = {a: 1}\narr = [1, 2]\nwidget = Text(\"hi\")\nroot = Stack([Table([Col(\"eq\", [obj == obj, obj != obj, arr == arr, arr != arr, widget == widget, widget != widget])])])\n";
+    let source = "obj = {a: 1}\nalias = obj\narr = [1, 2]\nwidget = Text(\"hi\")\nother = Text(\"hi\")\nroot = Stack([Table([Col(\"eq\", [obj == obj, obj != obj, arr == arr, arr != arr, widget == widget, widget != widget, (obj) == obj, obj == (obj), alias == obj, alias != obj, widget == other, widget != other])])])\n";
     let snapshot = parse(source, &library);
     let columns = table_columns(&snapshot);
     assert_eq!(
@@ -205,7 +209,39 @@ fn referenced_objects_arrays_and_components_compare_equal_to_themselves() {
             bool_node(false),
             bool_node(true),
             bool_node(false),
+            bool_node(true),
+            bool_node(true),
+            bool_node(true),
+            bool_node(false),
+            bool_node(false),
+            bool_node(true),
         ]
+    );
+}
+
+#[test]
+fn state_and_loop_bindings_compare_equal_to_themselves() {
+    let library = load_validated_library();
+    let source = r#"$o = {a: 1}
+items = [{a: 1}, {a: 2}]
+root = Stack([Table([state_col, same_col, diff_col])])
+state_col = Col("state", [$o == $o, $o != $o, $o == {a: 1}])
+same_col = Col("same", @Each(items, "t", t == t))
+diff_col = Col("diff", @Each(items, "t", t != t))
+"#;
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    assert_eq!(
+        col_data(&columns[0]),
+        vec![bool_node(true), bool_node(false), bool_node(false)]
+    );
+    assert_eq!(
+        col_data(&columns[1]),
+        vec![bool_node(true), bool_node(true)]
+    );
+    assert_eq!(
+        col_data(&columns[2]),
+        vec![bool_node(false), bool_node(false)]
     );
 }
 

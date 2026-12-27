@@ -251,6 +251,15 @@ fn is_root_component_call(expr: &Expr, root_component: &str) -> bool {
     }
 }
 
+/// Expression provenance used to model ECMAScript object identity without
+/// exposing identity in the public value model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ValueIdentity {
+    Statement(String),
+    State(String),
+    LoopBinding(usize),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiagnosticStage {
     Immediate,
@@ -867,16 +876,15 @@ impl Evaluator<'_> {
         }
         let left_result = self.eval_expr(left, ctx);
         let right_result = self.eval_expr(right, ctx);
+        let loose_equal = if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+            self.loose_equal_expressions(&left_result.node, &right_result.node, left, right)
+        } else {
+            false
+        };
         let node = match op {
             BinaryOp::Or | BinaryOp::And => unreachable!(),
-            BinaryOp::Equal => Node::Value(Value::Bool(ops::loose_equal(
-                &left_result.node,
-                &right_result.node,
-            ))),
-            BinaryOp::NotEqual => Node::Value(Value::Bool(!ops::loose_equal(
-                &left_result.node,
-                &right_result.node,
-            ))),
+            BinaryOp::Equal => Node::Value(Value::Bool(loose_equal)),
+            BinaryOp::NotEqual => Node::Value(Value::Bool(!loose_equal)),
             BinaryOp::Greater => Node::Value(Value::Bool(ops::greater(
                 &left_result.node,
                 &right_result.node,
@@ -904,6 +912,64 @@ impl Evaluator<'_> {
             unresolved: left_result.unresolved || right_result.unresolved,
             absent: false,
             unknown_component: false,
+        }
+    }
+
+    fn loose_equal_expressions(
+        &self,
+        left_node: &Node,
+        right_node: &Node,
+        left_expr: &Expr,
+        right_expr: &Expr,
+    ) -> bool {
+        if ops::is_object_like(left_node) && ops::is_object_like(right_node) {
+            let left_identity = self.expression_identity(left_expr);
+            left_identity.is_some() && left_identity == self.expression_identity(right_expr)
+        } else {
+            ops::loose_equal(left_node, right_node)
+        }
+    }
+
+    /// Resolves the identity source of an expression for object-like equality.
+    ///
+    /// The pure value model has no public object identity, so same-referent
+    /// equality is derived from expression provenance: groups are stripped,
+    /// simple statement aliases are followed, and state references, active
+    /// `@Each` loop bindings, and terminal statement statements name distinct
+    /// referents. Literal/call occurrences without a named referent compare as
+    /// distinct objects.
+    fn expression_identity(&self, expr: &Expr) -> Option<ValueIdentity> {
+        let mut current = unwrapped_expr(expr);
+        let mut loop_bindings_visible = true;
+        let mut visited: HashSet<String> = HashSet::new();
+        loop {
+            let Expr::Reference { name, .. } = current else {
+                return None;
+            };
+            if loop_bindings_visible {
+                if let Some(index) = self
+                    .loop_bindings
+                    .iter()
+                    .rposition(|(binding, _)| binding == name)
+                {
+                    return Some(ValueIdentity::LoopBinding(index));
+                }
+            }
+            if name.starts_with('$') {
+                return Some(ValueIdentity::State(name.clone()));
+            }
+            let &statement_index = self.last.get(name.as_str())?;
+            if !visited.insert(name.clone()) {
+                return None;
+            }
+            let body = unwrapped_expr(&self.asts[statement_index].expr);
+            match body {
+                Expr::Reference { .. } => {
+                    current = body;
+                    loop_bindings_visible = false;
+                }
+                _ => return Some(ValueIdentity::Statement(name.clone())),
+            }
         }
     }
 

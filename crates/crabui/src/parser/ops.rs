@@ -75,10 +75,8 @@ pub(super) fn remainder(left: &Node, right: &Node) -> Node {
 
 /// Loose equality following ECMA-262 IsLooselyEqual.
 ///
-/// Object-like nodes compare structurally because the pure value model has no
-/// observable object identity: the same referenced object/array/component and
-/// distinct equal literals compare equal. Plain `Value` objects/arrays and
-/// mixed `Node::Object`/`Node::Array` representations normalize recursively.
+/// Distinct object-like operands compare unequal here; expression equality in
+/// the evaluator applies a same-referent identity check before this fallback.
 pub(super) fn loose_equal(left: &Node, right: &Node) -> bool {
     match (loose_tag(left), loose_tag(right)) {
         (LooseTag::Null, LooseTag::Null) => true,
@@ -86,7 +84,7 @@ pub(super) fn loose_equal(left: &Node, right: &Node) -> bool {
         (LooseTag::Bool, LooseTag::Bool) => bool_value(left) == bool_value(right),
         (LooseTag::Number, LooseTag::Number) => number_value_of(left) == number_value_of(right),
         (LooseTag::String, LooseTag::String) => string_value_of(left) == string_value_of(right),
-        (LooseTag::Object, LooseTag::Object) => object_like_equal(left, right),
+        (LooseTag::Object, LooseTag::Object) => false,
         (LooseTag::Bool, _) => loose_equal(
             &number_value(if bool_value(left) { 1.0 } else { 0.0 }),
             right,
@@ -116,55 +114,10 @@ pub(super) fn loose_equal(left: &Node, right: &Node) -> bool {
     }
 }
 
-fn object_like_equal(left: &Node, right: &Node) -> bool {
-    match (left, right) {
-        (Node::Value(left), Node::Value(right)) => left == right,
-        (Node::Value(value), node) => value_matches_node(value, node),
-        (node, Node::Value(value)) => value_matches_node(value, node),
-        (Node::Array(left), Node::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| object_like_equal(left, right))
-        }
-        (Node::Object(left), Node::Object(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|((left_key, left), (right_key, right))| {
-                        left_key == right_key && object_like_equal(left, right)
-                    })
-        }
-        (Node::Component(left), Node::Component(right)) => left == right,
-        (Node::Binding(left), Node::Binding(right)) => left == right,
-        (Node::Action(left), Node::Action(right)) => left == right,
-        _ => false,
-    }
-}
-
-fn value_matches_node(value: &Value, node: &Node) -> bool {
-    match (value, node) {
-        (_, Node::Value(node_value)) => value == node_value,
-        (Value::Array(values), Node::Array(items)) => {
-            values.len() == items.len()
-                && values
-                    .iter()
-                    .zip(items)
-                    .all(|(value, item)| value_matches_node(value, item))
-        }
-        (Value::Object(map), Node::Object(entries)) => {
-            map.len() == entries.len()
-                && map
-                    .iter()
-                    .zip(entries)
-                    .all(|((key, value), (entry_key, entry))| {
-                        key == entry_key && value_matches_node(value, entry)
-                    })
-        }
-        _ => false,
-    }
+/// Returns `true` for object-like nodes (arrays, objects, components,
+/// bindings, and actions) that ECMAScript compares by reference identity.
+pub(super) fn is_object_like(node: &Node) -> bool {
+    loose_tag(node) == LooseTag::Object
 }
 
 /// Compares two nodes numerically (`>`).
