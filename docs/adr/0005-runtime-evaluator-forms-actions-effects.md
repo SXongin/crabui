@@ -9,6 +9,20 @@
 > the Spec 3 runtime; stateful runtime, sessions, forms, action execution,
 > and host effects remain Spec 3 work.
 
+> **Amendment (2026-12-27) — Spec 3 stateful runtime and reference profile
+> landed:** Spec 3 (#23, tickets #52–#58) landed the immutable `Runtime`,
+> per-message `Session` with `Streaming`/`Ready` modes, profile-driven form
+> and field semantics with canonical validation gating, action-plan execution
+> and typed host events, `Query`/`Mutation` lifecycles with `Command::Refresh`
+> and host-owned `RefreshSchedule` effects, `PersistedMessageState`, the
+> public `runtime`/`effects` surface, and `RuntimeProfile::reference()` for
+> the vendored fixture library. The public-API conformance harness now
+> replays every vendored `interactions.json` fixture through the reference
+> profile and scripted host loop with the strict xfail manifest empty; named
+> tests in `crates/crabui/tests/runtime_deviations.rs` pin the issue #17
+> checklist. Streaming previews recompute pristine defaults from the current
+> source so partial pending identifiers cannot leak state keys into Ready.
+
 CrabUI's OpenUI 1.0 runtime is a synchronous deterministic state machine over
 immutable snapshots; the host owns async tool execution, timers, persistence,
 transport, and conversation formatting. Each revision re-evaluates the whole
