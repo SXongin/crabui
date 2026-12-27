@@ -144,12 +144,8 @@ impl StreamParser {
                         });
                     }
                     Err(super::ChunkParseError::NestingDepth { statement_id, span }) => {
-                        let effective = super::effective_depth_limit(max_nesting_depth);
-                        let message = if max_nesting_depth == 0 {
-                            format!("statement nesting exceeds stack-safety ceiling of {effective}")
-                        } else {
-                            format!("statement nesting exceeds limit of {effective}")
-                        };
+                        let message =
+                            super::nesting_limit_message(max_nesting_depth, "statement nesting");
                         self.completed_diagnostics.push(CachedDiagnostic {
                             statement_id,
                             span,

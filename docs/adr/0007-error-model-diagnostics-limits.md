@@ -1,14 +1,16 @@
 # Error model, diagnostics, and safety limits
 
 > **Amendment (2026-12-27) — stack-safety ceiling for nesting and traversal:**
-> Setting `max_nesting_depth` to `0` disables the host-configured nesting
-> limit, but an inherent fixed stack-safety ceiling still applies to parser
-> nesting, statement-reference traversal, and evaluator recursion so untrusted
-> input cannot overflow the stack (`parse-exception` containment cannot catch
-> stack overflow). Exceeding the stack-safety ceiling drops the offending
-> statement with a non-fatal `limit-exceeded` carrying its statementId, and the
-> diagnostic reports the effective enforced bound (the configured limit, or the
-> stack-safety ceiling when the configured limit is `0`). This amends the
+> An inherent fixed stack-safety ceiling caps parser nesting,
+> statement-reference traversal, and evaluator recursion so untrusted input
+> cannot overflow the stack (`parse-exception` containment cannot catch stack
+> overflow). Setting `max_nesting_depth` to `0` disables the host-configured
+> nesting limit, but the ceiling still applies; configuring a value above the
+> ceiling clamps the effective bound to the ceiling. Exceeding the enforced
+> bound drops the offending statement with a non-fatal `limit-exceeded`
+> carrying its statementId, and the diagnostic reports the effective enforced
+> bound (the configured limit when below the ceiling, or the stack-safety
+> ceiling when the configured limit is `0` or above it). This amends the
 > "`0` disables that limit" wording below; the configurable limit still
 > disables the host-selected bound as stated.
 

@@ -21,7 +21,7 @@ use super::validate::{
     available_components_hint, prop_default, schema_is_enum_restricted, schema_matches,
     signature_hint, value_matches_schema,
 };
-use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit};
+use super::{HARD_EVAL_DEPTH_CEILING, StatementKind, effective_depth_limit, nesting_limit_message};
 
 pub(super) struct Evaluation {
     pub(super) entry: Option<String>,
@@ -655,12 +655,8 @@ impl Evaluator<'_> {
     }
 
     fn report_reference_limit(&mut self, statement_id: &str) {
-        let limit = self.traversal_depth_limit();
-        let message = if self.max_traversal_depth == 0 {
-            format!("statement reference nesting exceeds stack-safety ceiling of {limit}")
-        } else {
-            format!("statement reference nesting exceeds limit of {limit}")
-        };
+        let message =
+            nesting_limit_message(self.max_traversal_depth, "statement reference nesting");
         self.report_limit(statement_id, "reference", message);
     }
 

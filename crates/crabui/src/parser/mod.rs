@@ -26,8 +26,9 @@ use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
 use crate::value::Object;
 
-/// Inherent stack-safety ceiling used even when a host disables the configured
-/// nesting limit (ADR 0007 amendment).
+/// Inherent stack-safety ceiling for nesting and traversal (ADR 0007
+/// amendment). It applies when a host disables the configured nesting limit
+/// and caps configured limits above it.
 pub(super) const HARD_DEPTH_CEILING: usize = 128;
 
 /// Hard ceiling for nested evaluator frames, derived from [`HARD_DEPTH_CEILING`].
@@ -37,7 +38,16 @@ pub(super) fn effective_depth_limit(configured: usize) -> usize {
     if configured == 0 {
         HARD_DEPTH_CEILING
     } else {
-        configured
+        configured.min(HARD_DEPTH_CEILING)
+    }
+}
+
+pub(super) fn nesting_limit_message(configured: usize, subject: &str) -> String {
+    let effective = effective_depth_limit(configured);
+    if configured == 0 || configured > HARD_DEPTH_CEILING {
+        format!("{subject} exceeds stack-safety ceiling of {effective}")
+    } else {
+        format!("{subject} exceeds limit of {effective}")
     }
 }
 
@@ -258,12 +268,7 @@ fn parse_with_inner(
             Err(ChunkParseError::Syntax) => {}
             Err(ChunkParseError::NestingDepth { statement_id, span }) => {
                 let mapped = prepared.span(span.start, span.end);
-                let effective = effective_depth_limit(max_nesting_depth);
-                let message = if max_nesting_depth == 0 {
-                    format!("statement nesting exceeds stack-safety ceiling of {effective}")
-                } else {
-                    format!("statement nesting exceeds limit of {effective}")
-                };
+                let message = nesting_limit_message(max_nesting_depth, "statement nesting");
                 diagnostics.push(
                     Diagnostic::new(DiagnosticSource::Parser, codes::LIMIT_EXCEEDED, message)
                         .with_statement_id(statement_id)
