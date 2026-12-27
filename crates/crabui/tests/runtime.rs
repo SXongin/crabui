@@ -512,6 +512,75 @@ fn snapshot_diagnostics_order_parser_before_runtime_and_are_deterministic() {
     assert_eq!(second.snapshot().diagnostics(), diagnostics);
 }
 
+fn nested_state_source(default_value: &str) -> String {
+    let mut source = format!("$v = \"{default_value}\"\nroot = ");
+    for _ in 0..70 {
+        source.push('[');
+    }
+    source.push('1');
+    for _ in 0..70 {
+        source.push(']');
+    }
+    source.push('\n');
+    source
+}
+
+#[test]
+fn non_fatal_nesting_limit_still_applies_surviving_state_defaults() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    let nested = nested_state_source("default");
+
+    let (mut session, open) = runtime.ready(&nested, crabui::PersistedMessageState::default());
+    assert_eq!(open.diagnostics, session.snapshot().diagnostics());
+    assert!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "expected non-fatal nesting limit diagnostic: {:?}",
+        session.snapshot().diagnostics()
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert_eq!(
+        session.snapshot().state().get("$v"),
+        Some(&crabui::Value::String("default".to_owned()))
+    );
+
+    let replaced = session.replace_source(&nested);
+    assert_eq!(replaced.revision, 1);
+    assert_eq!(
+        session.snapshot().state().get("$v"),
+        Some(&crabui::Value::String("default".to_owned()))
+    );
+
+    let edited = session.apply_edit("$w = \"added\"\n");
+    assert_eq!(edited.revision, 2);
+    assert_eq!(
+        session.snapshot().state().get("$v"),
+        Some(&crabui::Value::String("default".to_owned()))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$w"),
+        Some(&crabui::Value::String("added".to_owned()))
+    );
+
+    let (mut streaming, _) = runtime.streaming();
+    let pushed = streaming.push_source(&nested);
+    assert_eq!(pushed.mode, crabui::RuntimeMode::Streaming);
+    assert_eq!(
+        streaming.snapshot().state().get("$v"),
+        Some(&crabui::Value::String("default".to_owned()))
+    );
+    let finished = streaming.finish_source();
+    assert_eq!(finished.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(
+        streaming.snapshot().state().get("$v"),
+        Some(&crabui::Value::String("default".to_owned()))
+    );
+}
+
 #[test]
 fn persisted_state_is_opaque_cloneable_default_serializable_and_debuggable() {
     fn assert_traits<T>()

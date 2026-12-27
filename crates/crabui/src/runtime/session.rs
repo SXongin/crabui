@@ -79,9 +79,7 @@ impl Session {
     ) -> (Self, RuntimeOutcome) {
         let program = parse_program(&library, &config, source);
         let mut persisted = persisted;
-        if !is_atomic_limit_failure(&program) {
-            persisted.apply_defaults(program.state_defaults());
-        }
+        persisted.apply_defaults(program.state_defaults());
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
         let snapshot = RuntimeSnapshot::new(
             program.evaluated_tree().clone(),
@@ -268,9 +266,7 @@ impl Session {
 
     fn commit(&mut self, program: ProgramSnapshot, mode: RuntimeMode) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
-        if !is_atomic_limit_failure(&program) {
-            self.persisted.apply_defaults(program.state_defaults());
-        }
+        self.persisted.apply_defaults(program.state_defaults());
         self.revision = self.revision.saturating_add(1);
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
         let delta = diagnostic_delta(&previous_diagnostics, &diagnostics);
@@ -299,14 +295,6 @@ fn parse_program(
     source: &str,
 ) -> ProgramSnapshot {
     parse_with_functions_and_limits(source, library, &config.custom_functions, &config.limits)
-}
-
-fn is_atomic_limit_failure(program: &ProgramSnapshot) -> bool {
-    program.evaluated_tree().is_empty()
-        && program
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
 }
 
 fn order_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
