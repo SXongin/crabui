@@ -8,6 +8,7 @@
 //! diagnostics; rejected operations are diagnostic no-ops.
 
 mod config;
+mod forms;
 mod persisted;
 mod profile;
 mod session;
@@ -18,6 +19,7 @@ use crate::library::ValidatedLibrary;
 pub use crate::effects::Command;
 
 pub use config::{ConfigError, RuntimeConfig};
+pub use forms::{FormFieldSpec, FormSpec, ValidationIssue};
 pub use persisted::PersistedMessageState;
 pub use profile::{
     FieldComponentProfile, FormComponentProfile, RuntimeProfile, TriggerActionProfile,

@@ -1,0 +1,864 @@
+//! Public-API tests for runtime forms, field validation, submission, and
+//! validation gating.
+
+#[allow(dead_code)]
+mod common;
+
+use common::{load_library_text, load_validated_library};
+use crabui::{
+    Command, FieldComponentProfile, FormSpec, InstancePath, LibrarySpec, PersistedMessageState,
+    Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, ValidatedLibrary, Value,
+};
+
+fn reference_runtime() -> Runtime {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    Runtime::new(load_validated_library(), config).expect("valid runtime")
+}
+
+fn target(path: &str) -> InstancePath {
+    path.parse().expect("valid instance path")
+}
+
+fn string(value: &str) -> Value {
+    Value::String(value.to_owned())
+}
+
+fn form<'a>(forms: &'a [FormSpec], name: &str) -> &'a FormSpec {
+    forms
+        .iter()
+        .find(|form| form.name() == name)
+        .unwrap_or_else(|| panic!("missing form {name:?}"))
+}
+
+fn field_path_in(form: &FormSpec, name: &str) -> InstancePath {
+    form.fields()
+        .iter()
+        .find(|field| field.name() == name)
+        .unwrap_or_else(|| panic!("missing field {name:?} in form {:?}", form.name()))
+        .instance_path()
+        .clone()
+}
+
+#[test]
+fn form_scopes_nest_and_expose_descriptors_for_inline_and_each_instances() {
+    let runtime = reference_runtime();
+    let source = r#"$email = ""
+$inner = ""
+$page = ""
+$items = ["a", "b"]
+root = Stack([contact, pageField, list])
+contact = Form("contact", [emailField, inner])
+emailField = Input("email", "Email", $email)
+inner = Form("inner", [innerField])
+innerField = Input("inner", "Inner", $inner)
+pageField = Input("email", "Page", $page)
+list = Stack(@Each($items, "item", Form(item, [Input("note", "Note", item)])))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let forms = session.snapshot().forms().to_vec();
+    assert_eq!(forms.len(), 4, "{forms:?}");
+    let contact = form(&forms, "contact");
+    let inner = form(&forms, "inner");
+    let each_a = form(&forms, "a");
+    let each_b = form(&forms, "b");
+    assert_eq!(contact.instance_path().as_str(), "root.children[0]");
+    assert_eq!(
+        inner.instance_path().as_str(),
+        "root.children[0].children[1]"
+    );
+    assert_ne!(each_a.instance_path(), each_b.instance_path());
+
+    assert_eq!(
+        contact
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .collect::<Vec<_>>(),
+        ["email"]
+    );
+    assert_eq!(
+        inner
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .collect::<Vec<_>>(),
+        ["inner"]
+    );
+    assert_eq!(each_a.fields()[0].name(), "note");
+    assert_eq!(each_b.fields()[0].name(), "note");
+
+    let email = &contact.fields()[0];
+    assert_eq!(email.target_variable(), Some("$email"));
+    assert!(email.binding());
+    assert_eq!(email.component_type(), "input");
+    let inner_field = &inner.fields()[0];
+    assert_eq!(inner_field.target_variable(), Some("$inner"));
+    assert!(inner_field.binding());
+    let note = &each_a.fields()[0];
+    assert_eq!(note.target_variable(), None);
+    assert!(!note.binding());
+    assert_eq!(note.component_type(), "input");
+
+    assert_eq!(contact.action_prop(), None);
+    assert!(!contact.has_action());
+
+    let fields_at_open = session.snapshot().field_values().to_vec();
+    assert_eq!(fields_at_open.len(), 5);
+
+    let contact_email = field_path_in(contact, "email");
+    let changed = session.dispatch(Command::FieldChange {
+        target: contact_email.clone(),
+        value: string("a@b.co"),
+    });
+    assert_eq!(changed.revision, 1);
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+
+    let page_field = session
+        .snapshot()
+        .field_values()
+        .iter()
+        .find(|field| field.instance_path().as_str() == "root.children[1]")
+        .expect("page field")
+        .instance_path()
+        .clone();
+    let page_changed = session.dispatch(Command::FieldChange {
+        target: page_field,
+        value: string("page@x.co"),
+    });
+    assert_eq!(page_changed.revision, 2);
+    assert_eq!(
+        session.snapshot().state().get("$page"),
+        Some(&string("page@x.co"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+
+    let each_a_note = field_path_in(each_a, "note");
+    let each_b_note = field_path_in(each_b, "note");
+    assert_ne!(each_a_note, each_b_note);
+    let changed_a = session.dispatch(Command::FieldChange {
+        target: each_a_note.clone(),
+        value: string("only a"),
+    });
+    assert_eq!(changed_a.revision, 3);
+    let snapshot = session.snapshot();
+    let value_at = |path: &InstancePath| {
+        snapshot
+            .field_values()
+            .iter()
+            .find(|field| field.instance_path() == path)
+            .and_then(|field| {
+                field
+                    .instance_path()
+                    .as_str()
+                    .contains("children[2]")
+                    .then_some(field.value())
+            })
+            .cloned()
+    };
+    assert_eq!(value_at(&each_a_note), Some(string("only a")));
+    assert_eq!(value_at(&each_b_note), Some(string("b")));
+
+    let submitted_b = session.dispatch(Command::SubmitForm {
+        form: each_b.instance_path().clone(),
+        patch: object(vec![
+            ("note", string("submitted b")),
+            ("extra", string("ignored")),
+        ]),
+    });
+    assert_eq!(submitted_b.revision, 4);
+    assert!(
+        submitted_b.diagnostics.is_empty(),
+        "{:?}",
+        submitted_b.diagnostics
+    );
+    let snapshot = session.snapshot();
+    let value_at = |path: &InstancePath| {
+        snapshot
+            .field_values()
+            .iter()
+            .find(|field| field.instance_path() == path)
+            .map(|field| field.value().clone())
+    };
+    assert_eq!(value_at(&each_a_note), Some(string("only a")));
+    assert_eq!(value_at(&each_b_note), Some(string("submitted b")));
+
+    // Reordering the fields inside the same form changes their component
+    // instance paths but keeps the (form instance path, field name) slot.
+    let edited = session.apply_edit("contact = Form(\"contact\", [inner, emailField])\n");
+    assert_eq!(edited.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+    let contact = form(session.snapshot().forms(), "contact");
+    let moved_email = field_path_in(contact, "email");
+    assert_ne!(moved_email, contact_email);
+    let moved_value = session
+        .snapshot()
+        .field_values()
+        .iter()
+        .find(|field| field.instance_path() == &moved_email)
+        .expect("moved email field")
+        .value()
+        .clone();
+    assert_eq!(moved_value, string("a@b.co"));
+
+    // Persisted state restores form field values across a fresh Ready reopen.
+    let persisted = session.persisted_state();
+    let json = serde_json::to_string(&persisted).expect("serialize persisted state");
+    let restored: PersistedMessageState =
+        serde_json::from_str(&json).expect("deserialize persisted state");
+    let (reopened, outcome) = runtime.ready(source, restored);
+    assert_eq!(outcome.revision, 0);
+    let reopened_contact = form(reopened.snapshot().forms(), "contact");
+    let reopened_email = field_path_in(reopened_contact, "email");
+    let reopened_value = reopened
+        .snapshot()
+        .field_values()
+        .iter()
+        .find(|field| field.instance_path() == &reopened_email)
+        .expect("reopened email")
+        .value()
+        .clone();
+    assert_eq!(reopened_value, string("a@b.co"));
+}
+
+#[test]
+fn field_validation_reports_first_failing_rule_and_ignores_malformed_rules() {
+    let runtime = reference_runtime();
+    let source = r#"root = Stack([Form("signup", [email, score, code, loose]), pageBad])
+email = Input("email", "Email", "nope", {required: true, email: true, maxLength: 2})
+score = Input("score", "Score", "4", {min: 5, max: 10})
+code = Input("code", "Code", "AB123", {minLength: 10, pattern: "^[A-Z]+$"})
+loose = Input("loose", "Loose", "anything", {required: "yes", maxLength: -1, pattern: 42, mystery: true})
+pageBad = Input("pageBad", "Page", "", {required: true})
+"#;
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let issues = session.snapshot().field_issues();
+    let summary = issues
+        .iter()
+        .map(|issue| (issue.field(), issue.rule().name()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        summary,
+        [
+            ("email", "email"),
+            ("score", "min"),
+            ("code", "minLength"),
+            ("pageBad", "required"),
+        ]
+    );
+    for issue in issues {
+        assert!(!issue.message().is_empty());
+        assert_eq!(issue.rule_name(), issue.rule().name());
+    }
+    assert_eq!(session.snapshot().validation_issues(), issues);
+
+    let mut restricted = RuntimeConfig::default();
+    restricted.profile = RuntimeProfile::reference();
+    restricted.limits = crabui::Limits::default().with_max_regex_pattern_bytes(4);
+    let restricted_runtime =
+        Runtime::new(load_validated_library(), restricted).expect("valid runtime");
+    let (restricted_session, _) = restricted_runtime.ready(
+        "root = Form(\"f\", [code])\ncode = Input(\"code\", \"Code\", \"AB\", {pattern: \"^[A-Z]+$\"})\n",
+        PersistedMessageState::default(),
+    );
+    let issues = restricted_session.snapshot().field_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].field(), "code");
+    assert_eq!(issues[0].rule().name(), "pattern");
+}
+
+fn button_path_by_label(session: &crabui::Session, label: &str) -> InstancePath {
+    fn walk(node: &crabui::Node, label: &str) -> Option<InstancePath> {
+        match node {
+            crabui::Node::Component(component) => {
+                if component.component() == "Button"
+                    && matches!(component.prop("label"), Some(crabui::Node::Value(Value::String(text))) if text == label)
+                {
+                    return Some(component.path().clone());
+                }
+                for prop in component.props() {
+                    if let Some(found) = walk(prop.value(), label) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            crabui::Node::Array(items) => items.iter().find_map(|item| walk(item, label)),
+            crabui::Node::Object(entries) => {
+                entries.iter().find_map(|(_, value)| walk(value, label))
+            }
+            crabui::Node::Action(action) => action
+                .calls()
+                .iter()
+                .find_map(|call| call.args().iter().find_map(|arg| walk(arg, label))),
+            _ => None,
+        }
+    }
+    let root = session
+        .snapshot()
+        .evaluated_tree()
+        .root()
+        .expect("root component");
+    walk(root, label).unwrap_or_else(|| panic!("missing button {label:?}"))
+}
+
+#[test]
+fn form_scoped_events_carry_nearest_form_name_and_fields_only() {
+    let runtime = reference_runtime();
+    let source = r#"$note = "old"
+$status = ""
+$inner = ""
+root = Stack([pageField, ticket, pageSend])
+pageField = Input("note", "Note", $note)
+ticket = Form("ticket", [statusField, nested, ticketSend])
+statusField = Input("status", "Status", $status)
+nested = Form("inner", [innerField, innerSend])
+innerField = Input("inner", "Inner", $inner)
+innerSend = Button("Inner", @ToAssistant("Inner"))
+ticketSend = Button("Close", Action([@Set($note, "new"), @ToAssistant("Ticket closed")]))
+pageSend = Button("Page", @ToAssistant("Page"))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let ticket = form(session.snapshot().forms(), "ticket").clone();
+    let nested = form(session.snapshot().forms(), "inner").clone();
+    let page_field = target("root.children[0]");
+
+    for (field, value) in [
+        (page_field, "rush"),
+        (field_path_in(&ticket, "status"), "closed"),
+        (field_path_in(&nested, "inner"), "deep"),
+    ] {
+        let outcome = session.dispatch(Command::FieldChange {
+            target: field,
+            value: string(value),
+        });
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    }
+
+    let inner_send = button_path_by_label(&session, "Inner");
+    let inner_outcome = session.dispatch(Command::TriggerAction {
+        component: inner_send,
+    });
+    assert_eq!(inner_outcome.events.len(), 1);
+    let inner_event = &inner_outcome.events[0];
+    assert_eq!(inner_event.form_name(), Some("inner"));
+    assert_eq!(
+        inner_event.form_state().keys().collect::<Vec<_>>(),
+        ["inner"]
+    );
+    let inner_entry = match inner_event.form_state().get("inner") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected field entry, got {other:?}"),
+    };
+    assert_eq!(inner_entry.get("value"), Some(&string("deep")));
+    assert_eq!(inner_entry.get("componentType"), Some(&string("input")));
+
+    let close = button_path_by_label(&session, "Close");
+    let ticket_outcome = session.dispatch(Command::TriggerAction { component: close });
+    assert_eq!(ticket_outcome.events.len(), 1);
+    let ticket_event = &ticket_outcome.events[0];
+    assert_eq!(
+        ticket_event.kind(),
+        &crabui::HostEventKind::ContinueConversation {
+            message: "Ticket closed".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(ticket_event.form_name(), Some("ticket"));
+    assert_eq!(
+        ticket_event.form_state().keys().collect::<Vec<_>>(),
+        ["status"],
+        "form-scoped events carry only the nearest form's fields"
+    );
+    let status_entry = match ticket_event.form_state().get("status") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected field entry, got {other:?}"),
+    };
+    assert_eq!(status_entry.get("value"), Some(&string("closed")));
+    assert_eq!(status_entry.get("componentType"), Some(&string("input")));
+    assert_eq!(
+        session.snapshot().state().get("$note"),
+        Some(&string("new"))
+    );
+
+    let page_send = button_path_by_label(&session, "Page");
+    let page_outcome = session.dispatch(Command::TriggerAction {
+        component: page_send,
+    });
+    assert_eq!(page_outcome.events.len(), 1);
+    let page_event = &page_outcome.events[0];
+    assert_eq!(page_event.form_name(), None);
+    assert_eq!(page_event.form_state().get("$note"), Some(&string("new")));
+    assert_eq!(
+        page_event.form_state().get("$status"),
+        Some(&string("closed"))
+    );
+    assert_eq!(
+        page_event.form_state().keys().collect::<Vec<_>>(),
+        ["$note", "$status", "$inner", "note"],
+        "page-level events keep page state plus page-level fields only"
+    );
+    let note_entry = match page_event.form_state().get("note") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected page field entry, got {other:?}"),
+    };
+    assert_eq!(note_entry.get("value"), Some(&string("new")));
+    assert_eq!(note_entry.get("componentType"), Some(&string("input")));
+}
+
+fn form_action_runtime_with_descriptor() -> Runtime {
+    let profile = RuntimeProfile::new()
+        .with_form_component_action("Form", "name", "action")
+        .with_field(
+            FieldComponentProfile::new("Input", "name", "value", "input").with_rules_prop("rules"),
+        )
+        .with_trigger_action("Button", "action");
+    form_action_runtime(profile)
+}
+
+fn object(entries: Vec<(&str, Value)>) -> crabui::Object {
+    let mut object = crabui::Object::with_capacity(entries.len());
+    for (key, value) in entries {
+        object.insert(key, value);
+    }
+    object
+}
+
+#[test]
+fn submit_form_stores_patch_runs_descriptor_action_only_when_valid_and_persists() {
+    let runtime = form_action_runtime_with_descriptor();
+    let source = r#"$email = ""
+$tier = ""
+$submitted = false
+root = Stack([signup])
+signup = Form("signup", [emailField, tierField], Action([@Set($submitted, true), @ToAssistant("Submitted")]))
+emailField = Input("email", "Email", $email, {required: true, email: true})
+tierField = Input("tier", "Tier", $tier)
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let descriptor = form(session.snapshot().forms(), "signup").clone();
+    assert_eq!(descriptor.action_prop(), Some("action"));
+    assert!(descriptor.has_action());
+    let form_path = descriptor.instance_path().clone();
+    assert_eq!(form_path.as_str(), "root.children[0]");
+
+    let invalid = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![
+            ("email", string("bad")),
+            ("tier", string("gold")),
+            ("unknown", string("ignored")),
+        ]),
+    });
+    assert_eq!(invalid.mode, RuntimeMode::Ready);
+    assert_eq!(invalid.revision, 1);
+    assert!(invalid.effects.is_empty());
+    assert!(invalid.events.is_empty());
+    assert_eq!(invalid.diagnostics.len(), 1, "{:?}", invalid.diagnostics);
+    let diagnostic = &invalid.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "validation-failed");
+    assert_eq!(diagnostic.path(), Some(form_path.as_str()));
+    assert!(
+        diagnostic
+            .hint()
+            .is_some_and(|hint| hint.contains("email") && !hint.contains("tier")),
+        "{:?}",
+        diagnostic.hint()
+    );
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("bad"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$tier"),
+        Some(&string("gold"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$submitted"),
+        Some(&Value::Bool(false))
+    );
+    let issues = session.snapshot().field_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].field(), "email");
+    assert_eq!(issues[0].rule().name(), "email");
+
+    let valid = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![("email", string("a@b.co"))]),
+    });
+    assert_eq!(valid.revision, 2);
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    assert_eq!(valid.effects.len(), 0);
+    assert_eq!(valid.events.len(), 1);
+    let event = &valid.events[0];
+    assert_eq!(
+        event.kind(),
+        &crabui::HostEventKind::ContinueConversation {
+            message: "Submitted".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(event.form_name(), Some("signup"));
+    assert_eq!(
+        event.form_state().keys().collect::<Vec<_>>(),
+        ["email", "tier"]
+    );
+    assert_eq!(
+        session.snapshot().state().get("$submitted"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$tier"),
+        Some(&string("gold"))
+    );
+    assert!(session.snapshot().field_issues().is_empty());
+
+    let replaced = session.replace_source(
+        r#"$email = "other"
+$tier = "other"
+$submitted = false
+root = Stack([signup])
+signup = Form("signup", [emailField, tierField], Action([@Set($submitted, true), @ToAssistant("Submitted")]))
+emailField = Input("email", "Email", $email, {required: true, email: true})
+tierField = Input("tier", "Tier", $tier)
+"#,
+    );
+    assert_eq!(replaced.mode, RuntimeMode::Ready);
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$tier"),
+        Some(&string("gold"))
+    );
+    let persisted = session.persisted_state();
+    let restored: PersistedMessageState =
+        serde_json::from_str(&serde_json::to_string(&persisted).expect("serialize"))
+            .expect("deserialize");
+    let (reopened, _) = runtime.ready(source, restored);
+    let reopened_fields = reopened.snapshot().field_values();
+    assert!(
+        reopened_fields
+            .iter()
+            .any(|field| field.name() == "email" && field.value() == &string("a@b.co"))
+    );
+    assert!(
+        reopened_fields
+            .iter()
+            .any(|field| field.name() == "tier" && field.value() == &string("gold"))
+    );
+}
+
+#[test]
+fn valid_form_without_descriptor_action_stores_and_validates_without_error() {
+    let runtime = form_action_runtime_with_descriptor();
+    let source = r#"$email = ""
+root = Form("plain", [emailField])
+emailField = Input("email", "Email", $email, {required: true})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let descriptor = form(session.snapshot().forms(), "plain").clone();
+    assert_eq!(descriptor.action_prop(), Some("action"));
+    assert!(!descriptor.has_action());
+    let form_path = descriptor.instance_path().clone();
+
+    let submitted = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![
+            ("email", string("ok@example.com")),
+            ("missing", string("x")),
+        ]),
+    });
+    assert_eq!(submitted.revision, 1);
+    assert!(
+        submitted.diagnostics.is_empty(),
+        "{:?}",
+        submitted.diagnostics
+    );
+    assert!(submitted.events.is_empty());
+    assert!(submitted.effects.is_empty());
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("ok@example.com"))
+    );
+    assert!(session.snapshot().field_issues().is_empty());
+
+    let reference = reference_runtime();
+    let (mut reference_session, _) = reference.ready(source, PersistedMessageState::default());
+    let reference_form = form(reference_session.snapshot().forms(), "plain").clone();
+    assert_eq!(reference_form.action_prop(), None);
+    assert!(!reference_form.has_action());
+    let outcome = reference_session.dispatch(Command::SubmitForm {
+        form: reference_form.instance_path().clone(),
+        patch: object(vec![("email", string("also@example.com"))]),
+    });
+    assert_eq!(outcome.revision, 1);
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert!(outcome.events.is_empty());
+    assert_eq!(
+        reference_session.snapshot().state().get("$email"),
+        Some(&string("also@example.com"))
+    );
+}
+
+#[test]
+fn invalid_form_blocks_trigger_action_without_steps_while_page_actions_still_run() {
+    let runtime = reference_runtime();
+    let source = r#"$email = ""
+$runs = 0
+$page = ""
+root = Stack([pageInput, ticket, pageButton])
+pageInput = Input("pageEmail", "Page", $page, {required: true})
+ticket = Form("ticket", [emailField, send])
+emailField = Input("email", "Email", $email, {required: true})
+send = Button("Send", Action([@Set($runs, 1), @ToAssistant("Sent")]))
+pageButton = Button("Page", Action([@Set($runs, 2), @ToAssistant("Page")]))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let ticket = form(session.snapshot().forms(), "ticket").clone();
+    assert_eq!(session.snapshot().field_issues().len(), 2);
+
+    let page = session.dispatch(Command::TriggerAction {
+        component: button_path_by_label(&session, "Page"),
+    });
+    assert_eq!(page.revision, 1);
+    assert!(page.diagnostics.is_empty(), "{:?}", page.diagnostics);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].form_name(), None);
+    assert_eq!(session.snapshot().state().get("$runs"), Some(&number(2.0)));
+
+    let send = button_path_by_label(&session, "Send");
+    let blocked = session.dispatch(Command::TriggerAction {
+        component: send.clone(),
+    });
+    assert_eq!(blocked.mode, RuntimeMode::Ready);
+    assert_eq!(blocked.revision, 1, "invalid action is a diagnostic no-op");
+    assert!(blocked.effects.is_empty());
+    assert!(blocked.events.is_empty());
+    assert_eq!(blocked.diagnostics.len(), 1, "{:?}", blocked.diagnostics);
+    let diagnostic = &blocked.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "validation-failed");
+    assert_eq!(diagnostic.path(), Some(ticket.instance_path().as_str()));
+    assert!(
+        diagnostic
+            .hint()
+            .is_some_and(|hint| hint.contains("email") && !hint.contains("pageEmail")),
+        "{:?}",
+        diagnostic.hint()
+    );
+    assert_eq!(session.snapshot().state().get("$runs"), Some(&number(2.0)));
+    assert_eq!(session.snapshot().field_issues().len(), 2);
+
+    let email_path = field_path_in(&ticket, "email");
+    let changed = session.dispatch(Command::FieldChange {
+        target: email_path,
+        value: string("a@b.co"),
+    });
+    assert_eq!(changed.revision, 2);
+    let issues = session.snapshot().field_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].field(), "pageEmail");
+
+    let sent = session.dispatch(Command::TriggerAction { component: send });
+    assert_eq!(sent.revision, 3);
+    assert!(sent.diagnostics.is_empty(), "{:?}", sent.diagnostics);
+    assert_eq!(sent.events.len(), 1);
+    assert_eq!(sent.events[0].form_name(), Some("ticket"));
+    assert_eq!(session.snapshot().state().get("$runs"), Some(&number(1.0)));
+}
+
+#[test]
+fn unknown_and_malformed_form_submits_are_diagnostic_noops() {
+    let runtime = reference_runtime();
+    let source = "root = Stack([ticket, other])\nticket = Form(\"ticket\", [email])\nemail = Input(\"email\", \"Email\")\nother = Text(\"x\")\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let before = session.snapshot().clone();
+
+    for form_path in [
+        target("missing.form"),
+        target("root"),
+        target("root.children[1]"),
+    ] {
+        let outcome = session.dispatch(Command::SubmitForm {
+            form: form_path.clone(),
+            patch: object(vec![("email", string("x"))]),
+        });
+        assert_eq!(outcome.mode, RuntimeMode::Ready);
+        assert_eq!(outcome.revision, 0, "{form_path}");
+        assert!(outcome.effects.is_empty(), "{form_path}");
+        assert!(outcome.events.is_empty(), "{form_path}");
+        assert_eq!(outcome.diagnostics.len(), 1, "{form_path}");
+        assert_eq!(
+            outcome.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+        assert_eq!(outcome.diagnostics[0].path(), Some(form_path.as_str()));
+        assert_eq!(session.snapshot(), &before);
+    }
+}
+
+fn number(value: f64) -> Value {
+    Value::Number(crabui::Number::new(value).expect("finite"))
+}
+
+#[test]
+fn nested_forms_gate_and_submit_their_nearest_fields_only() {
+    let runtime = reference_runtime();
+    let source = r#"$outer = ""
+$inner = ""
+$runs = 0
+root = Stack([outerForm])
+outerForm = Form("outer", [outerField, innerForm, outerSend])
+outerField = Input("outer", "Outer", $outer, {required: true})
+innerForm = Form("inner", [innerField, innerSend])
+innerField = Input("inner", "Inner", $inner, {required: true})
+outerSend = Button("Outer Send", Action([@Set($runs, 1), @ToAssistant("Outer")]))
+innerSend = Button("Inner Send", Action([@Set($runs, 2), @ToAssistant("Inner")]))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let outer = form(session.snapshot().forms(), "outer").clone();
+    let inner = form(session.snapshot().forms(), "inner").clone();
+    let outer_send = button_path_by_label(&session, "Outer Send");
+    let inner_send = button_path_by_label(&session, "Inner Send");
+
+    let blocked_outer = session.dispatch(Command::TriggerAction {
+        component: outer_send.clone(),
+    });
+    assert_eq!(blocked_outer.revision, 0);
+    assert!(blocked_outer.events.is_empty());
+    assert_eq!(blocked_outer.diagnostics.len(), 1);
+    assert_eq!(blocked_outer.diagnostics[0].code(), "validation-failed");
+    assert_eq!(
+        blocked_outer.diagnostics[0].path(),
+        Some(outer.instance_path().as_str())
+    );
+    assert!(
+        blocked_outer.diagnostics[0]
+            .hint()
+            .is_some_and(|hint| hint.contains("outer") && !hint.contains("inner"))
+    );
+
+    let outer_patched = session.dispatch(Command::SubmitForm {
+        form: outer.instance_path().clone(),
+        patch: object(vec![("outer", string("ok"))]),
+    });
+    assert_eq!(outer_patched.revision, 1);
+    assert!(
+        outer_patched.diagnostics.is_empty(),
+        "{:?}",
+        outer_patched.diagnostics
+    );
+    assert!(outer_patched.events.is_empty());
+    let issues = session.snapshot().field_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].field(), "inner");
+
+    let outer_ran = session.dispatch(Command::TriggerAction {
+        component: outer_send,
+    });
+    assert_eq!(outer_ran.revision, 2);
+    assert!(
+        outer_ran.diagnostics.is_empty(),
+        "{:?}",
+        outer_ran.diagnostics
+    );
+    assert_eq!(outer_ran.events.len(), 1);
+    assert_eq!(outer_ran.events[0].form_name(), Some("outer"));
+    assert_eq!(
+        outer_ran.events[0].form_state().keys().collect::<Vec<_>>(),
+        ["outer"]
+    );
+
+    let blocked_inner = session.dispatch(Command::TriggerAction {
+        component: inner_send.clone(),
+    });
+    assert_eq!(blocked_inner.revision, 2);
+    assert!(blocked_inner.events.is_empty());
+    assert_eq!(blocked_inner.diagnostics.len(), 1);
+    assert_eq!(blocked_inner.diagnostics[0].code(), "validation-failed");
+    assert_eq!(
+        blocked_inner.diagnostics[0].path(),
+        Some(inner.instance_path().as_str())
+    );
+    assert!(
+        blocked_inner.diagnostics[0]
+            .hint()
+            .is_some_and(|hint| hint.contains("inner") && !hint.contains("outer"))
+    );
+
+    let inner_patched = session.dispatch(Command::SubmitForm {
+        form: inner.instance_path().clone(),
+        patch: object(vec![("inner", string("ready"))]),
+    });
+    assert_eq!(inner_patched.revision, 3);
+    assert!(
+        inner_patched.diagnostics.is_empty(),
+        "{:?}",
+        inner_patched.diagnostics
+    );
+    assert!(session.snapshot().field_issues().is_empty());
+
+    let inner_ran = session.dispatch(Command::TriggerAction {
+        component: inner_send,
+    });
+    assert_eq!(inner_ran.revision, 4);
+    assert!(
+        inner_ran.diagnostics.is_empty(),
+        "{:?}",
+        inner_ran.diagnostics
+    );
+    assert_eq!(inner_ran.events.len(), 1);
+    assert_eq!(inner_ran.events[0].form_name(), Some("inner"));
+    assert_eq!(
+        inner_ran.events[0].form_state().keys().collect::<Vec<_>>(),
+        ["inner"]
+    );
+    assert_eq!(session.snapshot().state().get("$runs"), Some(&number(2.0)));
+}
+
+fn library_with_form_action() -> ValidatedLibrary {
+    let text = load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value["schema"]["$defs"]["Form"]["properties"]["action"] =
+        serde_json::json!({ "$ref": "#/$defs/ActionExpression" });
+    value["components"]["Form"]["signature"] =
+        serde_json::json!("Form(name: string, children: any[], action?: ActionExpression)");
+    LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+fn form_action_runtime(profile: RuntimeProfile) -> Runtime {
+    let mut config = RuntimeConfig::default();
+    config.profile = profile;
+    Runtime::new(library_with_form_action(), config).expect("valid runtime")
+}
