@@ -1,5 +1,18 @@
 # Public API shape: module-first core, session runtime, channel-owned surface
 
+> **Amendment (2026-12-27) — Spec 2 interim public surface:** Spec 2 (#22)
+> landed these public additions ahead of the runtime:
+> `parse_with_functions`/`parse_with_functions_and_limits`;
+> `parser::{CustomFunction, CustomFunctions, CustomFunctionError}`;
+> `StreamParser`/`StreamSnapshot`; `merge_statements`/`MergeResult`;
+> `serialize::serialize`/`serialize_tree` over `ProgramSnapshot`/
+> `EvaluatedTree` and `ValidatedLibrary`; and the `validation` module
+> (`validate_value`, `ValidationRule`, `ValidationResult`). `ProgramSnapshot`
+> also exposes the Spec 2 analysis/evaluation accessors (`entry`, `unresolved`,
+> `orphans`, `is_incomplete`, `evaluated_tree`, `state_defaults`). The future
+> `RuntimeSnapshot`-facing `serialize(&RuntimeSnapshot, &ValidatedLibrary)`
+> convenience will delegate to the Spec 2 serializer rather than replacing it.
+
 CrabUI's `crabui` crate is a module-first public API (`library`, `parser`,
 `message`, `prompt`, `value`, `runtime`, `effects`, `serialize`, `diagnostics`,
 `limits`) with curated root re-exports of the primary host vocabulary and entry
