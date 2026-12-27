@@ -595,7 +595,22 @@ impl Session {
                     .with_path(target.as_str()),
                 );
             };
-            let Some(name) = field_name(component, descriptor) else {
+            let binding = if descriptor.bindable() {
+                match component.prop(descriptor.value_prop()) {
+                    Some(Node::Binding(binding)) => Some(binding.name().to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let name = if descriptor.name_from_binding() {
+                binding
+                    .as_deref()
+                    .map(|target| target.strip_prefix('$').unwrap_or(target).to_owned())
+            } else {
+                field_name(component, descriptor).map(str::to_owned)
+            };
+            let Some(name) = name else {
                 return self.noop(
                     Diagnostic::new(
                         DiagnosticSource::Runtime,
@@ -605,15 +620,7 @@ impl Session {
                     .with_path(target.as_str()),
                 );
             };
-            let binding = if descriptor.bindable() {
-                match component.prop(descriptor.value_prop()) {
-                    Some(Node::Binding(binding)) => Some(binding.name().to_owned()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (name.to_owned(), binding)
+            (name, binding)
         };
         let (name, binding) = resolved;
         let mut persisted = self.persisted.clone();
