@@ -4,7 +4,8 @@
 mod common;
 
 use common::load_validated_library;
-use crabui::parser::{ComponentInstance, Node};
+use crabui::parser::{ComponentInstance, EvaluatedTree, Node};
+use crabui::value::{Object, Value};
 use crabui::{parse, serialize, serialize_tree};
 
 fn as_component(node: &Node) -> &ComponentInstance {
@@ -690,4 +691,64 @@ fn prop_names_colliding_with_path_syntax_keep_distinct_paths_origins_and_roundtr
         as_component(reparsed_root.prop("items[0]").expect("items[0] prop")).path(),
         bracket_child.path()
     );
+}
+
+fn nested_value_arrays(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+fn nested_value_objects(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        let mut object = Object::new();
+        object.insert("a", value);
+        value = Value::Object(object);
+    }
+    value
+}
+
+fn drop_value_iteratively(value: Value) {
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(object) => {
+                for (_, child) in object {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn serialize_tree_handles_deeply_nested_state_values_iteratively() {
+    let library = load_validated_library();
+    let depth = 10_000;
+    let mut state = Object::new();
+    state.insert("$deepArray", nested_value_arrays(depth));
+    state.insert("$deepObject", nested_value_objects(depth));
+
+    let serialized = serialize_tree(&EvaluatedTree::default(), &state, &library);
+    let expected = format!(
+        "$deepArray = {}null{}\n$deepObject = {}null{}\n",
+        "[".repeat(depth),
+        "]".repeat(depth),
+        "{a: ".repeat(depth),
+        "}".repeat(depth)
+    );
+    assert_eq!(serialized, expected);
+    assert_eq!(
+        serialized,
+        serialize_tree(&EvaluatedTree::default(), &state, &library)
+    );
+
+    for (_, value) in state {
+        drop_value_iteratively(value);
+    }
 }

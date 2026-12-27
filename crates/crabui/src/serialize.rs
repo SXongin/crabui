@@ -438,31 +438,54 @@ fn is_null_node(node: &Node) -> bool {
     matches!(node, Node::Value(Value::Null))
 }
 
+enum SerializeValueTask<'a> {
+    Value(&'a Value),
+    Literal(&'static str),
+    ObjectKey(&'a str),
+}
+
 fn serialize_value(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(number) => format_number(number.as_f64()),
-        Value::String(text) => quote_string(text),
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(serialize_value)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Object(object) => format!(
-            "{{{}}}",
-            object
-                .iter()
-                .map(|(key, value)| {
-                    format!("{}: {}", serialize_object_key(key), serialize_value(value))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    let mut output = String::new();
+    let mut tasks = vec![SerializeValueTask::Value(value)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            SerializeValueTask::Value(Value::Null) => output.push_str("null"),
+            SerializeValueTask::Value(Value::Bool(value)) => {
+                output.push_str(if *value { "true" } else { "false" });
+            }
+            SerializeValueTask::Value(Value::Number(number)) => {
+                output.push_str(&format_number(number.as_f64()));
+            }
+            SerializeValueTask::Value(Value::String(text)) => {
+                output.push_str(&quote_string(text));
+            }
+            SerializeValueTask::Value(Value::Array(items)) => {
+                output.push('[');
+                tasks.push(SerializeValueTask::Literal("]"));
+                for (index, item) in items.iter().enumerate().rev() {
+                    tasks.push(SerializeValueTask::Value(item));
+                    if index > 0 {
+                        tasks.push(SerializeValueTask::Literal(", "));
+                    }
+                }
+            }
+            SerializeValueTask::Value(Value::Object(object)) => {
+                output.push('{');
+                tasks.push(SerializeValueTask::Literal("}"));
+                for (index, (key, value)) in object.iter().enumerate().rev() {
+                    tasks.push(SerializeValueTask::Value(value));
+                    tasks.push(SerializeValueTask::Literal(": "));
+                    tasks.push(SerializeValueTask::ObjectKey(key));
+                    if index > 0 {
+                        tasks.push(SerializeValueTask::Literal(", "));
+                    }
+                }
+            }
+            SerializeValueTask::Literal(text) => output.push_str(text),
+            SerializeValueTask::ObjectKey(key) => output.push_str(&serialize_object_key(key)),
+        }
     }
+    output
 }
 
 fn serialize_object_key(key: &str) -> String {
