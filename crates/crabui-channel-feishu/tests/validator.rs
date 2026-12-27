@@ -38,6 +38,26 @@ fn base_card() -> Value {
     })
 }
 
+fn body_card(element: Value) -> Value {
+    json!({
+        "schema": "2.0",
+        "config": {"update_multi": true},
+        "body": {"elements": [element]}
+    })
+}
+
+fn body_card_many(elements: Vec<Value>) -> Value {
+    json!({
+        "schema": "2.0",
+        "config": {"update_multi": true},
+        "body": {"elements": elements}
+    })
+}
+
+fn plain_text(content: &str) -> Value {
+    json!({"tag": "plain_text", "content": content})
+}
+
 #[test]
 fn crate_root_exposes_structural_validation_types_without_collision() {
     let _: Option<crabui_channel_feishu::ValidationIssue> = None;
@@ -246,4 +266,317 @@ fn validation_errors_display_error_and_order_are_deterministic() {
         display.contains("$.header.template: [header.template] header.template must be a string")
     );
     let _: &dyn std::error::Error = &first;
+}
+
+#[test]
+fn body_elements_must_be_objects_with_whitelisted_tags() {
+    assert_single_issue(
+        body_card(json!("not an element")),
+        "$.body.elements[0]",
+        "element",
+        "element must be a JSON object",
+    );
+
+    assert_single_issue(
+        body_card(json!({"content": "x"})),
+        "$.body.elements[0].tag",
+        "tag",
+        "element tag must be a string",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": 3})),
+        "$.body.elements[0].tag",
+        "tag",
+        "element tag must be a string",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "iframe"})),
+        "$.body.elements[0].tag",
+        "tag",
+        "unknown element tag \"iframe\"",
+    );
+}
+
+#[test]
+fn plain_text_is_only_allowed_inside_text_objects() {
+    assert_single_issue(
+        body_card(json!({"tag": "plain_text", "content": "x"})),
+        "$.body.elements[0]",
+        "plain_text",
+        "plain_text is only allowed in text objects",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "markdown",
+            "content": "x",
+            "extra": {"tag": "plain_text", "content": "hidden"}
+        })),
+        "$.body.elements[0].extra",
+        "plain_text",
+        "plain_text is only allowed in text objects",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "x"}
+        })),
+        "$.body.elements[0].text",
+        "plain_text",
+        "div.text must be a plain_text text object",
+    );
+
+    let valid = body_card(json!({"tag": "div", "text": plain_text("muted")}));
+    assert!(validate_feishu(&card(valid)).is_ok());
+}
+
+#[test]
+fn markdown_content_must_be_a_string() {
+    assert_single_issue(
+        body_card(json!({"tag": "markdown", "content": 4})),
+        "$.body.elements[0].content",
+        "markdown",
+        "markdown.content must be a string",
+    );
+    let valid = body_card(json!({"tag": "hr"}));
+    assert!(validate_feishu(&card(valid)).is_ok());
+}
+
+#[test]
+fn column_sets_and_columns_validate_shape_and_recurse() {
+    assert_single_issue(
+        body_card(json!({"tag": "column_set"})),
+        "$.body.elements[0].columns",
+        "column_set",
+        "column_set.columns must be a non-empty array",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "column_set", "columns": []})),
+        "$.body.elements[0].columns",
+        "column_set",
+        "column_set.columns must be a non-empty array",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "column_set", "columns": [{"tag": "markdown", "content": "x"}]})),
+        "$.body.elements[0].columns[0].tag",
+        "column_set",
+        "column_set column must have tag \"column\"",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "column_set",
+            "columns": [{"tag": "column", "elements": "bad"}]
+        })),
+        "$.body.elements[0].columns[0].elements",
+        "column",
+        "column.elements must be an array",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "column_set",
+            "columns": [{
+                "tag": "column",
+                "elements": [{"tag": "markdown"}]
+            }]
+        })),
+        "$.body.elements[0].columns[0].elements[0].content",
+        "markdown",
+        "markdown.content must be a string",
+    );
+
+    let valid = body_card(json!({
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "columns": [{"tag": "column", "width": "auto", "elements": [{"tag": "hr"}]}]
+    }));
+    assert!(validate_feishu(&card(valid)).is_ok());
+}
+
+#[test]
+fn control_shapes_and_text_objects_are_validated() {
+    assert_single_issue(
+        body_card(json!({"tag": "input"})),
+        "$.body.elements[0].name",
+        "name",
+        "name must be a non-empty string",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "input", "name": ""})),
+        "$.body.elements[0].name",
+        "name",
+        "name must be a non-empty string",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "input",
+            "name": "name",
+            "label": {"tag": "lark_md", "content": "Name"}
+        })),
+        "$.body.elements[0].label",
+        "plain_text",
+        "input.label must be a plain_text text object",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "select_static",
+            "name": "choice",
+            "options": [{"text": {"tag": "lark_md", "content": "A"}, "value": "a"}]
+        })),
+        "$.body.elements[0].options[0].text",
+        "plain_text",
+        "option text must be a plain_text text object",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "select_static",
+            "name": "choice",
+            "options": "bad"
+        })),
+        "$.body.elements[0].options",
+        "select_static",
+        "select_static.options must be an array",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "date_picker",
+            "name": "due",
+            "placeholder": {"tag": "lark_md", "content": "Due"}
+        })),
+        "$.body.elements[0].placeholder",
+        "plain_text",
+        "date_picker.placeholder must be a plain_text text object",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "button"})),
+        "$.body.elements[0].text",
+        "plain_text",
+        "button.text must be a plain_text text object",
+    );
+
+    let valid = body_card_many(vec![
+        json!({
+            "tag": "input",
+            "name": "name",
+            "label": plain_text("Name"),
+            "placeholder": plain_text("Name"),
+            "default_value": "Ada",
+            "input_type": "multiline_text"
+        }),
+        json!({
+            "tag": "select_static",
+            "name": "choice",
+            "placeholder": plain_text("choice"),
+            "options": [{"text": plain_text("A"), "value": "a"}]
+        }),
+        json!({
+            "tag": "date_picker",
+            "name": "due",
+            "placeholder": plain_text("Due")
+        }),
+        json!({
+            "tag": "button",
+            "text": plain_text("Go")
+        }),
+        json!({
+            "tag": "button",
+            "name": "callback",
+            "text": plain_text("Go"),
+            "behaviors": [{"type": "callback", "value": {"actionId": "run"}}]
+        }),
+    ]);
+    assert!(validate_feishu(&card(valid)).is_ok());
+}
+
+#[test]
+fn names_are_globally_unique_and_non_empty() {
+    let duplicate = body_card_many(vec![
+        json!({"tag": "input", "name": "field"}),
+        json!({"tag": "input", "name": "field"}),
+    ]);
+    let errors = errors_for(duplicate);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors.issues()[0].path(), "$.body.elements[1].name");
+    assert_eq!(errors.issues()[0].rule(), "name.duplicate");
+    assert_eq!(errors.issues()[0].message(), "duplicate name \"field\"");
+
+    assert_single_issue(
+        body_card(json!({"tag": "button", "name": "", "text": plain_text("Go")})),
+        "$.body.elements[0].name",
+        "name",
+        "name must be a non-empty string",
+    );
+}
+
+#[test]
+fn element_ids_are_non_empty_unique_and_at_most_twenty_characters() {
+    assert_single_issue(
+        body_card(json!({"tag": "chart", "element_id": "", "chart_spec": {"type": "bar"}})),
+        "$.body.elements[0].element_id",
+        "element_id",
+        "element_id must be a non-empty string",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "chart", "element_id": 5, "chart_spec": {"type": "bar"}})),
+        "$.body.elements[0].element_id",
+        "element_id",
+        "element_id must be a non-empty string",
+    );
+
+    assert_single_issue(
+        body_card(json!({
+            "tag": "chart",
+            "element_id": "abcdefghijklmnopqrstu",
+            "chart_spec": {"type": "bar"}
+        })),
+        "$.body.elements[0].element_id",
+        "element_id.length",
+        "element_id \"abcdefghijklmnopqrstu\" must be at most 20 characters",
+    );
+
+    let duplicate = body_card_many(vec![
+        json!({"tag": "markdown", "content": "a", "element_id": "same"}),
+        json!({"tag": "markdown", "content": "b", "element_id": "same"}),
+    ]);
+    let errors = errors_for(duplicate);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors.issues()[0].path(), "$.body.elements[1].element_id");
+    assert_eq!(errors.issues()[0].rule(), "element_id.duplicate");
+    assert_eq!(
+        errors.issues()[0].message(),
+        "duplicate element_id \"same\""
+    );
+
+    let valid = body_card(json!({
+        "tag": "markdown",
+        "content": "a",
+        "element_id": "abcdefghijklmnopqrst"
+    }));
+    assert!(validate_feishu(&card(valid)).is_ok());
+}
+
+#[test]
+fn body_element_cap_is_two_hundred() {
+    let elements = (0..201)
+        .map(|index| json!({"tag": "markdown", "content": format!("line {index}")}))
+        .collect::<Vec<_>>();
+    assert_single_issue(
+        body_card_many(elements),
+        "$.body.elements",
+        "body.elements.max",
+        "body must contain at most 200 elements (found 201)",
+    );
 }
