@@ -4,7 +4,10 @@
 mod common;
 
 use common::read_golden;
-use crabui_channel_feishu::{FeishuChannel, FeishuConfig, MessageRecord, RenderResult};
+use crabui_channel_feishu::{
+    FeishuChannel, FeishuConfig, MessageRecord, Number, Object, RenderResult, Value as CoreValue,
+    validate_feishu,
+};
 use serde_json::Value;
 
 const CONTENT_SOURCE: &str = r#"$issues = 8
@@ -317,6 +320,64 @@ root = Root([u, n, s, d, img, code, list])
     assert_eq!(elements[2]["content"], "[image](https://example.com/a.png)");
     assert_eq!(elements[3]["content"], "```\necho hi\n```");
     assert_eq!(elements[4]["content"], "- a\n- b");
+}
+
+#[test]
+fn form_skips_select_without_options_or_bound_target() {
+    let source = r#"$title = ""
+$team = "core"
+$points = 3
+frm = Form("New task", "Create", [TextInput("Title", $title), Select("team", $team, []), Select("unbound", "literal", [Option("core", "Core")]), NumberInput("Points", $points)])
+root = Root([frm])
+"#;
+    let channel = channel();
+    let (mut session, opened) = channel.open_ready(&MessageRecord::new(source));
+    assert!(opened.diagnostics.is_empty(), "{:?}", opened.diagnostics);
+
+    let form = &opened.card.as_json()["body"]["elements"][0];
+    assert_eq!(form["tag"], "form");
+    let elements = form["elements"].as_array().expect("form elements");
+    assert_eq!(elements.len(), 3, "{elements:?}");
+    assert_eq!(
+        elements
+            .iter()
+            .filter(|element| element["tag"] == "select_static")
+            .count(),
+        0
+    );
+    assert_eq!(elements[0]["tag"], "input");
+    assert_eq!(elements[0]["name"], "title");
+    assert_eq!(elements[1]["tag"], "input");
+    assert_eq!(elements[1]["name"], "points");
+    assert_eq!(elements[2]["tag"], "button");
+    assert_eq!(elements[2]["form_action_type"], "submit");
+    assert_eq!(elements[2]["name"], "root.children[0]");
+    validate_feishu(&opened.card).expect("form card validates");
+
+    let mut patch = Object::new();
+    patch.insert("title", CoreValue::String("Login bug".to_owned()));
+    patch.insert(
+        "points",
+        CoreValue::Number(Number::new(5.0).expect("finite")),
+    );
+    let submitted = session.submit_form("root.children[0]", patch);
+    assert!(
+        submitted.diagnostics.is_empty(),
+        "{:?}",
+        submitted.diagnostics
+    );
+    let form = &submitted.card.as_json()["body"]["elements"][0];
+    let elements = form["elements"].as_array().expect("form elements");
+    assert_eq!(elements[0]["default_value"], "Login bug");
+    assert_eq!(elements[1]["default_value"], "5");
+    assert_eq!(
+        elements
+            .iter()
+            .filter(|element| element["tag"] == "select_static")
+            .count(),
+        0
+    );
+    validate_feishu(&submitted.card).expect("submitted form card validates");
 }
 
 #[test]

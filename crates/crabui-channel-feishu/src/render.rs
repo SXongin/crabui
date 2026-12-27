@@ -597,6 +597,9 @@ impl Renderer<'_> {
                 let element = match kind {
                     "select" => {
                         let options = select_options(field, self, false);
+                        if options.is_empty() {
+                            continue;
+                        }
                         let selected = options
                             .iter()
                             .find(|(value, _)| value == &initial_text)
