@@ -8,6 +8,8 @@ use serde_json::{Map, Value};
 use crate::card::FeishuCard;
 
 const MAX_BODY_ELEMENTS: usize = 200;
+const MAX_TABLES: usize = 5;
+const MAX_CHARTS: usize = 5;
 const MAX_ELEMENT_ID_CHARS: usize = 20;
 const MAX_VALIDATION_DEPTH: usize = 64;
 const ALLOWED_TAGS: [&str; 12] = [
@@ -144,6 +146,8 @@ struct Validator {
     names: BTreeSet<String>,
     element_ids: BTreeSet<String>,
     allowed_plain_text: BTreeSet<String>,
+    tables: usize,
+    charts: usize,
     too_deep: bool,
 }
 
@@ -260,6 +264,21 @@ impl Validator {
         }
 
         self.scan_plain_text(value, "$", 0);
+
+        if self.tables > MAX_TABLES {
+            self.push(
+                "$",
+                "table.count",
+                format!("card has {} tables (max {MAX_TABLES})", self.tables),
+            );
+        }
+        if self.charts > MAX_CHARTS {
+            self.push(
+                "$",
+                "chart.count",
+                format!("card has {} charts (max {MAX_CHARTS})", self.charts),
+            );
+        }
     }
 
     fn walk_element(
@@ -338,7 +357,8 @@ impl Validator {
             "hr" => {}
             "column_set" => self.validate_column_set(element, path, in_form, depth),
             "column" => self.validate_column_elements(element, path, in_form, depth),
-            "table" | "chart" => {}
+            "table" => self.validate_table(element, path),
+            "chart" => self.validate_chart(element, path),
             "form" => self.validate_form(element, path, top_level, in_form, depth),
             "input" => self.validate_control(element, path, "input"),
             "select_static" => {
@@ -463,6 +483,117 @@ impl Validator {
         for (index, child) in children.iter().enumerate() {
             let child_path = index_path(&elements_path, index);
             self.walk_element(child, &child_path, false, in_form, depth + 1);
+        }
+    }
+
+    fn validate_table(&mut self, element: &Map<String, Value>, path: &str) {
+        self.tables += 1;
+        let columns_path = field_path(path, "columns");
+        let mut column_names = Vec::new();
+        let mut seen_columns = BTreeSet::new();
+        match element.get("columns") {
+            Some(Value::Array(columns)) if !columns.is_empty() => {
+                for (index, column) in columns.iter().enumerate() {
+                    let column_path = index_path(&columns_path, index);
+                    let Some(column_object) = column.as_object() else {
+                        self.push(
+                            &column_path,
+                            "table.columns",
+                            "table column must be a JSON object",
+                        );
+                        continue;
+                    };
+                    match column_object.get("name") {
+                        Some(Value::String(name)) if !name.is_empty() => {
+                            if seen_columns.insert(name.clone()) {
+                                column_names.push(name.clone());
+                            } else {
+                                self.push(
+                                    field_path(&column_path, "name"),
+                                    "table.columns",
+                                    format!("duplicate table column name \"{name}\""),
+                                );
+                            }
+                        }
+                        _ => self.push(
+                            field_path(&column_path, "name"),
+                            "table.columns",
+                            "table column name must be a non-empty string",
+                        ),
+                    }
+                }
+            }
+            _ => self.push(
+                &columns_path,
+                "table.columns",
+                "table.columns must be a non-empty array",
+            ),
+        }
+
+        let page_size_ok = element
+            .get("page_size")
+            .and_then(Value::as_i64)
+            .is_some_and(|size| (1..=10).contains(&size));
+        if !page_size_ok {
+            self.push(
+                field_path(path, "page_size"),
+                "table.page_size",
+                "table.page_size must be an integer in 1..=10",
+            );
+        }
+
+        let rows_path = field_path(path, "rows");
+        match element.get("rows") {
+            Some(Value::Array(rows)) => {
+                for (index, row) in rows.iter().enumerate() {
+                    let row_path = index_path(&rows_path, index);
+                    let Some(row_object) = row.as_object() else {
+                        self.push(&row_path, "table.row", "table row must be a JSON object");
+                        continue;
+                    };
+                    for column_name in &column_names {
+                        if !row_object.contains_key(column_name) {
+                            self.push(
+                                &row_path,
+                                "table.row",
+                                format!("table row is missing column \"{column_name}\""),
+                            );
+                        }
+                    }
+                    for key in row_object.keys() {
+                        if !seen_columns.contains(key) {
+                            self.push(
+                                &row_path,
+                                "table.row",
+                                format!("table row has unknown column \"{key}\""),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => self.push(&rows_path, "table.rows", "table.rows must be an array"),
+        }
+    }
+
+    fn validate_chart(&mut self, element: &Map<String, Value>, path: &str) {
+        self.charts += 1;
+        let spec_path = field_path(path, "chart_spec");
+        match element.get("chart_spec").and_then(Value::as_object) {
+            Some(spec) => {
+                let chart_type = spec.get("type").and_then(Value::as_str);
+                if !matches!(chart_type, Some("bar" | "line" | "area" | "pie")) {
+                    self.push(
+                        field_path(&spec_path, "type"),
+                        "chart.type",
+                        "chart_spec.type must be one of \"bar\", \"line\", \"area\", or \"pie\"",
+                    );
+                }
+            }
+            None => self.push(
+                &spec_path,
+                "chart",
+                "chart.chart_spec must be a JSON object",
+            ),
         }
     }
 
