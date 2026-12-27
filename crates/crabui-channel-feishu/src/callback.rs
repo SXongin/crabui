@@ -227,14 +227,18 @@ fn checked_value(raw: &JsonValue, field: Option<&str>) -> Result<Value, Callback
     })
 }
 
-/// Parses the reference number syntax: trimmed; optional leading `-`; plain
-/// digits, decimal digits, or a leading-dot decimal; optional comma thousands
-/// groups; no exponent. Non-finite overflow is treated as unparseable.
+/// Parses the reference number syntax: trimmed; optional leading `+` or `-`;
+/// plain digits, decimal digits, or a leading-dot decimal; optional comma
+/// thousands groups; no exponent. Non-finite overflow is treated as
+/// unparseable.
 fn parse_number(raw: &str) -> Option<Number> {
     let trimmed = raw.trim();
-    let (negative, unsigned) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed),
+    let (negative, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
     };
     if unsigned.is_empty() {
         return None;
