@@ -536,14 +536,8 @@ fn is_url(value: &Value) -> bool {
         let Some(close) = after_open.find(']') else {
             return false;
         };
-        if close == 0 {
-            return false;
-        }
         let address = &after_open[..close];
-        if !address
-            .chars()
-            .all(|character| character.is_ascii_hexdigit() || character == ':' || character == '.')
-        {
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         let remainder = &after_open[close + 1..];
