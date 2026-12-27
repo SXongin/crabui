@@ -977,10 +977,8 @@ impl Session {
                             }
                             MutationStart::Started {
                                 effects: start_effects,
-                                diagnostics: start_diagnostics,
                                 request_id,
                             } => {
-                                diagnostics.extend(start_diagnostics);
                                 effects.extend(start_effects);
                                 let seed =
                                     self.eval_seed(&working, &working_queries, &working_mutations);
@@ -1288,6 +1286,7 @@ impl Session {
             &self.queries,
             &self.mutations,
             &[],
+            &[],
             Vec::new(),
             RuntimeMode::Streaming,
             self.revision,
@@ -1403,7 +1402,7 @@ impl Session {
             }
             effects.extend(query_sync.effects);
         }
-        let query_statuses = match evaluate_query_statuses(
+        let (query_statuses, query_status_diagnostics) = match evaluate_query_statuses(
             &self.library,
             &self.config,
             &runtime_program,
@@ -1412,7 +1411,7 @@ impl Session {
             &mutations,
             budget,
         ) {
-            Ok(statuses) => statuses,
+            Ok(result) => result,
             Err(diagnostics) => {
                 return (self.commit_query_limit_abort(diagnostics, revision), true);
             }
@@ -1431,6 +1430,7 @@ impl Session {
             &self.queries,
             &self.mutations,
             &extra_diagnostics,
+            &query_status_diagnostics,
             query_statuses,
             RuntimeMode::Ready,
             self.revision,
@@ -1522,11 +1522,12 @@ fn evaluate_query_statuses(
     queries: &QueryRuntime,
     mutations: &MutationRuntime,
     budget: &mut EvalBudget,
-) -> Result<Vec<QueryStatus>, Vec<Diagnostic>> {
+) -> Result<(Vec<QueryStatus>, Vec<Diagnostic>), Vec<Diagnostic>> {
     let mut base_seed = persisted.eval_state();
     base_seed.query_results = queries.latest_results();
     base_seed.mutation_results = mutations.latest_results();
     let mut query_statuses = Vec::with_capacity(queries.states().len());
+    let mut evaluation_diagnostics = Vec::new();
     for state in queries.states() {
         let evaluation = runtime_program.evaluate_query_defaults(
             state.definition(),
@@ -1541,6 +1542,11 @@ fn evaluate_query_statuses(
                 state.definition().name(),
                 evaluation.diagnostics,
             ));
+        }
+        for diagnostic in &evaluation.diagnostics {
+            if !evaluation_diagnostics.contains(diagnostic) {
+                evaluation_diagnostics.push(diagnostic.clone());
+            }
         }
         persisted.merge_from_eval_state(&evaluation.state);
         base_seed = evaluation.state;
@@ -1558,7 +1564,7 @@ fn evaluate_query_statuses(
             state.generation(),
         ));
     }
-    Ok(query_statuses)
+    Ok((query_statuses, evaluation_diagnostics))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,6 +1575,7 @@ fn commit_snapshot(
     queries: &QueryRuntime,
     mutations: &MutationRuntime,
     extra_diagnostics: &[Diagnostic],
+    status_diagnostics: &[Diagnostic],
     query_statuses: Vec<QueryStatus>,
     mode: RuntimeMode,
     revision: u64,
@@ -1585,9 +1592,24 @@ fn commit_snapshot(
     let mut diagnostics = program.diagnostics().to_vec();
     for state in queries.states() {
         diagnostics.extend(state.errors().iter().cloned());
+        for diagnostic in state.evaluation_diagnostics() {
+            if !diagnostics.contains(diagnostic) {
+                diagnostics.push(diagnostic.clone());
+            }
+        }
     }
     for state in mutations.states() {
         diagnostics.extend(state.diagnostics().iter().cloned());
+        for diagnostic in state.evaluation_diagnostics() {
+            if !diagnostics.contains(diagnostic) {
+                diagnostics.push(diagnostic.clone());
+            }
+        }
+    }
+    for diagnostic in status_diagnostics {
+        if !diagnostics.contains(diagnostic) {
+            diagnostics.push(diagnostic.clone());
+        }
     }
     for diagnostic in extra_diagnostics {
         if !diagnostics.contains(diagnostic) {
