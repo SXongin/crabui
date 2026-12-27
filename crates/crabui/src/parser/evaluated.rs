@@ -10,8 +10,10 @@ use crate::value::Value;
 ///
 /// Paths start with the entry statement name and append child positions such
 /// as `.children[0]` for props and array elements, `.entries[0]` for object
-/// entries, and `.args[0]` for call arguments. The string encoding is stable
-/// and round-trips through [`Display`](fmt::Display) and [`FromStr`].
+/// entries, and `.args[0]` for call arguments. Prop name segments escape `%`,
+/// `.`, `[`, and `]` as `%25`, `%2E`, `%5B`, and `%5D`, so arbitrary library
+/// prop names cannot collide with generated path syntax. The string encoding
+/// is stable and round-trips through [`Display`](fmt::Display) and [`FromStr`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InstancePath(String);
 

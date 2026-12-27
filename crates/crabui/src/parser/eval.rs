@@ -291,7 +291,7 @@ impl EvalContext {
         let instance_path = self
             .instance_path
             .as_ref()
-            .map(|base| format!("{base}.{prop}"));
+            .map(|base| format!("{base}.{}", escape_instance_path_prop(prop)));
         Self {
             statement_id: self.statement_id.clone(),
             statement_index: self.statement_index,
@@ -389,6 +389,20 @@ impl EvalContext {
 
 fn escape_pointer_segment(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn escape_instance_path_prop(prop: &str) -> String {
+    let mut escaped = String::with_capacity(prop.len());
+    for character in prop.chars() {
+        match character {
+            '%' => escaped.push_str("%25"),
+            '.' => escaped.push_str("%2E"),
+            '[' => escaped.push_str("%5B"),
+            ']' => escaped.push_str("%5D"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 enum ComponentPropsOutcome {
