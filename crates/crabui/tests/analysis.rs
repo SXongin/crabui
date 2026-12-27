@@ -1385,3 +1385,49 @@ fn component_object_prop_schema_validates_nested_properties() {
         );
     }
 }
+
+fn library_with_integer_prop() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value["schema"]["properties"]["IntegerBox"] = serde_json::json!({"$ref": "#/$defs/IntegerBox"});
+    value["schema"]["$defs"]["IntegerBox"] = serde_json::json!({
+        "type": "object",
+        "description": "A component with an integer prop",
+        "properties": {"value": {"type": "integer"}}
+    });
+    value["components"]["IntegerBox"] = serde_json::json!({
+        "signature": "IntegerBox()",
+        "description": "A component with an integer prop"
+    });
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+#[test]
+fn component_integer_prop_rejects_fractional_numbers() {
+    let library = library_with_integer_prop();
+
+    for valid in [0.0, -2.0, 3.0] {
+        let source = format!("root = IntegerBox({valid})\n");
+        let snapshot = parse(&source, &library);
+        let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+        assert!(root.prop("value").is_some(), "{source}");
+        assert!(
+            snapshot
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH),
+            "{source}: {:?}",
+            snapshot.diagnostics()
+        );
+    }
+
+    let invalid = parse("root = IntegerBox(1.5)\n", &library);
+    let root = as_component(invalid.evaluated_tree().root().expect("root"));
+    assert!(root.prop("value").is_none());
+    assert!(invalid.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == codes::TYPE_MISMATCH && diagnostic.path() == Some("/value")
+    }));
+}

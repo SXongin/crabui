@@ -814,6 +814,12 @@ fn library_with_constrained_return_schemas() -> crabui::ValidatedLibrary {
                 "multipleOf": 2
             }),
         ),
+        (
+            "IntegerReturn",
+            serde_json::json!({
+                "type": "integer"
+            }),
+        ),
     ];
     for (name, returns) in functions {
         value["schema"]["functions"][name] = serde_json::json!({
@@ -1141,4 +1147,24 @@ fn custom_function_object_arguments_validate_nested_properties() {
             snapshot.diagnostics()
         );
     }
+}
+
+#[test]
+fn custom_function_return_schema_integer_requires_integral_values() {
+    let library = library_with_constrained_return_schemas();
+
+    let fractional = parse_constrained_return(&library, "IntegerReturn", Value::from_f64(1.5));
+    assert_runtime_error(&fractional, "fractional integer return failure");
+    let integral = parse_constrained_return(&library, "IntegerReturn", Value::from_f64(2.0));
+    assert_eq!(
+        text_prop(&integral).map(as_text),
+        Some("value"),
+        "integral return is accepted for integer schema"
+    );
+    assert!(
+        integral
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
 }
