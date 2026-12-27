@@ -7,6 +7,7 @@ use crate::value::{Object, Value};
 
 use super::RuntimeMode;
 use super::forms::{FormSpec, ValidationIssue};
+use super::mutations::MutationStatus;
 use super::queries::QueryStatus;
 
 /// Read-only page-level field value with its profile component type.
@@ -74,6 +75,7 @@ pub struct RuntimeSnapshot {
     forms: Vec<FormSpec>,
     field_issues: Vec<ValidationIssue>,
     queries: Vec<QueryStatus>,
+    mutations: Vec<MutationStatus>,
     diagnostics: Vec<Diagnostic>,
     mode: RuntimeMode,
     revision: u64,
@@ -89,6 +91,7 @@ impl RuntimeSnapshot {
         forms: Vec<FormSpec>,
         field_issues: Vec<ValidationIssue>,
         queries: Vec<QueryStatus>,
+        mutations: Vec<MutationStatus>,
         diagnostics: Vec<Diagnostic>,
         mode: RuntimeMode,
         revision: u64,
@@ -101,6 +104,7 @@ impl RuntimeSnapshot {
             forms,
             field_issues,
             queries,
+            mutations,
             diagnostics,
             mode,
             revision,
@@ -180,6 +184,30 @@ impl RuntimeSnapshot {
     /// Alias for [`RuntimeSnapshot::query_status`].
     pub fn query(&self, name: &str) -> Option<&QueryStatus> {
         self.query_status(name)
+    }
+
+    /// Mutation status views in deterministic statement source order.
+    pub fn mutation_statuses(&self) -> &[MutationStatus] {
+        &self.mutations
+    }
+
+    /// Mutation status views in deterministic statement source order.
+    ///
+    /// Alias for [`RuntimeSnapshot::mutation_statuses`].
+    pub fn mutations(&self) -> &[MutationStatus] {
+        &self.mutations
+    }
+
+    /// Looks up one mutation status view by mutation statement name.
+    pub fn mutation_status(&self, name: &str) -> Option<&MutationStatus> {
+        self.mutations.iter().find(|status| status.name() == name)
+    }
+
+    /// Looks up one mutation status view by mutation statement name.
+    ///
+    /// Alias for [`RuntimeSnapshot::mutation_status`].
+    pub fn mutation(&self, name: &str) -> Option<&MutationStatus> {
+        self.mutation_status(name)
     }
 
     /// Full ordered diagnostics for the current revision.

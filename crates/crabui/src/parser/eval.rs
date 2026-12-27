@@ -44,6 +44,7 @@ pub(crate) struct EvalState {
     pub(crate) values: Object,
     pub(crate) pristine: BTreeSet<String>,
     pub(crate) query_results: BTreeMap<String, Value>,
+    pub(crate) mutation_results: BTreeMap<String, Value>,
 }
 
 /// Compiled runtime action plan for one component action prop.
@@ -140,6 +141,7 @@ pub(crate) struct RuntimeProgram {
     statements: Vec<StatementAst>,
     plans: BTreeMap<(String, String), ActionPlan>,
     queries: Vec<QueryStatement>,
+    mutations: Vec<MutationStatement>,
 }
 
 /// Compiled query statement metadata retained for the runtime lifecycle.
@@ -173,6 +175,28 @@ impl QueryStatement {
     }
 }
 
+/// Compiled mutation statement metadata retained for the runtime lifecycle.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MutationStatement {
+    name: String,
+    tool: Option<Expr>,
+    args: Option<Expr>,
+}
+
+impl MutationStatement {
+    /// Mutation statement identifier.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Compares tool and arguments definitions ignoring source spans.
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        self.name == other.name
+            && optional_expr_equivalent(self.tool.as_ref(), other.tool.as_ref())
+            && optional_expr_equivalent(self.args.as_ref(), other.args.as_ref())
+    }
+}
+
 impl RuntimeProgram {
     /// Looks up the compiled plan for a component instance path and prop.
     pub(crate) fn action_plan(&self, component_path: &str, prop: &str) -> Option<&ActionPlan> {
@@ -183,6 +207,51 @@ impl RuntimeProgram {
     /// Query statements in deterministic effective source order.
     pub(crate) fn queries(&self) -> &[QueryStatement] {
         &self.queries
+    }
+
+    /// Mutation statements in deterministic effective source order.
+    pub(crate) fn mutations(&self) -> &[MutationStatement] {
+        &self.mutations
+    }
+
+    /// Evaluates a mutation statement's tool-name expression against `seed`.
+    pub(crate) fn evaluate_mutation_tool(
+        &self,
+        mutation: &MutationStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_statement_expr(
+            mutation.tool.as_ref(),
+            mutation.name(),
+            seed,
+            library,
+            functions,
+            limits,
+            "/0",
+        )
+    }
+
+    /// Evaluates a mutation statement's argument expression against `seed`.
+    pub(crate) fn evaluate_mutation_arguments(
+        &self,
+        mutation: &MutationStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_statement_expr(
+            mutation.args.as_ref(),
+            mutation.name(),
+            seed,
+            library,
+            functions,
+            limits,
+            "/1",
+        )
     }
 
     /// Evaluates a query statement's tool-name expression against `seed`.
@@ -277,6 +346,28 @@ impl RuntimeProgram {
         limits: &Limits,
         error_path: &str,
     ) -> ExprEvaluation {
+        self.evaluate_statement_expr(
+            expr,
+            query.name(),
+            seed,
+            library,
+            functions,
+            limits,
+            error_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_statement_expr(
+        &self,
+        expr: Option<&Expr>,
+        statement_id: &str,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+        error_path: &str,
+    ) -> ExprEvaluation {
         let Some(expr) = expr else {
             return ExprEvaluation {
                 value: Value::Null,
@@ -292,7 +383,7 @@ impl RuntimeProgram {
             library,
             functions,
             limits,
-            query.name(),
+            statement_id,
             error_path,
         )
     }
@@ -390,6 +481,7 @@ impl RuntimeProgram {
             state: seed.values.clone(),
             pristine: seed.pristine.clone(),
             query_results: seed.query_results.clone(),
+            mutation_results: seed.mutation_results.clone(),
             unresolved: Vec::new(),
             unresolved_set: HashSet::new(),
             active: Vec::new(),
@@ -438,6 +530,7 @@ impl RuntimeProgram {
                 values: evaluator.state,
                 pristine: evaluator.pristine,
                 query_results: evaluator.query_results,
+                mutation_results: evaluator.mutation_results,
             },
             diagnostics,
             limit_exceeded,
@@ -488,6 +581,7 @@ pub(super) fn analyze_staged<'a>(
         state: seed.values.clone(),
         pristine: seed.pristine.clone(),
         query_results: seed.query_results.clone(),
+        mutation_results: seed.mutation_results.clone(),
         unresolved: Vec::new(),
         unresolved_set: HashSet::new(),
         active: Vec::new(),
@@ -636,10 +730,15 @@ pub(super) fn analyze_staged<'a>(
         .iter()
         .filter_map(query_statement_from_ast)
         .collect();
+    let mutations = statements
+        .iter()
+        .filter_map(mutation_statement_from_ast)
+        .collect();
     let runtime_program = RuntimeProgram {
         statements,
         plans: std::mem::take(&mut evaluator.action_plans),
         queries,
+        mutations,
     };
     Evaluation {
         entry,
@@ -897,6 +996,7 @@ struct Evaluator<'a> {
     state: Object,
     pristine: BTreeSet<String>,
     query_results: BTreeMap<String, Value>,
+    mutation_results: BTreeMap<String, Value>,
     unresolved: Vec<String>,
     unresolved_set: HashSet<String>,
     active: Vec<String>,
@@ -1052,13 +1152,12 @@ impl Evaluator<'_> {
             return self.eval_query_default(name, index, ctx, value_position);
         }
         if self.asts[index].kind == StatementKind::Mutation {
-            return EvalResult {
-                node: Node::Value(mutation_default_value()),
-                unresolved: false,
-                absent: false,
-                unknown_component: false,
-                plan: None,
-            };
+            let value = self
+                .mutation_results
+                .get(name)
+                .cloned()
+                .unwrap_or_else(mutation_default_value);
+            return resolved_result(Node::Value(value));
         }
         if self.active.len() >= self.traversal_depth_limit() {
             return self.reject_reference_limit(name);
@@ -3054,6 +3153,23 @@ fn query_statement_from_ast(ast: &StatementAst) -> Option<QueryStatement> {
         defaults: args.get(2).cloned(),
         refresh: args.get(3).cloned(),
         dependencies,
+    })
+}
+
+fn mutation_statement_from_ast(ast: &StatementAst) -> Option<MutationStatement> {
+    let Expr::Call { target, args, .. } = unwrapped_expr(&ast.expr) else {
+        return None;
+    };
+    let name = match target {
+        CallTarget::Component(name) | CallTarget::Function(name) => name.as_str(),
+    };
+    if name != "Mutation" {
+        return None;
+    }
+    Some(MutationStatement {
+        name: ast.name.clone(),
+        tool: args.first().cloned(),
+        args: args.get(1).cloned(),
     })
 }
 

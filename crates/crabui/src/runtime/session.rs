@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::effects::{Command, HostEffect, HostEvent, HostEventKind, ToolOutcome};
+use crate::effects::{Command, HostEffect, HostEvent, HostEventKind, RequestId, ToolOutcome};
 use crate::library::ValidatedLibrary;
 use crate::parser::{
     ActionPlan, ActionStep, ComponentInstance, EvalState, EvaluatedTree, InstancePath, Node,
@@ -15,6 +15,7 @@ use crate::value::{Object, Value};
 use super::RuntimeMode;
 use super::config::RuntimeConfig;
 use super::forms::{Analysis, FormEntry, ValidationIssue};
+use super::mutations::MutationRuntime;
 use super::persisted::PersistedMessageState;
 use super::profile::FieldComponentProfile;
 use super::queries::{QueryRuntime, QueryStatus, Resolution};
@@ -39,6 +40,20 @@ pub struct Session {
     persisted: PersistedMessageState,
     runtime_program: Arc<RuntimeProgram>,
     queries: QueryRuntime,
+    mutations: MutationRuntime,
+    suspended: Option<SuspendedPlan>,
+    next_request_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SuspendedPlan {
+    remaining: Vec<ActionStep>,
+    mutation: String,
+    request_id: RequestId,
+    location: InstancePath,
+    form_index: Option<usize>,
+    analysis: Analysis,
+    working: PersistedMessageState,
 }
 
 impl Session {
@@ -70,6 +85,9 @@ impl Session {
             persisted: PersistedMessageState::default(),
             runtime_program: Arc::new(RuntimeProgram::default()),
             queries: QueryRuntime::new(),
+            mutations: MutationRuntime::new(),
+            suspended: None,
+            next_request_id: 1,
         };
         (session, outcome)
     }
@@ -96,10 +114,14 @@ impl Session {
             persisted,
             runtime_program: Arc::new(RuntimeProgram::default()),
             queries: QueryRuntime::new(),
+            mutations: MutationRuntime::new(),
+            suspended: None,
+            next_request_id: 1,
         };
         let outcome = session.commit_ready(
             program,
             QueryRuntime::new(),
+            MutationRuntime::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -170,6 +192,7 @@ impl Session {
         self.commit_ready(
             program,
             QueryRuntime::new(),
+            MutationRuntime::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -188,14 +211,23 @@ impl Session {
                 "replace_source is only valid in Ready mode",
             ));
         }
+        if self.suspended.is_some() {
+            return self.noop(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                "replace_source is rejected while a mutation plan is suspended",
+            ));
+        }
         let queries = self.queries.clone();
-        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+        let mutations = self.mutations.clone();
+        let seed = self.eval_seed(&self.persisted, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, source, &seed);
         self.source = source.to_owned();
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
+            mutations,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -215,8 +247,16 @@ impl Session {
                 "apply_edit is only valid in Ready mode",
             ));
         }
+        if self.suspended.is_some() {
+            return self.noop(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                "apply_edit is rejected while a mutation plan is suspended",
+            ));
+        }
         let queries = self.queries.clone();
-        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+        let mutations = self.mutations.clone();
+        let seed = self.eval_seed(&self.persisted, &queries, &mutations);
         let merged = merge_statements_with_options(
             &self.source,
             patch,
@@ -233,6 +273,7 @@ impl Session {
         self.commit_ready(
             program,
             queries,
+            mutations,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -264,11 +305,7 @@ impl Session {
         }
     }
 
-    fn resolve_tool(
-        &mut self,
-        request_id: crate::effects::RequestId,
-        outcome: ToolOutcome,
-    ) -> RuntimeOutcome {
+    fn resolve_tool(&mut self, request_id: RequestId, outcome: ToolOutcome) -> RuntimeOutcome {
         let mut queries = self.queries.clone();
         match queries.resolve(request_id, outcome) {
             Resolution::Stale => RuntimeOutcome {
@@ -284,12 +321,14 @@ impl Session {
                 format!("unknown tool request \"{request_id}\""),
             )),
             Resolution::Resolved => {
-                let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+                let mutations = self.mutations.clone();
+                let seed = self.eval_seed(&self.persisted, &queries, &mutations);
                 let program = parse_program(&self.library, &self.config, &self.source, &seed);
                 let next_revision = self.revision.saturating_add(1);
                 self.commit_ready(
                     program,
                     queries,
+                    mutations,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -308,7 +347,10 @@ impl Session {
             ));
         }
         let mut queries = self.queries.clone();
+        let mutations = self.mutations.clone();
+        let mutation_results = mutations.latest_results();
         let mut persisted = self.persisted.clone();
+        let mut next_request_id = self.next_request_id;
         let effects = queries
             .force_fetch(
                 query_name,
@@ -316,15 +358,19 @@ impl Session {
                 &self.library,
                 &self.config,
                 &mut persisted,
+                &mut next_request_id,
+                &mutation_results,
             )
             .unwrap_or_default();
-        let seed = self.eval_seed_with_queries(&persisted, &queries);
+        let seed = self.eval_seed(&persisted, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         self.persisted = persisted;
+        self.next_request_id = next_request_id;
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
+            mutations,
             effects,
             Vec::new(),
             Vec::new(),
@@ -333,6 +379,13 @@ impl Session {
     }
 
     fn field_change(&mut self, target: InstancePath, value: Value) -> RuntimeOutcome {
+        if self.suspended.is_some() {
+            return self.noop(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                "field changes are rejected while a mutation plan is suspended",
+            ));
+        }
         let scope_path = Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile)
             .scope_path_for(&target);
         let resolved = {
@@ -385,12 +438,14 @@ impl Session {
             self.persisted.write_state(&variable, value);
         }
         let queries = self.queries.clone();
-        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+        let mutations = self.mutations.clone();
+        let seed = self.eval_seed(&self.persisted, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
+            mutations,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -399,6 +454,13 @@ impl Session {
     }
 
     fn trigger_action(&mut self, component_path: InstancePath) -> RuntimeOutcome {
+        if self.suspended.is_some() {
+            return self.noop(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                "actions are rejected while a mutation plan is suspended",
+            ));
+        }
         let analysis = Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile);
         let form_index = analysis.nearest_form_for(&component_path);
         let prop = {
@@ -465,6 +527,13 @@ impl Session {
     /// form descriptor action (field-name patches are a deliberate deviation
     /// recorded in ADR 0005 and issue #17).
     fn submit_form(&mut self, form_path: InstancePath, patch: Object) -> RuntimeOutcome {
+        if self.suspended.is_some() {
+            return self.noop(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                "form submission is rejected while a mutation plan is suspended",
+            ));
+        }
         let analysis = Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile);
         let Some(form_index) = analysis.form_index(&form_path) else {
             return self.noop(
@@ -505,12 +574,14 @@ impl Session {
             if wrote_field {
                 self.persisted = working;
                 let queries = self.queries.clone();
-                let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+                let mutations = self.mutations.clone();
+                let seed = self.eval_seed(&self.persisted, &queries, &mutations);
                 let program = parse_program(&self.library, &self.config, &self.source, &seed);
                 let next_revision = self.revision.saturating_add(1);
                 let mut outcome = self.commit_ready(
                     program,
                     queries,
+                    mutations,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -539,12 +610,14 @@ impl Session {
             );
         }
         let queries = self.queries.clone();
-        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+        let mutations = self.mutations.clone();
+        let seed = self.eval_seed(&self.persisted, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
+            mutations,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -558,10 +631,33 @@ impl Session {
         location: &InstancePath,
         analysis: &Analysis,
         form_index: Option<usize>,
+        working: PersistedMessageState,
+    ) -> RuntimeOutcome {
+        self.run_plan_steps(
+            plan.steps.clone(),
+            location,
+            analysis,
+            form_index,
+            working,
+            self.queries.clone(),
+            self.mutations.clone(),
+            self.next_request_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_plan_steps(
+        &mut self,
+        steps: Vec<ActionStep>,
+        location: &InstancePath,
+        analysis: &Analysis,
+        form_index: Option<usize>,
         mut working: PersistedMessageState,
+        mut working_queries: QueryRuntime,
+        mut working_mutations: MutationRuntime,
+        mut next_request_id: u64,
     ) -> RuntimeOutcome {
         let program = Arc::clone(&self.runtime_program);
-        let mut working_queries = self.queries.clone();
         let mut effects = Vec::new();
         let mut events = Vec::new();
         let mut diagnostics = Vec::new();
@@ -572,11 +668,12 @@ impl Session {
             ),
             None => (None, analysis.page_event_state(working)),
         };
-        for step in &plan.steps {
+        for (index, step) in steps.iter().enumerate() {
             match step {
                 ActionStep::Set(step) => {
                     let mut seed = working.eval_state();
                     seed.query_results = working_queries.latest_results();
+                    seed.mutation_results = working_mutations.latest_results();
                     let evaluation = program.evaluate_set(
                         step,
                         &seed,
@@ -596,6 +693,7 @@ impl Session {
                 ActionStep::Reset(step) => {
                     let mut seed = working.eval_state();
                     seed.query_results = working_queries.latest_results();
+                    seed.mutation_results = working_mutations.latest_results();
                     let evaluation = program.evaluate_reset(
                         step,
                         &seed,
@@ -614,15 +712,120 @@ impl Session {
                     }
                 }
                 ActionStep::Run { target } => {
-                    if let Some(fetch_effects) = working_queries.force_fetch(
-                        target,
-                        &program,
-                        &self.library,
-                        &self.config,
-                        &mut working,
-                    ) {
-                        effects.extend(fetch_effects);
+                    if working_queries.contains(target) {
+                        let mutation_results = working_mutations.latest_results();
+                        if let Some(fetch_effects) = working_queries.force_fetch(
+                            target,
+                            &program,
+                            &self.library,
+                            &self.config,
+                            &mut working,
+                            &mut next_request_id,
+                            &mutation_results,
+                        ) {
+                            effects.extend(fetch_effects);
+                        }
+                        continue;
                     }
+                    if working_mutations.contains(target) {
+                        let seed = {
+                            let mut seed = working.eval_state();
+                            seed.query_results = working_queries.latest_results();
+                            seed.mutation_results = working_mutations.latest_results();
+                            seed
+                        };
+                        let start = working_mutations
+                            .begin(
+                                target,
+                                &program,
+                                &self.library,
+                                &self.config,
+                                &mut working,
+                                &seed,
+                                &mut next_request_id,
+                            )
+                            .expect("mutation target checked above");
+                        diagnostics.extend(start.diagnostics);
+                        if let Some(request_id) = start.request_id {
+                            effects.extend(start.effects);
+                            self.persisted = working;
+                            self.next_request_id = next_request_id;
+                            let seed = self.eval_seed(
+                                &self.persisted,
+                                &working_queries,
+                                &working_mutations,
+                            );
+                            let program_snapshot = parse_program(
+                                &self.library,
+                                &self.config,
+                                &self.source,
+                                &seed,
+                            );
+                            let next_revision = self.revision.saturating_add(1);
+                            let outcome = self.commit_ready(
+                                program_snapshot,
+                                working_queries,
+                                working_mutations,
+                                effects,
+                                events,
+                                diagnostics,
+                                next_revision,
+                            );
+                            self.suspended = Some(SuspendedPlan {
+                                remaining: steps[index + 1..].to_vec(),
+                                mutation: target.clone(),
+                                request_id,
+                                location: location.clone(),
+                                form_index,
+                                analysis: analysis.clone(),
+                                working: self.persisted.clone(),
+                            });
+                            return outcome;
+                        }
+                        self.persisted = working;
+                        self.next_request_id = next_request_id;
+                        let seed = self.eval_seed(
+                            &self.persisted,
+                            &working_queries,
+                            &working_mutations,
+                        );
+                        let program_snapshot =
+                            parse_program(&self.library, &self.config, &self.source, &seed);
+                        let next_revision = self.revision.saturating_add(1);
+                        return self.commit_ready(
+                            program_snapshot,
+                            working_queries,
+                            working_mutations,
+                            effects,
+                            events,
+                            diagnostics,
+                            next_revision,
+                        );
+                    }
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticSource::Runtime,
+                            codes::RUNTIME_ERROR,
+                            format!("unknown run target \"{target}\""),
+                        )
+                        .with_statement_id(target.clone()),
+                    );
+                    self.persisted = working;
+                    self.next_request_id = next_request_id;
+                    let seed =
+                        self.eval_seed(&self.persisted, &working_queries, &working_mutations);
+                    let program_snapshot =
+                        parse_program(&self.library, &self.config, &self.source, &seed);
+                    let next_revision = self.revision.saturating_add(1);
+                    return self.commit_ready(
+                        program_snapshot,
+                        working_queries,
+                        working_mutations,
+                        effects,
+                        events,
+                        diagnostics,
+                        next_revision,
+                    );
                 }
                 ActionStep::ContinueConversation { message, context } => {
                     let (form_name, form_state) = event_context(&working);
@@ -657,12 +860,14 @@ impl Session {
             }
         }
         self.persisted = working;
-        let seed = self.eval_seed_with_queries(&self.persisted, &working_queries);
+        self.next_request_id = next_request_id;
+        let seed = self.eval_seed(&self.persisted, &working_queries, &working_mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             working_queries,
+            working_mutations,
             effects,
             events,
             diagnostics,
@@ -721,13 +926,15 @@ impl Session {
         }
     }
 
-    fn eval_seed_with_queries(
+    fn eval_seed(
         &self,
         persisted: &PersistedMessageState,
         queries: &QueryRuntime,
+        mutations: &MutationRuntime,
     ) -> EvalState {
         let mut seed = persisted.eval_state();
         seed.query_results = queries.latest_results();
+        seed.mutation_results = mutations.latest_results();
         seed
     }
 
@@ -744,6 +951,7 @@ impl Session {
             &program,
             &self.persisted,
             &self.queries,
+            &self.mutations,
             RuntimeMode::Streaming,
             self.revision,
         );
@@ -763,6 +971,7 @@ impl Session {
         &mut self,
         program: ProgramSnapshot,
         mut queries: QueryRuntime,
+        mut mutations: MutationRuntime,
         mut effects: Vec<HostEffect>,
         events: Vec<HostEvent>,
         extra_diagnostics: Vec<Diagnostic>,
@@ -772,6 +981,8 @@ impl Session {
         let runtime_program = program.runtime_program().clone();
         self.persisted
             .update_from_evaluated(program.state_defaults());
+        mutations.synchronize(runtime_program.mutations());
+        let mutation_results = mutations.latest_results();
         let definitions: Vec<QueryStatement> = runtime_program.queries().to_vec();
         let query_effects = queries.synchronize(
             &definitions,
@@ -779,10 +990,13 @@ impl Session {
             &self.library,
             &self.config,
             &mut self.persisted,
+            &mut self.next_request_id,
+            &mutation_results,
         );
         effects.extend(query_effects);
         self.runtime_program = runtime_program;
         self.queries = queries;
+        self.mutations = mutations;
         self.revision = revision;
         self.mode = RuntimeMode::Ready;
         let snapshot = commit_snapshot(
@@ -791,6 +1005,7 @@ impl Session {
             &program,
             &self.persisted,
             &self.queries,
+            &self.mutations,
             RuntimeMode::Ready,
             self.revision,
         );
@@ -821,17 +1036,20 @@ fn empty_snapshot(mode: RuntimeMode, revision: u64) -> RuntimeSnapshot {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         mode,
         revision,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_snapshot(
     library: &ValidatedLibrary,
     config: &RuntimeConfig,
     program: &ProgramSnapshot,
     persisted: &PersistedMessageState,
     queries: &QueryRuntime,
+    mutations: &MutationRuntime,
     mode: RuntimeMode,
     revision: u64,
 ) -> RuntimeSnapshot {
@@ -842,6 +1060,7 @@ fn commit_snapshot(
     let runtime_program = program.runtime_program();
     let mut base_seed = persisted.eval_state();
     base_seed.query_results = queries.latest_results();
+    base_seed.mutation_results = mutations.latest_results();
     let mut query_statuses = Vec::with_capacity(queries.states().len());
     for state in queries.states() {
         let defaults = runtime_program
@@ -866,9 +1085,17 @@ fn commit_snapshot(
             state.generation(),
         ));
     }
+    let mutation_statuses: Vec<_> = mutations
+        .states()
+        .iter()
+        .map(|state| state.status_view())
+        .collect();
     let mut diagnostics = program.diagnostics().to_vec();
     for state in queries.states() {
         diagnostics.extend(state.errors().iter().cloned());
+    }
+    for state in mutations.states() {
+        diagnostics.extend(state.diagnostics().iter().cloned());
     }
     let diagnostics = order_diagnostics(diagnostics);
     RuntimeSnapshot::new(
@@ -879,6 +1106,7 @@ fn commit_snapshot(
         forms,
         field_issues,
         query_statuses,
+        mutation_statuses,
         diagnostics,
         mode,
         revision,

@@ -30,6 +30,7 @@ impl PersistedMessageState {
             values: self.state.clone(),
             pristine: self.pristine.clone(),
             query_results: std::collections::BTreeMap::new(),
+            mutation_results: std::collections::BTreeMap::new(),
         }
     }
 

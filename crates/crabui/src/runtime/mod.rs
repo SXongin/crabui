@@ -9,6 +9,7 @@
 
 mod config;
 mod forms;
+mod mutations;
 mod persisted;
 mod profile;
 mod queries;
@@ -21,6 +22,7 @@ pub use crate::effects::Command;
 
 pub use config::{ConfigError, RuntimeConfig};
 pub use forms::{FormFieldSpec, FormSpec, ValidationIssue};
+pub use mutations::{MutationError, MutationState, MutationStatus};
 pub use persisted::PersistedMessageState;
 pub use profile::{
     FieldComponentProfile, FormComponentProfile, RuntimeProfile, TriggerActionProfile,
