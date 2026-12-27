@@ -52,7 +52,6 @@ struct SuspendedPlan {
     location: InstancePath,
     form_index: Option<usize>,
     analysis: Analysis,
-    working: PersistedMessageState,
 }
 
 impl Session {
@@ -218,9 +217,14 @@ impl Session {
             ));
         }
         let queries = self.queries.clone();
-        let mutations = self.mutations.clone();
+        let mut mutations = self.mutations.clone();
         let seed = self.eval_seed(&self.persisted, &queries, &mutations);
-        let program = parse_program(&self.library, &self.config, source, &seed);
+        let mut program = parse_program(&self.library, &self.config, source, &seed);
+        let definitions = program.runtime_program().mutations().to_vec();
+        if mutations.synchronize(&definitions) {
+            let seed = self.eval_seed(&self.persisted, &queries, &mutations);
+            program = parse_program(&self.library, &self.config, source, &seed);
+        }
         self.source = source.to_owned();
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
@@ -254,7 +258,7 @@ impl Session {
             ));
         }
         let queries = self.queries.clone();
-        let mutations = self.mutations.clone();
+        let mut mutations = self.mutations.clone();
         let seed = self.eval_seed(&self.persisted, &queries, &mutations);
         let merged = merge_statements_with_options(
             &self.source,
@@ -264,10 +268,18 @@ impl Session {
             &self.config.custom_functions,
             &seed,
         );
-        if !merged.is_fatal() {
+        let fatal = merged.is_fatal();
+        if !fatal {
             self.source = merged.merged_source().to_owned();
         }
-        let program = merged.program().clone();
+        let mut program = merged.program().clone();
+        if !fatal {
+            let definitions = program.runtime_program().mutations().to_vec();
+            if mutations.synchronize(&definitions) {
+                let seed = self.eval_seed(&self.persisted, &queries, &mutations);
+                program = parse_program(&self.library, &self.config, &self.source, &seed);
+            }
+        }
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
@@ -314,23 +326,34 @@ impl Session {
             let mut mutations = self.mutations.clone();
             match mutations.resolve(request_id, outcome) {
                 MutationResolution::Success => {
-                    return self.run_plan_steps(
+                    let previous_revision = self.revision;
+                    let restore = SuspendedPlan {
+                        remaining: suspended.remaining.clone(),
+                        request_id: suspended.request_id,
+                        location: suspended.location.clone(),
+                        form_index: suspended.form_index,
+                        analysis: suspended.analysis.clone(),
+                    };
+                    let outcome = self.run_plan_steps(
                         suspended.remaining,
                         &suspended.location,
                         &suspended.analysis,
                         suspended.form_index,
-                        suspended.working,
+                        self.persisted.clone(),
                         self.queries.clone(),
                         mutations,
                         self.next_request_id,
                     );
+                    if outcome.revision == previous_revision {
+                        self.suspended = Some(restore);
+                    }
+                    return outcome;
                 }
                 MutationResolution::Failure => {
                     let persisted = self.persisted.clone();
                     let queries = self.queries.clone();
                     let seed = self.eval_seed(&persisted, &queries, &mutations);
-                    let program =
-                        parse_program(&self.library, &self.config, &self.source, &seed);
+                    let program = parse_program(&self.library, &self.config, &self.source, &seed);
                     let next_revision = self.revision.saturating_add(1);
                     return self.commit_ready(
                         program,
@@ -801,12 +824,8 @@ impl Session {
                                 &working_queries,
                                 &working_mutations,
                             );
-                            let program_snapshot = parse_program(
-                                &self.library,
-                                &self.config,
-                                &self.source,
-                                &seed,
-                            );
+                            let program_snapshot =
+                                parse_program(&self.library, &self.config, &self.source, &seed);
                             let next_revision = self.revision.saturating_add(1);
                             let outcome = self.commit_ready(
                                 program_snapshot,
@@ -823,17 +842,13 @@ impl Session {
                                 location: location.clone(),
                                 form_index,
                                 analysis: analysis.clone(),
-                                working: self.persisted.clone(),
                             });
                             return outcome;
                         }
                         self.persisted = working;
                         self.next_request_id = next_request_id;
-                        let seed = self.eval_seed(
-                            &self.persisted,
-                            &working_queries,
-                            &working_mutations,
-                        );
+                        let seed =
+                            self.eval_seed(&self.persisted, &working_queries, &working_mutations);
                         let program_snapshot =
                             parse_program(&self.library, &self.config, &self.source, &seed);
                         let next_revision = self.revision.saturating_add(1);

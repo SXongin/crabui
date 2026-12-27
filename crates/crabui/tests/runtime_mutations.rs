@@ -17,10 +17,6 @@ fn runtime_with_tools(tools: &[&str]) -> Runtime {
     Runtime::new(load_validated_library(), config).expect("valid runtime")
 }
 
-fn reference_runtime() -> Runtime {
-    runtime_with_tools(&[])
-}
-
 fn target(path: &str) -> InstancePath {
     path.parse().expect("valid instance path")
 }
@@ -84,7 +80,7 @@ fn text_at(session: &crabui::Session, path: &str) -> Option<Value> {
 const MUTATION_SOURCE: &str = r#"$title = "Bug"
 root = Stack([create, statusText])
 create = Button("Create", Action([@Run(newTicket), @ToAssistant("Created")]))
-statusText = Text(newTicket.status)
+statusText = Text(newTicket.status + ":" + (newTicket.data == null ? "null" : "set") + ":" + (newTicket.error == null ? "null" : "set"))
 newTicket = Mutation("createTicket", {title: $title})
 "#;
 
@@ -108,7 +104,10 @@ fn mutation_starts_idle_and_run_emits_tool_call_loading_and_suspends() {
     assert!(status.is_idle());
     assert_eq!(status.data(), &Value::Null);
     assert_eq!(status.error(), None);
-    assert_eq!(text_at(&session, "root.children[1]"), Some(string("idle")));
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:null:null"))
+    );
 
     let ran = session.dispatch(Command::TriggerAction {
         component: target("root.children[0]"),
@@ -139,7 +138,7 @@ fn mutation_starts_idle_and_run_emits_tool_call_loading_and_suspends() {
     assert_eq!(status.error(), None);
     assert_eq!(
         text_at(&session, "root.children[1]"),
-        Some(string("loading"))
+        Some(string("loading:null:null"))
     );
 }
 
@@ -155,8 +154,12 @@ statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : 
 newTicket = Mutation("createTicket", {title: "Bug"})
 stats = Query("fetchStats", {}, {count: 0})
 "#;
-    let (mut session, _) = runtime.ready(source, PersistedMessageState::default());
-    assert_eq!(text_at(&session, "root.children[1]"), Some(string("idle:clear")));
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:clear"))
+    );
+    let initial_query_request = tool_calls(&open)[0].request_id();
 
     let triggered = session.dispatch(Command::TriggerAction {
         component: target("root.children[0].children[1]"),
@@ -167,6 +170,10 @@ stats = Query("fetchStats", {}, {count: 0})
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].tool(), "createTicket");
     let request_id = calls[0].request_id();
+    assert_ne!(
+        request_id, initial_query_request,
+        "query and mutation tool calls share one unique request id space"
+    );
 
     let resolved = session.dispatch(Command::ResolveTool {
         request_id,
@@ -174,7 +181,11 @@ stats = Query("fetchStats", {}, {count: 0})
     });
     assert_eq!(resolved.mode, RuntimeMode::Ready);
     assert_eq!(resolved.revision, 2);
-    assert!(resolved.diagnostics.is_empty(), "{:?}", resolved.diagnostics);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
 
     let calls = tool_calls(&resolved);
     assert_eq!(
@@ -233,20 +244,593 @@ stats = Query("fetchStats", {}, {count: 0})
         text_at(&session, "root.children[1]"),
         Some(string("success:clear"))
     );
-    assert_eq!(session.snapshot().state().get("$note"), Some(&string("second")));
+    assert_eq!(
+        session.snapshot().state().get("$note"),
+        Some(&string("second"))
+    );
     let note_field = session
         .snapshot()
         .field_values()
-        .into_iter()
+        .iter()
         .find(|field| field.name() == "note")
         .expect("note field");
     assert_eq!(note_field.value(), &string("second"));
-    assert_eq!(
+    assert!(
         session
             .snapshot()
             .query_status("stats")
             .expect("stats status")
-            .loading(),
-        true
+            .loading()
+    );
+}
+
+#[test]
+fn failure_resolution_marks_error_emits_diagnostic_and_stops_remaining_steps() {
+    let runtime = runtime_with_tools(&["createTicket", "fetchStats"]);
+    let source = r#"$note = "before"
+root = Stack([send, statusText, noteField])
+send = Button("Send", Action([@Run(newTicket), @Set($note, "after"), @ToAssistant("never"), @Run(stats)]))
+statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : newTicket.error.code))
+noteField = Input("note", "Note", $note)
+newTicket = Mutation("createTicket", {title: "Bug"})
+stats = Query("fetchStats", {}, {count: 0})
+"#;
+    let (mut session, _) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:clear"))
+    );
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let calls = tool_calls(&triggered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "createTicket");
+    let request_id = calls[0].request_id();
+
+    let failed = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Error(ToolError {
+            code: Some("mcp-error".to_owned()),
+            message: "upstream down".to_owned(),
+        }),
+    });
+    assert_eq!(failed.mode, RuntimeMode::Ready);
+    assert_eq!(failed.revision, 2);
+    assert!(failed.effects.is_empty(), "{:?}", failed.effects);
+    assert!(failed.events.is_empty(), "{:?}", failed.events);
+    assert_eq!(failed.diagnostics.len(), 1, "{:?}", failed.diagnostics);
+    let diagnostic = &failed.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Mutation);
+    assert_eq!(diagnostic.code(), "mcp-error");
+    assert_eq!(diagnostic.statement_id(), Some("newTicket"));
+    assert_eq!(diagnostic.tool_name(), Some("createTicket"));
+    assert_eq!(diagnostic.message(), "upstream down");
+
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert!(status.is_error());
+    assert_eq!(status.data(), &Value::Null);
+    let error = status.error().expect("structured mutation error");
+    assert_eq!(error.code(), "mcp-error");
+    assert_eq!(error.message(), "upstream down");
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:mcp-error"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$note"),
+        Some(&string("before"))
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .field_values()
+            .iter()
+            .find(|field| field.name() == "note")
+            .expect("note field")
+            .value(),
+        &string("before"),
+        "steps after the failed mutation must not run"
+    );
+    assert!(session.snapshot().diagnostics().contains(diagnostic));
+
+    let triggered_again = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered_again.revision, 3);
+    let calls = tool_calls(&triggered_again);
+    assert_eq!(calls.len(), 1);
+    let retry_request_id = calls[0].request_id();
+    assert_ne!(retry_request_id, request_id);
+    let failed_again = session.dispatch(Command::ResolveTool {
+        request_id: retry_request_id,
+        outcome: ToolOutcome::Error(ToolError::new("plain failure")),
+    });
+    assert_eq!(failed_again.revision, 4);
+    assert!(failed_again.effects.is_empty());
+    assert!(failed_again.events.is_empty());
+    assert_eq!(failed_again.diagnostics.len(), 1);
+    let diagnostic = &failed_again.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Mutation);
+    assert_eq!(diagnostic.code(), "tool-error");
+    assert_eq!(diagnostic.statement_id(), Some("newTicket"));
+    assert_eq!(diagnostic.tool_name(), Some("createTicket"));
+    assert_eq!(diagnostic.message(), "plain failure");
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert_eq!(status.error().expect("error").code(), "tool-error");
+    assert_eq!(status.error().expect("error").message(), "plain failure");
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:tool-error"))
+    );
+
+    let triggered_success = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered_success.revision, 5);
+    let success_request_id = tool_calls(&triggered_success)[0].request_id();
+    let recovered = session.dispatch(Command::ResolveTool {
+        request_id: success_request_id,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(recovered.revision, 6);
+    assert!(
+        recovered.diagnostics.is_empty(),
+        "{:?}",
+        recovered.diagnostics
+    );
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Success);
+    assert_eq!(status.data(), &Value::Null);
+    assert_eq!(status.error(), None);
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("success:clear"))
+    );
+}
+
+#[test]
+fn missing_mutation_tool_fails_immediately_with_catalog_hint_and_error_result() {
+    let runtime = runtime_with_tools(&["Search", "CreateTicket", "listTickets"]);
+    let source = r#"$title = "Bug"
+root = Stack([create, statusText])
+create = Button("Create", Action([@ToAssistant("before"), @Run(newTicket), @ToAssistant("after")]))
+statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : newTicket.error.code))
+newTicket = Mutation("createTicket", {title: $title})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert!(open.effects.is_empty());
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:clear"))
+    );
+
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.revision, 1);
+    assert!(
+        tool_calls(&outcome).is_empty(),
+        "missing tool emits no ToolCall"
+    );
+    assert!(outcome.effects.is_empty());
+    assert_eq!(outcome.events.len(), 1, "only the step before the run ran");
+    assert_eq!(
+        outcome.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "before".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+    let diagnostic = &outcome.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Mutation);
+    assert_eq!(diagnostic.code(), "tool-not-found");
+    assert_eq!(diagnostic.statement_id(), Some("newTicket"));
+    assert_eq!(diagnostic.tool_name(), Some("createTicket"));
+    let hint = diagnostic.hint().expect("catalog hint");
+    let search = hint.find("Search").expect("Search in hint");
+    let create_ticket = hint.find("CreateTicket").expect("CreateTicket in hint");
+    let list_tickets = hint.find("listTickets").expect("listTickets in hint");
+    assert!(
+        search < create_ticket && create_ticket < list_tickets,
+        "hint must preserve ordered catalog and case: {hint}"
+    );
+
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert_eq!(status.tool(), Some("createTicket"));
+    assert_eq!(status.data(), &Value::Null);
+    let error = status.error().expect("structured mutation error");
+    assert_eq!(error.code(), "tool-not-found");
+    assert_eq!(error.message(), diagnostic.message());
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:tool-not-found"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$title"),
+        Some(&string("Bug"))
+    );
+    assert!(session.snapshot().diagnostics().contains(diagnostic));
+}
+
+#[test]
+fn suspended_plan_rejects_interactions_and_source_changes_but_accepts_resolve_tool() {
+    let runtime = runtime_with_tools(&["createTicket"]);
+    let source = r#"$note = "before"
+$other = "x"
+root = Stack([contact, pageField, otherButton, statusText])
+contact = Form("contact", [noteField, send])
+noteField = Input("note", "Note", $note)
+send = Button("Send", Action([@Run(newTicket), @ToAssistant("after")]))
+pageField = Input("other", "Other", $other)
+otherButton = Button("Other", Action([@ToAssistant("other run")]))
+statusText = Text(newTicket.status)
+newTicket = Mutation("createTicket", {title: $note})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0].children[1]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let calls = tool_calls(&triggered);
+    assert_eq!(calls.len(), 1);
+    let request_id = calls[0].request_id();
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Loading
+    );
+
+    let before = session.snapshot().clone();
+    let rejected = vec![
+        Command::FieldChange {
+            target: target("root.children[1]"),
+            value: string("changed"),
+        },
+        Command::TriggerAction {
+            component: target("root.children[0].children[1]"),
+        },
+        Command::TriggerAction {
+            component: target("root.children[2]"),
+        },
+        Command::SubmitForm {
+            form: target("root.children[0]"),
+            patch: object(vec![("note", string("submitted"))]),
+        },
+    ];
+    for command in rejected {
+        let label = format!("{command:?}");
+        let outcome = session.dispatch(command);
+        assert_eq!(outcome.revision, 1, "{label}");
+        assert!(outcome.effects.is_empty(), "{label}");
+        assert!(
+            tool_calls(&outcome).is_empty(),
+            "second run must emit no new tool call: {label}"
+        );
+        assert!(outcome.events.is_empty(), "{label}");
+        assert_eq!(outcome.diagnostics.len(), 1, "{label}");
+        assert_eq!(
+            outcome.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime,
+            "{label}"
+        );
+        assert_eq!(outcome.diagnostics[0].code(), "runtime-error", "{label}");
+        assert_eq!(session.snapshot(), &before, "{label}");
+    }
+
+    let source_before = session.source().to_owned();
+    let replaced = session.replace_source("root = Stack([Text(\"replaced\")])\n");
+    assert_eq!(replaced.revision, 1);
+    assert!(replaced.effects.is_empty());
+    assert!(replaced.events.is_empty());
+    assert_eq!(replaced.diagnostics.len(), 1);
+    assert_eq!(
+        replaced.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(replaced.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
+    assert_eq!(session.source(), source_before);
+
+    let edited = session.apply_edit("root = Stack([Text(\"edited\")])\n");
+    assert_eq!(edited.revision, 1);
+    assert!(edited.effects.is_empty());
+    assert!(edited.events.is_empty());
+    assert_eq!(edited.diagnostics.len(), 1);
+    assert_eq!(
+        edited.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(edited.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
+    assert_eq!(session.source(), source_before);
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(resolved.revision, 2);
+    assert!(resolved.effects.is_empty(), "{:?}", resolved.effects);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(resolved.events.len(), 1);
+    assert_eq!(
+        resolved.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "after".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Success
+    );
+}
+
+#[test]
+fn unknown_and_resolved_mutation_requests_are_noops_and_reopen_starts_idle() {
+    let runtime = runtime_with_tools(&["createTicket"]);
+    let source = r#"$title = "Bug"
+root = Stack([create, statusText])
+create = Button("Create", Action([@Run(newTicket)]))
+statusText = Text(newTicket.status)
+newTicket = Mutation("createTicket", {title: $title})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.effects.is_empty());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let request_id = tool_calls(&triggered)[0].request_id();
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("id", number(7.0))]))),
+    });
+    assert_eq!(resolved.revision, 2);
+    assert!(resolved.events.is_empty());
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .data(),
+        &Value::Object(object(vec![("id", number(7.0))]))
+    );
+
+    let before = session.snapshot().clone();
+    for stale_id in [request_id, crabui::RequestId::new(999)] {
+        let outcome = session.dispatch(Command::ResolveTool {
+            request_id: stale_id,
+            outcome: ToolOutcome::Success(Value::Object(object(vec![("id", number(8.0))]))),
+        });
+        assert_eq!(outcome.revision, 2);
+        assert!(outcome.effects.is_empty());
+        assert!(outcome.events.is_empty());
+        assert_eq!(outcome.diagnostics.len(), 1);
+        assert_eq!(
+            outcome.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &before);
+    }
+
+    let persisted = session.persisted_state();
+    let (reopened, reopened_open) = runtime.ready(source, persisted);
+    assert_eq!(reopened_open.revision, 0);
+    assert!(
+        reopened_open.effects.is_empty(),
+        "reopened mutations start idle"
+    );
+    assert!(reopened_open.events.is_empty());
+    assert!(reopened_open.diagnostics.is_empty());
+    let status = reopened
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Idle);
+    assert_eq!(status.data(), &Value::Null);
+    assert_eq!(status.error(), None);
+    assert_eq!(text_at(&reopened, "root.children[1]"), Some(string("idle")));
+    assert_eq!(
+        reopened.snapshot().state().get("$title"),
+        Some(&string("Bug"))
+    );
+}
+
+#[test]
+fn mutation_run_evaluates_arguments_against_current_state() {
+    let runtime = runtime_with_tools(&["createTicket"]);
+    let source = r#"$title = "old"
+root = Stack([send])
+send = Button("Send", Action([@Set($title, "new"), @Run(newTicket)]))
+newTicket = Mutation("createTicket", {title: $title})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.effects.is_empty());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let calls = tool_calls(&triggered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments().get("title"), Some(&string("new")));
+    assert_eq!(
+        session.snapshot().state().get("$title"),
+        Some(&string("new"))
+    );
+}
+
+#[test]
+fn resolving_a_query_while_mutation_suspended_is_accepted() {
+    let runtime = runtime_with_tools(&["createTicket", "fetchStats"]);
+    let source = r#"$title = "Bug"
+root = Stack([create, statsText])
+create = Button("Create", Action([@Run(newTicket), @ToAssistant("Created")]))
+statsText = Text(stats.count + "")
+newTicket = Mutation("createTicket", {title: $title})
+stats = Query("fetchStats", {}, {count: 0})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let query_request = tool_calls(&open)[0].request_id();
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("0")));
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let mutation_request = tool_calls(&triggered)[0].request_id();
+    assert_ne!(mutation_request, query_request);
+
+    let query_resolved = session.dispatch(Command::ResolveTool {
+        request_id: query_request,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("count", number(3.0))]))),
+    });
+    assert_eq!(query_resolved.revision, 2);
+    assert!(
+        query_resolved.diagnostics.is_empty(),
+        "{:?}",
+        query_resolved.diagnostics
+    );
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("3")));
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Loading
+    );
+
+    let mutation_resolved = session.dispatch(Command::ResolveTool {
+        request_id: mutation_request,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(mutation_resolved.revision, 3);
+    assert!(
+        mutation_resolved.diagnostics.is_empty(),
+        "{:?}",
+        mutation_resolved.diagnostics
+    );
+    assert_eq!(mutation_resolved.events.len(), 1);
+    assert_eq!(
+        mutation_resolved.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "Created".to_owned(),
+            context: None,
+        }
+    );
+}
+
+#[test]
+fn source_updates_preserve_surviving_mutations_and_reset_changed_or_removed_ones() {
+    let runtime = runtime_with_tools(&["createTicket"]);
+    let source = r#"$title = "Bug"
+root = Stack([create, statusText])
+create = Button("Create", Action([@Run(newTicket)]))
+statusText = Text(newTicket.status)
+newTicket = Mutation("createTicket", {title: $title})
+"#;
+    let (mut session, _) = runtime.ready(source, PersistedMessageState::default());
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    let request_id = tool_calls(&triggered)[0].request_id();
+    session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("id", number(7.0))]))),
+    });
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Success
+    );
+
+    // Unchanged surviving mutation keeps its status while the surrounding
+    // program changes.
+    let unchanged = session.replace_source(
+        "$title = \"Bug\"\nroot = Stack([create, statusText])\ncreate = Button(\"Create\", Action([@Run(newTicket)]))\nstatusText = Text(newTicket.status)\nnewTicket = Mutation(\"createTicket\", {title: $title})\n",
+    );
+    assert_eq!(unchanged.revision, 3);
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Success
+    );
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("success"))
+    );
+
+    // Changing the mutation definition returns it to idle, and the rendered
+    // tree reflects the reset immediately.
+    let changed = session.replace_source(
+        "$title = \"Bug\"\nroot = Stack([create, statusText])\ncreate = Button(\"Create\", Action([@Run(newTicket)]))\nstatusText = Text(newTicket.status)\nnewTicket = Mutation(\"createTicket\", {title: $title, extra: 1})\n",
+    );
+    assert_eq!(changed.revision, 4);
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("status");
+    assert_eq!(status.status(), MutationState::Idle);
+    assert_eq!(status.data(), &Value::Null);
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("idle")));
+
+    // Removing the mutation prunes its ephemeral state; re-adding it starts
+    // idle again.
+    let removed = session.replace_source("root = Stack([Text(\"gone\")])\n");
+    assert_eq!(removed.revision, 5);
+    assert!(session.snapshot().mutation_statuses().is_empty());
+    let readded = session.replace_source(source);
+    assert_eq!(readded.revision, 6);
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Idle
     );
 }

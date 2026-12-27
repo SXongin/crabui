@@ -142,7 +142,7 @@ impl MutationStatus {
         self.state == MutationState::Error
     }
 
-    /// Latest success data, or null when idle, loading, or errored.
+    /// Latest success data, or null before any success or after a failure.
     pub fn data(&self) -> &Value {
         &self.data
     }
@@ -193,10 +193,7 @@ impl MutationRuntimeState {
 
     fn result_value(&self) -> Value {
         let mut object = Object::with_capacity(3);
-        object.insert(
-            "status",
-            Value::String(self.state.as_str().to_owned()),
-        );
+        object.insert("status", Value::String(self.state.as_str().to_owned()));
         object.insert("data", self.data.clone());
         let error = match &self.error {
             Some(error) => {
@@ -252,7 +249,11 @@ pub(crate) struct MutationStart {
 }
 
 impl MutationStart {
-    fn started(effects: Vec<HostEffect>, diagnostics: Vec<Diagnostic>, request_id: RequestId) -> Self {
+    fn started(
+        effects: Vec<HostEffect>,
+        diagnostics: Vec<Diagnostic>,
+        request_id: RequestId,
+    ) -> Self {
         Self {
             effects,
             diagnostics,
@@ -432,8 +433,12 @@ impl MutationRuntime {
                 .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED);
             if !has_limit {
                 diagnostics.push(
-                    Diagnostic::new(DiagnosticSource::Mutation, codes::LIMIT_EXCEEDED, message.clone())
-                        .with_statement_id(name),
+                    Diagnostic::new(
+                        DiagnosticSource::Mutation,
+                        codes::LIMIT_EXCEEDED,
+                        message.clone(),
+                    )
+                    .with_statement_id(name),
                 );
             }
             self.states[index].set_error(codes::LIMIT_EXCEEDED, message, diagnostics.clone());
@@ -478,13 +483,11 @@ impl MutationRuntime {
                 (codes::TOOL_NOT_FOUND, Some(tool)) => {
                     tool_not_found_diagnostic(name, tool, &config.tools)
                 }
-                (_, Some(tool)) if error.code() != codes::TOOL_NOT_FOUND => Diagnostic::new(
-                    DiagnosticSource::Mutation,
-                    error.code(),
-                    error.message(),
-                )
-                .with_statement_id(name)
-                .with_tool_name(tool),
+                (_, Some(tool)) if error.code() != codes::TOOL_NOT_FOUND => {
+                    Diagnostic::new(DiagnosticSource::Mutation, error.code(), error.message())
+                        .with_statement_id(name)
+                        .with_tool_name(tool)
+                }
                 _ => Diagnostic::new(DiagnosticSource::Mutation, error.code(), error.message())
                     .with_statement_id(name),
             };
@@ -499,7 +502,6 @@ impl MutationRuntime {
         self.states[index].pending_request = Some(request_id);
         self.states[index].state = MutationState::Loading;
         self.states[index].tool_name = Some(tool.clone());
-        self.states[index].diagnostics.clear();
         self.pending.insert(
             request_id,
             PendingMutation {
