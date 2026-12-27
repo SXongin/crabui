@@ -22,3 +22,9 @@ all-features = true
 crabui = { path = "../crabui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[[example]]
+name = "host_flow"
+path = "examples/host_flow.rs"
+test = true
+harness = false
