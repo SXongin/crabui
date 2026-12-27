@@ -225,7 +225,7 @@ pub(crate) enum QueryFetchOutcome {
 #[derive(Debug, Clone)]
 pub(crate) enum Resolution {
     /// The request belonged to a superseded generation and is discarded
-    /// silently.
+    /// silently. The stale id is consumed by this resolution.
     Stale,
     /// The request id is unknown or already resolved.
     Unknown,
@@ -386,10 +386,10 @@ impl QueryRuntime {
         )
     }
 
-    /// Resolves a live query request, silently classifying superseded or
-    /// unknown request ids.
+    /// Resolves a live query request, silently discarding a superseded
+    /// generation once and classifying unknown or consumed request ids.
     pub(crate) fn resolve(&mut self, request_id: RequestId, outcome: ToolOutcome) -> Resolution {
-        if self.stale.contains(&request_id) {
+        if self.stale.remove(&request_id) {
             return Resolution::Stale;
         }
         let Some(pending) = self.pending.remove(&request_id) else {
@@ -400,13 +400,11 @@ impl QueryRuntime {
             .iter()
             .position(|state| state.definition.name() == pending.query)
         else {
-            self.stale.insert(request_id);
             return Resolution::Stale;
         };
         if self.states[index].pending_request != Some(request_id)
             || self.states[index].generation != pending.generation
         {
-            self.stale.insert(request_id);
             return Resolution::Stale;
         }
         self.states[index].pending_request = None;
