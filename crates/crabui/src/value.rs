@@ -9,8 +9,10 @@
 //!
 //! JSON conversions are checked where the JSON model can hold values the
 //! OpenUI model cannot (non-finite or unrepresentable numbers, and nesting
-//! deeper than [`MAX_JSON_NESTING_DEPTH`]). JSON numbers that map exactly onto
-//! finite `f64` values round-trip, and object keys keep their insertion order.
+//! deeper than [`MAX_JSON_NESTING_DEPTH`]); serde serialization and
+//! deserialization enforce the same nesting bound. JSON numbers that map
+//! exactly onto finite `f64` values round-trip, and object keys keep their
+//! insertion order.
 //!
 //! ```
 //! use crabui::value::{Number, Value};
@@ -31,13 +33,14 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 
-/// Maximum number of nested containers accepted by JSON conversion and
-/// deserialization.
+/// Maximum number of nested containers accepted by JSON conversion,
+/// serialization, and deserialization.
 ///
 /// A leaf value sits at depth zero; each enclosing array or object adds one
-/// container level. Host-built JSON values nested deeper than this bound are
-/// rejected with [`JsonError::NestingTooDeep`] instead of recursing without
-/// bound, while conversion to JSON is iterative and accepts any finite depth.
+/// container level. Inputs or values nested deeper than this bound are rejected
+/// with [`JsonError::NestingTooDeep`] instead of recursing without bound;
+/// `Value::to_json` conversion is iterative and accepts any finite depth, while
+/// serde `Serialize` and `Deserialize` enforce this bound.
 pub const MAX_JSON_NESTING_DEPTH: usize = 128;
 
 /// Failure converting between OpenUI values and JSON numbers or values.
@@ -647,7 +650,7 @@ impl Serialize for Object {
     {
         let mut map = serializer.serialize_map(Some(self.len()))?;
         for (key, value) in self.iter() {
-            map.serialize_entry(key, value)?;
+            map.serialize_entry(key, &ValueSerialize { value, depth: 1 })?;
         }
         map.end()
     }
@@ -689,19 +692,62 @@ impl Serialize for Value {
     where
         S: Serializer,
     {
-        match self {
-            Self::Null => serializer.serialize_unit(),
-            Self::Bool(value) => serializer.serialize_bool(*value),
-            Self::Number(value) => value.serialize(serializer),
-            Self::String(value) => serializer.serialize_str(value),
-            Self::Array(values) => {
+        ValueSerialize {
+            value: self,
+            depth: 0,
+        }
+        .serialize(serializer)
+    }
+}
+
+struct ValueSerialize<'a> {
+    value: &'a Value,
+    depth: usize,
+}
+
+impl Serialize for ValueSerialize<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.value {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::Number(value) => value.serialize(serializer),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::Array(values) => {
+                if self.depth >= MAX_JSON_NESTING_DEPTH {
+                    return Err(<S::Error as serde::ser::Error>::custom(
+                        JsonError::NestingTooDeep,
+                    ));
+                }
                 let mut sequence = serializer.serialize_seq(Some(values.len()))?;
                 for value in values {
-                    sequence.serialize_element(value)?;
+                    sequence.serialize_element(&ValueSerialize {
+                        value,
+                        depth: self.depth + 1,
+                    })?;
                 }
                 sequence.end()
             }
-            Self::Object(object) => object.serialize(serializer),
+            Value::Object(object) => {
+                if self.depth >= MAX_JSON_NESTING_DEPTH {
+                    return Err(<S::Error as serde::ser::Error>::custom(
+                        JsonError::NestingTooDeep,
+                    ));
+                }
+                let mut map = serializer.serialize_map(Some(object.len()))?;
+                for (key, value) in object.iter() {
+                    map.serialize_entry(
+                        key,
+                        &ValueSerialize {
+                            value,
+                            depth: self.depth + 1,
+                        },
+                    )?;
+                }
+                map.end()
+            }
         }
     }
 }
