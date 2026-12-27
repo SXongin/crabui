@@ -829,3 +829,238 @@ fn forms_cannot_contain_forms_tables_or_charts() {
         "form cannot be nested",
     );
 }
+
+#[test]
+fn table_columns_must_be_a_non_empty_array_of_unique_named_columns() {
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "rows": []
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].columns",
+        "table.columns",
+        "table.columns must be a non-empty array",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [],
+        "rows": []
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].columns",
+        "table.columns",
+        "table.columns must be a non-empty array",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [7],
+        "rows": []
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].columns[0]",
+        "table.columns",
+        "table column must be a JSON object",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"display_name": "Task"}],
+        "rows": []
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].columns[0].name",
+        "table.columns",
+        "table column name must be a non-empty string",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"name": "c0"}, {"name": "c0"}],
+        "rows": []
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].columns[1].name",
+        "table.columns",
+        "duplicate table column name \"c0\"",
+    );
+}
+
+#[test]
+fn table_page_size_must_be_an_integer_in_range() {
+    for page_size in [json!(0), json!(11), json!(1.5), json!("3"), Value::Null] {
+        let table = json!({
+            "tag": "table",
+            "page_size": page_size,
+            "columns": [{"name": "c0"}],
+            "rows": []
+        });
+        assert_single_issue(
+            body_card(table),
+            "$.body.elements[0].page_size",
+            "table.page_size",
+            "table.page_size must be an integer in 1..=10",
+        );
+    }
+
+    let missing = json!({
+        "tag": "table",
+        "columns": [{"name": "c0"}],
+        "rows": []
+    });
+    assert_single_issue(
+        body_card(missing),
+        "$.body.elements[0].page_size",
+        "table.page_size",
+        "table.page_size must be an integer in 1..=10",
+    );
+
+    for page_size in [1, 10] {
+        let table = json!({
+            "tag": "table",
+            "page_size": page_size,
+            "columns": [{"name": "c0"}],
+            "rows": []
+        });
+        assert!(validate_feishu(&card(body_card(table))).is_ok());
+    }
+}
+
+#[test]
+fn table_rows_must_be_objects_consistent_with_columns() {
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"name": "c0"}]
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].rows",
+        "table.rows",
+        "table.rows must be an array",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"name": "c0"}],
+        "rows": ["bad"]
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].rows[0]",
+        "table.row",
+        "table row must be a JSON object",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"name": "c0"}, {"name": "c1"}],
+        "rows": [{"c0": "a"}]
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].rows[0]",
+        "table.row",
+        "table row is missing column \"c1\"",
+    );
+
+    let table = json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"name": "c0"}],
+        "rows": [{"c0": "a", "c9": "b"}]
+    });
+    assert_single_issue(
+        body_card(table),
+        "$.body.elements[0].rows[0]",
+        "table.row",
+        "table row has unknown column \"c9\"",
+    );
+
+    assert!(validate_feishu(&card(body_card(valid_table()))).is_ok());
+}
+
+#[test]
+fn table_cap_is_five_across_the_card() {
+    let mut elements: Vec<Value> = (0..5).map(|_| valid_table()).collect();
+    assert!(validate_feishu(&card(body_card_many(elements.clone()))).is_ok());
+
+    elements.push(json!({
+        "tag": "column_set",
+        "columns": [{"tag": "column", "elements": [valid_table()]}]
+    }));
+    assert_single_issue(
+        body_card_many(elements),
+        "$",
+        "table.count",
+        "card has 6 tables (max 5)",
+    );
+}
+
+#[test]
+fn chart_spec_and_type_are_validated() {
+    assert_single_issue(
+        body_card(json!({"tag": "chart"})),
+        "$.body.elements[0].chart_spec",
+        "chart",
+        "chart.chart_spec must be a JSON object",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "chart", "chart_spec": []})),
+        "$.body.elements[0].chart_spec",
+        "chart",
+        "chart.chart_spec must be a JSON object",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "chart", "chart_spec": {"type": "radar"}})),
+        "$.body.elements[0].chart_spec.type",
+        "chart.type",
+        "chart_spec.type must be one of \"bar\", \"line\", \"area\", or \"pie\"",
+    );
+
+    assert_single_issue(
+        body_card(json!({"tag": "chart", "chart_spec": {}})),
+        "$.body.elements[0].chart_spec.type",
+        "chart.type",
+        "chart_spec.type must be one of \"bar\", \"line\", \"area\", or \"pie\"",
+    );
+
+    for chart_type in ["bar", "line", "area", "pie"] {
+        let chart = json!({
+            "tag": "chart",
+            "chart_spec": {"type": chart_type}
+        });
+        assert!(validate_feishu(&card(body_card(chart))).is_ok());
+    }
+}
+
+#[test]
+fn chart_cap_is_five_across_the_card() {
+    let mut elements: Vec<Value> = (0..5)
+        .map(|_| json!({"tag": "chart", "chart_spec": {"type": "bar"}}))
+        .collect();
+    assert!(validate_feishu(&card(body_card_many(elements.clone()))).is_ok());
+
+    elements.push(json!({"tag": "chart", "chart_spec": {"type": "pie"}}));
+    assert_single_issue(
+        body_card_many(elements),
+        "$",
+        "chart.count",
+        "card has 6 charts (max 5)",
+    );
+}
