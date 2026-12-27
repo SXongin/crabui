@@ -52,8 +52,6 @@ struct SuspendedPlan {
     remaining: Vec<ActionStep>,
     request_id: RequestId,
     location: InstancePath,
-    form_index: Option<usize>,
-    analysis: Analysis,
 }
 
 impl Session {
@@ -346,11 +344,19 @@ impl Session {
                 MutationResolution::Success => {
                     let previous_revision = self.revision;
                     let resolved_mutations = mutations.clone();
+                    // Any allowed re-render while the plan was suspended (for
+                    // example resolving a pending query) may have changed form
+                    // names, field membership, and query-derived field values,
+                    // so re-derive form analysis from the current tree before
+                    // resuming remaining steps and emitting their events.
+                    let analysis =
+                        Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile);
+                    let form_index = analysis.nearest_form_for(&suspended.location);
                     let outcome = self.run_plan_steps(
                         suspended.remaining,
                         &suspended.location,
-                        &suspended.analysis,
-                        suspended.form_index,
+                        &analysis,
+                        form_index,
                         self.persisted.clone(),
                         self.queries.clone(),
                         mutations,
@@ -887,8 +893,6 @@ impl Session {
                                     remaining: steps[index + 1..].to_vec(),
                                     request_id,
                                     location: location.clone(),
-                                    form_index,
-                                    analysis: analysis.clone(),
                                 });
                             }
                             return outcome;
