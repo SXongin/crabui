@@ -58,3 +58,20 @@ fn host_integration_guide_maps_handoff_responsibilities() {
         );
     }
 }
+
+#[test]
+fn root_readme_documentation_list_links_host_integration_guide() {
+    let readme = read_repo("README.md");
+    let documentation = readme
+        .split("## Documentation")
+        .nth(1)
+        .expect("root README must have a Documentation section");
+    assert!(
+        documentation
+            .lines()
+            .any(|line| line.contains("](docs/host-integration.md)")),
+        "root README Documentation list must link docs/host-integration.md"
+    );
+    assert!(documentation.contains("docs/design.md"));
+    assert!(documentation.contains("docs/feishu.md"));
+}
