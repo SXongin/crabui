@@ -800,3 +800,46 @@ fn query_defaults_follow_state_and_set_actions_trigger_dependency_fetches() {
     assert!(!status.refetching());
     assert_eq!(status.latest_data(), None);
 }
+
+#[test]
+fn superseding_a_pending_fetch_before_first_success_discards_the_old_request() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "$status = \"open\"\nroot = Stack([statusField, Text(tickets.rows[0].title)])\nstatusField = Input(\"status\", \"Status\", $status)\ntickets = Query(\"listTickets\", {status: $status}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let first = tool_calls(&open)[0].request_id();
+    let changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("closed"),
+    });
+    assert_eq!(changed.revision, 1);
+    let calls = tool_calls(&changed);
+    assert_eq!(calls.len(), 1);
+    let second = calls[0].request_id();
+    assert_ne!(first, second);
+    assert_eq!(calls[0].arguments().get("status"), Some(&string("closed")));
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("default"))
+    );
+
+    let before = session.snapshot().clone();
+    let stale = session.dispatch(Command::ResolveTool {
+        request_id: first,
+        outcome: ToolOutcome::Success(error_row(b"Stale")),
+    });
+    assert_eq!(stale.revision, 1);
+    assert!(stale.diagnostics.is_empty());
+    assert!(stale.effects.is_empty());
+    assert_eq!(session.snapshot(), &before);
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("default"))
+    );
+
+    let current = session.dispatch(Command::ResolveTool {
+        request_id: second,
+        outcome: ToolOutcome::Success(error_row(b"Fresh")),
+    });
+    assert_eq!(current.revision, 2);
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("Fresh")));
+}
