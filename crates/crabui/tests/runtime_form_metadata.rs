@@ -245,3 +245,47 @@ fn reference_profile_descriptors_keep_optional_metadata_absent() {
     assert_eq!(field.label(), None);
     assert_eq!(field.options(), None);
 }
+
+fn numeric_binding_library() -> ValidatedLibrary {
+    let text = load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value["schema"]["$defs"]["Input"]["properties"]["value"] = json!({ "type": "number" });
+    value["components"]["Input"]["signature"] =
+        json!("Input(name: string, placeholder?: string, value?: $binding<number>, rules?: {})");
+    LibrarySpec::from_json_value(value)
+        .expect("numeric-binding library spec")
+        .validate()
+        .expect("valid numeric-binding library")
+}
+
+#[test]
+fn binding_derived_numeric_field_accepts_state_binding() {
+    let library = numeric_binding_library();
+    let profile = RuntimeProfile::new()
+        .with_form_component("Form", "name")
+        .with_field(
+            FieldComponentProfile::from_binding("Input", "value", "number")
+                .with_label_prop("placeholder"),
+        );
+    let mut config = RuntimeConfig::default();
+    config.profile = profile;
+    let runtime = Runtime::new(library, config).expect("numeric field profile is valid");
+
+    let source = "$count = 3\nroot = Form(\"counter\", [Input(\"ignored\", \"Count\", $count)])\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let forms = session.snapshot().forms();
+    assert_eq!(forms.len(), 1, "{forms:?}");
+    assert_eq!(forms[0].name(), "counter");
+    let field = &forms[0].fields()[0];
+    assert_eq!(field.name(), "count");
+    assert_eq!(field.target_variable(), Some("$count"));
+    assert!(field.binding());
+    assert_eq!(field.component_type(), "number");
+    assert_eq!(field.label(), Some("Count"));
+    assert_eq!(
+        session.snapshot().field_values()[0].value(),
+        &crabui::Value::Number(crabui::Number::new(3.0).expect("finite"))
+    );
+}

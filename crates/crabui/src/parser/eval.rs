@@ -3102,7 +3102,9 @@ impl Evaluator<'_> {
                 PropResolution::Omit
             }
             Some(result) => {
-                if schema_matches(self.library, &prop.schema, &result.node) {
+                let matched = (prop.binding && matches!(&result.node, Node::Binding(_)))
+                    || schema_matches(self.library, &prop.schema, &result.node);
+                if matched {
                     let node = self.validate_array_items(component, prop, hint, result.node, ctx);
                     PropResolution::Keep(node)
                 } else {
