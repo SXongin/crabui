@@ -527,9 +527,9 @@ fn invalid_and_unresolved_action_steps_become_noops_while_later_steps_run() {
 }
 
 #[test]
-fn unknown_run_target_is_a_step_noop_and_later_steps_still_run() {
+fn missing_run_target_stops_plan_with_runtime_error_and_no_later_steps() {
     let runtime = reference_runtime();
-    let source = "$note = \"kept\"\nroot = Stack([go])\nhelper = $note\ngo = Button(\"Go\", Action([@Run(helper), @ToAssistant(\"done\")]))\n";
+    let source = "$note = \"kept\"\nroot = Stack([go])\ngo = Button(\"Go\", Action([@Run(ghost), @ToAssistant(\"after\"), @Set($note, \"changed\")]))\n";
     let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
     assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
 
@@ -539,15 +539,39 @@ fn unknown_run_target_is_a_step_noop_and_later_steps_still_run() {
     assert_eq!(outcome.mode, RuntimeMode::Ready);
     assert_eq!(outcome.revision, 1);
     assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
-    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
-    assert_eq!(outcome.events.len(), 1, "{:?}", outcome.events);
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+    let diagnostic = &outcome.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "runtime-error");
+    assert_eq!(diagnostic.statement_id(), Some("ghost"));
+    assert_eq!(diagnostic.message(), "unknown run target \"ghost\"");
     assert_eq!(
-        outcome.events[0].kind(),
-        &HostEventKind::ContinueConversation {
-            message: "done".to_owned(),
-            context: None,
-        }
+        session.snapshot().state().get("$note"),
+        Some(&string("kept"))
     );
+}
+
+#[test]
+fn non_query_run_value_target_stops_plan_with_runtime_error_and_no_later_steps() {
+    let runtime = reference_runtime();
+    let source = "$note = \"kept\"\nroot = Stack([go])\nhelper = $note\ngo = Button(\"Go\", Action([@Run(helper), @ToAssistant(\"after\"), @Set($note, \"changed\")]))\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.mode, RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 1);
+    assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+    let diagnostic = &outcome.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "runtime-error");
+    assert_eq!(diagnostic.statement_id(), Some("helper"));
+    assert_eq!(diagnostic.message(), "unknown run target \"helper\"");
     assert_eq!(
         session.snapshot().state().get("$note"),
         Some(&string("kept"))
