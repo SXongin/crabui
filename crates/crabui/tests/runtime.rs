@@ -669,6 +669,45 @@ fn fatal_merge_preserves_stored_source_for_subsequent_edits() {
 }
 
 #[test]
+fn streaming_source_stops_growing_when_parser_latches_on_source_limit() {
+    let library = load_validated_library();
+    let mut config = RuntimeConfig::default();
+    config.limits = crabui::Limits::default().with_max_source_bytes(32);
+    let runtime = Runtime::new(library, config).expect("valid runtime");
+
+    let (mut session, _) = runtime.streaming();
+    let first = "$v = 1\n";
+    let initial = session.push_source(first);
+    assert_eq!(initial.revision, 1);
+    assert_eq!(session.source(), first);
+
+    let crossed = "root = Stack([Text(\"this chunk crosses the byte limit\")])\n";
+    assert!(first.len() + crossed.len() > 32);
+    let latched = session.push_source(crossed);
+    assert_eq!(latched.revision, 2);
+    assert!(
+        latched
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded")
+    );
+    assert!(
+        session.source() == first,
+        "source must mirror the parser and ignore the latched chunk"
+    );
+    assert!(session.source().len() <= 32);
+
+    let huge = "x".repeat(1_048_576);
+    let ignored = session.push_source(&huge);
+    assert_eq!(ignored.revision, 3);
+    assert!(
+        session.source() == first,
+        "source must not grow after the parser latched"
+    );
+    assert!(session.source().len() <= 32);
+}
+
+#[test]
 fn persisted_state_is_opaque_cloneable_default_serializable_and_debuggable() {
     fn assert_traits<T>()
     where
