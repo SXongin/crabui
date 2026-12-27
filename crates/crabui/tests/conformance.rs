@@ -1508,14 +1508,14 @@ fn run_fixture(
             }
         }
     }
-    if let Some(interaction_outcome) = run_interaction_fixture(case, library, functions) {
-        if let ConformanceOutcome::Fail(interaction_mismatches) = interaction_outcome {
-            mismatches.extend(
-                interaction_mismatches
-                    .into_iter()
-                    .map(|mismatch| format!("interaction: {mismatch}")),
-            );
-        }
+    if let Some(ConformanceOutcome::Fail(interaction_mismatches)) =
+        run_interaction_fixture(case, library, functions)
+    {
+        mismatches.extend(
+            interaction_mismatches
+                .into_iter()
+                .map(|mismatch| format!("interaction: {mismatch}")),
+        );
     }
     if mismatches.is_empty() {
         ConformanceOutcome::Pass
