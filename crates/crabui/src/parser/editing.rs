@@ -1,6 +1,6 @@
 //! Span-preserving incremental statement merging (`language.md` §7).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, Span, codes};
@@ -11,7 +11,7 @@ use crate::value::Object;
 use super::evaluated::EvaluatedTree;
 use super::source::{self, PreparedSource};
 use super::syntax::{Expr, Literal, StatementAst};
-use super::{ProgramSnapshot, boundary};
+use super::{ProgramSnapshot, StatementKind, boundary, eval};
 
 /// The result of merging an edit-mode patch into a stored program.
 ///
@@ -64,6 +64,20 @@ struct Edit {
     replacement: String,
 }
 
+enum MergedOrigin {
+    Current {
+        raw_span: Span,
+        replacement: Option<String>,
+    },
+    Added(String),
+}
+
+struct MergedStatement {
+    name: String,
+    ast: StatementAst,
+    origin: MergedOrigin,
+}
+
 /// Merges an edit-mode patch into a stored program by statement name.
 ///
 /// Both texts are prepared per `language.md` §1.2 and split with the shared
@@ -106,6 +120,7 @@ fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeR
     let patch_last = last_indices(&patch_statements);
 
     let mut edits: Vec<Edit> = Vec::new();
+    let mut merged: Vec<MergedStatement> = Vec::new();
 
     // Earlier duplicates are dropped so the merged program has each name once.
     for (index, statement) in current_statements.iter().enumerate() {
@@ -123,16 +138,27 @@ fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeR
             if is_null_literal(&patch_statement.ast.expr) {
                 edits.push(deletion_edit(current, statement.raw_span));
             } else {
-                edits.push(Edit {
-                    start: statement.raw_span.start().min(current.len()),
-                    end: statement.raw_span.end().min(current.len()),
-                    replacement: patch_statement.text.clone(),
+                merged.push(MergedStatement {
+                    name: statement.name().to_owned(),
+                    ast: patch_statement.ast.clone(),
+                    origin: MergedOrigin::Current {
+                        raw_span: statement.raw_span,
+                        replacement: Some(patch_statement.text.clone()),
+                    },
                 });
             }
+        } else {
+            merged.push(MergedStatement {
+                name: statement.name().to_owned(),
+                ast: statement.ast.clone(),
+                origin: MergedOrigin::Current {
+                    raw_span: statement.raw_span,
+                    replacement: None,
+                },
+            });
         }
     }
 
-    let mut appended: Vec<&str> = Vec::new();
     for (index, statement) in patch_statements.iter().enumerate() {
         if patch_last.get(statement.name()) != Some(&index) {
             continue;
@@ -141,7 +167,39 @@ fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeR
             continue;
         }
         if !current_last.contains_key(statement.name()) {
-            appended.push(statement.text.as_str());
+            merged.push(MergedStatement {
+                name: statement.name().to_owned(),
+                ast: statement.ast.clone(),
+                origin: MergedOrigin::Added(statement.text.clone()),
+            });
+        }
+    }
+
+    let garbage_collected = garbage_collected_names(&merged);
+
+    let mut appended: Vec<String> = Vec::new();
+    for statement in merged {
+        let removed = garbage_collected.contains(&statement.name);
+        match statement.origin {
+            MergedOrigin::Current {
+                raw_span,
+                replacement,
+            } => {
+                if removed {
+                    edits.push(deletion_edit(current, raw_span));
+                } else if let Some(text) = replacement {
+                    edits.push(Edit {
+                        start: raw_span.start().min(current.len()),
+                        end: raw_span.end().min(current.len()),
+                        replacement: text,
+                    });
+                }
+            }
+            MergedOrigin::Added(text) => {
+                if !removed {
+                    appended.push(text);
+                }
+            }
         }
     }
 
@@ -168,6 +226,56 @@ fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeR
         merged_source,
         program,
     }
+}
+
+fn garbage_collected_names(merged: &[MergedStatement]) -> HashSet<String> {
+    if !merged.iter().any(|statement| statement.name == "root") {
+        return HashSet::new();
+    }
+    let names: HashSet<&str> = merged
+        .iter()
+        .map(|statement| statement.name.as_str())
+        .collect();
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    reachable.insert("root".to_owned());
+    queue.push_back("root".to_owned());
+
+    let enqueue_references =
+        |expr: &Expr, reachable: &mut HashSet<String>, queue: &mut VecDeque<String>| {
+            let mut references = Vec::new();
+            eval::collect_expr_references(expr, &mut references);
+            for reference in references {
+                if reference.starts_with('$') || !names.contains(reference.as_str()) {
+                    continue;
+                }
+                if reachable.insert(reference.clone()) {
+                    queue.push_back(reference);
+                }
+            }
+        };
+
+    for statement in merged {
+        if matches!(
+            statement.ast.kind,
+            StatementKind::Query | StatementKind::Mutation
+        ) {
+            enqueue_references(&statement.ast.expr, &mut reachable, &mut queue);
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        let Some(statement) = merged.iter().find(|statement| statement.name == name) else {
+            continue;
+        };
+        enqueue_references(&statement.ast.expr, &mut reachable, &mut queue);
+    }
+    merged
+        .iter()
+        .filter(|statement| {
+            statement.ast.kind == StatementKind::Value && !reachable.contains(&statement.name)
+        })
+        .map(|statement| statement.name.clone())
+        .collect()
 }
 
 fn last_indices(statements: &[EditStatement]) -> HashMap<&str, usize> {

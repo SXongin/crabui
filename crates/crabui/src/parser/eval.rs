@@ -2176,7 +2176,7 @@ fn literal_value(literal: &Literal) -> Value {
     }
 }
 
-fn collect_expr_references(expr: &Expr, out: &mut Vec<String>) {
+pub(super) fn collect_expr_references(expr: &Expr, out: &mut Vec<String>) {
     let mut bound = Vec::new();
     collect_expr_references_scoped(expr, &mut bound, out);
 }
