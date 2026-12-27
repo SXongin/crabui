@@ -10,6 +10,7 @@ use common::{
     compare_expected_result, discover_area_fixture_ids, discover_fixture_ids, discover_fixtures,
     load_validated_library, load_xfail_manifest, strict_xfail_accounting,
 };
+use crabui::diagnostics::codes;
 use crabui::parser::{
     ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot, StreamParser,
     merge_statements, parse, parse_with, parse_with_functions,
@@ -763,6 +764,83 @@ fn fixture_functions() -> CustomFunctions {
     functions
 }
 
+fn streaming_mismatches(
+    case: &FixtureCase,
+    chunks: &[String],
+    expected: &Value,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+) -> Vec<String> {
+    let joined = chunks.join("");
+    let mut mismatches = Vec::new();
+    let mut stream = StreamParser::with_functions(library, functions);
+    let mut snapshots = Vec::with_capacity(chunks.len());
+    let mut prefix = String::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        prefix.push_str(chunk);
+        let snapshot = stream.push(chunk);
+        if snapshot
+            .program()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::PARSE_EXCEPTION)
+        {
+            mismatches.push(format!(
+                "streamed preview after chunk {} contains parse-exception for {}",
+                index + 1,
+                case.id()
+            ));
+        }
+        let mut fresh = StreamParser::with_functions(library, functions);
+        let fresh_snapshot = fresh.push(&prefix);
+        if snapshot != fresh_snapshot {
+            mismatches.push(format!(
+                "streamed preview after chunk {} is not chunk-split invariant for {}",
+                index + 1,
+                case.id()
+            ));
+        }
+        snapshots.push(snapshot);
+    }
+    if let Some(last_preview) = snapshots.last() {
+        let preview_actual = program_summary(last_preview.program());
+        for mismatch in compare_expected_result(expected, &preview_actual) {
+            mismatches.push(format!("streamed final preview: {mismatch}"));
+        }
+    }
+
+    let streamed = stream.finish();
+    if streamed
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.code() == codes::PARSE_EXCEPTION)
+    {
+        mismatches.push(format!(
+            "streamed finish contains parse-exception for {}",
+            case.id()
+        ));
+    }
+    let streamed_actual = program_summary(&streamed);
+    for mismatch in compare_expected_result(expected, &streamed_actual) {
+        mismatches.push(format!("streamed finish: {mismatch}"));
+    }
+
+    let batch = parse_with_functions(&joined, library, functions);
+    let batch_actual = program_summary(&batch);
+    for mismatch in compare_expected_result(expected, &batch_actual) {
+        mismatches.push(format!("batch parse: {mismatch}"));
+    }
+    if case.id().contains("roundtrip") {
+        mismatches.extend(roundtrip_mismatches(
+            case, &streamed, library, functions, "streamed",
+        ));
+        mismatches.extend(roundtrip_mismatches(
+            case, &batch, library, functions, "batch",
+        ));
+    }
+    mismatches
+}
+
 fn run_fixture(
     case: &FixtureCase,
     library: &ValidatedLibrary,
@@ -835,30 +913,9 @@ fn run_fixture(
                 }
             }
             FixtureInput::Chunks(chunks) => {
-                let joined = chunks.join("");
-                let mut stream = StreamParser::new(library);
-                for chunk in &chunks {
-                    stream.push(chunk);
-                }
-                let streamed = stream.finish();
-                let streamed_actual = program_summary(&streamed);
-                for mismatch in compare_expected_result(&expected, &streamed_actual) {
-                    mismatches.push(format!("streamed finish: {mismatch}"));
-                }
-
-                let batch = parse_with_functions(&joined, library, functions);
-                let batch_actual = program_summary(&batch);
-                for mismatch in compare_expected_result(&expected, &batch_actual) {
-                    mismatches.push(format!("batch parse: {mismatch}"));
-                }
-                if case.id().contains("roundtrip") {
-                    mismatches.extend(roundtrip_mismatches(
-                        case, &streamed, library, functions, "streamed",
-                    ));
-                    mismatches.extend(roundtrip_mismatches(
-                        case, &batch, library, functions, "batch",
-                    ));
-                }
+                mismatches.extend(streaming_mismatches(
+                    case, &chunks, &expected, library, functions,
+                ));
             }
         }
     }
@@ -985,6 +1042,47 @@ fn program_adapter_reports_deterministic_results_for_every_fixture() {
             );
         }
     }
+}
+
+#[test]
+fn streaming_preview_check_catches_mismatched_final_preview() {
+    let library = load_validated_library();
+    let functions = fixture_functions();
+    let case = discover_fixtures()
+        .into_iter()
+        .find(|case| case.id() == "streaming/006-truncated-string-escape")
+        .expect("streaming/006 fixture");
+    let chunks = case.chunks().expect("streaming fixture chunks");
+    let expected = case.expected().expect("streaming fixture expected");
+
+    assert!(
+        streaming_mismatches(&case, &chunks, &expected, &library, &functions).is_empty(),
+        "matching fixture must pass streaming preview checks"
+    );
+
+    let mut wrong_incomplete = expected.clone();
+    wrong_incomplete["incomplete"] = json!(
+        !expected["incomplete"]
+            .as_bool()
+            .expect("boolean incomplete")
+    );
+    let mismatches = streaming_mismatches(&case, &chunks, &wrong_incomplete, &library, &functions);
+    assert!(
+        mismatches.iter().any(|line| {
+            line.starts_with("streamed final preview:") && line.contains("incomplete")
+        }),
+        "mismatched incomplete preview must fail: {mismatches:#?}"
+    );
+
+    let mut wrong_root = expected.clone();
+    wrong_root["root"]["props"]["children"][0]["props"]["text"] = json!("broken");
+    let mismatches = streaming_mismatches(&case, &chunks, &wrong_root, &library, &functions);
+    assert!(
+        mismatches
+            .iter()
+            .any(|line| line.starts_with("streamed final preview: root:")),
+        "mismatched root preview must fail: {mismatches:#?}"
+    );
 }
 
 #[test]
