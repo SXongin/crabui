@@ -1398,3 +1398,99 @@ fn snapshot_query_diagnostics_are_ordered_by_path_then_code() {
         "runtime-error"
     );
 }
+
+#[test]
+fn unresolved_repeated_refreshes_keep_superseded_request_retention_bounded() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.diagnostics.len(), 0);
+    let mut requests = vec![tool_calls(&open)[0].request_id()];
+    let persisted_before = session.persisted_state();
+
+    // Leave every request unresolved while repeatedly superseding the live
+    // generation. The retained superseded-id window is bounded, so this must
+    // stay memory-bounded while leaving visible state untouched.
+    let cycles = 256;
+    for cycle in 0..cycles {
+        let refreshed = session.dispatch(Command::Refresh {
+            query: "tickets".to_owned(),
+        });
+        assert_eq!(refreshed.revision, cycle + 1);
+        assert!(
+            refreshed.diagnostics.is_empty(),
+            "{:?}",
+            refreshed.diagnostics
+        );
+        assert!(refreshed.events.is_empty(), "{:?}", refreshed.events);
+        let calls = tool_calls(&refreshed);
+        assert_eq!(calls.len(), 1);
+        requests.push(calls[0].request_id());
+        assert_eq!(
+            text_at(&session, "root.children[0]"),
+            Some(string("default"))
+        );
+        assert_eq!(session.persisted_state(), persisted_before);
+    }
+    let final_revision = cycles;
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(status.loading());
+    assert_eq!(status.generation(), cycles + 1);
+    assert_eq!(status.latest_data(), None);
+
+    let before = session.snapshot().clone();
+
+    // The oldest superseded id has been evicted from the bounded retention
+    // window and takes the unknown-request diagnostic no-op path.
+    let evicted = session.dispatch(Command::ResolveTool {
+        request_id: requests[0],
+        outcome: ToolOutcome::Success(error_row(b"Evicted")),
+    });
+    assert_eq!(evicted.revision, final_revision);
+    assert!(evicted.effects.is_empty());
+    assert!(evicted.events.is_empty());
+    assert_eq!(evicted.diagnostics.len(), 1);
+    assert_eq!(
+        evicted.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(evicted.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
+
+    // A recently superseded id still inside the retained window is discarded
+    // silently without changing state, and is consumed once.
+    let recent = requests[requests.len() - 2];
+    let stale = session.dispatch(Command::ResolveTool {
+        request_id: recent,
+        outcome: ToolOutcome::Success(error_row(b"Stale")),
+    });
+    assert_eq!(stale.revision, final_revision);
+    assert!(stale.effects.is_empty());
+    assert!(stale.events.is_empty());
+    assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+    assert_eq!(session.snapshot(), &before);
+
+    let repeated = session.dispatch(Command::ResolveTool {
+        request_id: recent,
+        outcome: ToolOutcome::Success(error_row(b"Again")),
+    });
+    assert_eq!(repeated.revision, final_revision);
+    assert!(repeated.effects.is_empty());
+    assert!(repeated.events.is_empty());
+    assert_eq!(repeated.diagnostics.len(), 1);
+    assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
+
+    // The surviving live request still resolves and updates state normally.
+    let live_id = *requests.last().expect("live request");
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: live_id,
+        outcome: ToolOutcome::Success(error_row(b"Fresh")),
+    });
+    assert_eq!(live.revision, final_revision + 1);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert!(live.effects.is_empty());
+    assert!(live.events.is_empty());
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
+    assert_eq!(session.persisted_state(), persisted_before);
+}

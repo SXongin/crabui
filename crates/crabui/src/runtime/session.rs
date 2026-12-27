@@ -6,9 +6,9 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::effects::{Command, HostEffect, HostEvent, HostEventKind, RequestId, ToolOutcome};
 use crate::library::ValidatedLibrary;
 use crate::parser::{
-    ActionPlan, ActionStep, ComponentInstance, EvalState, EvaluatedTree, InstancePath, Node,
-    ProgramSnapshot, QueryStatement, RuntimeProgram, StreamParser, merge_statements_with_options,
-    parse_with_state_and_limits,
+    ActionPlan, ActionStep, ComponentInstance, EvalBudget, EvalState, EvaluatedTree, InstancePath,
+    Node, ProgramSnapshot, QueryStatement, RuntimeProgram, StreamParser,
+    merge_statements_with_options, parse_with_state_and_limits_and_budget,
 };
 use crate::value::{Object, Value};
 
@@ -99,7 +99,8 @@ impl Session {
         let mut persisted = persisted;
         persisted.mark_loaded_non_pristine();
         let seed = persisted.eval_state();
-        let program = parse_program(&library, &config, source, &seed);
+        let mut budget = EvalBudget::new(&config.limits);
+        let program = parse_program(&library, &config, source, &seed, &mut budget);
         let snapshot = empty_snapshot(RuntimeMode::Ready, 0);
         let mut session = Self {
             library,
@@ -128,6 +129,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             0,
+            &mut budget,
         );
         (session, outcome)
     }
@@ -193,6 +195,7 @@ impl Session {
         let persisted = PersistedMessageState::default();
         let next_request_id = self.next_request_id;
         let next_revision = self.revision.saturating_add(1);
+        let mut budget = EvalBudget::new(&self.config.limits);
         self.commit_ready(
             program,
             QueryRuntime::new(),
@@ -203,6 +206,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             next_revision,
+            &mut budget,
         )
     }
 
@@ -226,12 +230,13 @@ impl Session {
         }
         let queries = self.queries.clone();
         let mut mutations = self.mutations.clone();
+        let mut budget = EvalBudget::new(&self.config.limits);
         let seed = self.eval_seed(&self.persisted, &queries, &mutations);
-        let mut program = parse_program(&self.library, &self.config, source, &seed);
+        let mut program = parse_program(&self.library, &self.config, source, &seed, &mut budget);
         let definitions = program.runtime_program().mutations().to_vec();
         if mutations.synchronize(&definitions) {
             let seed = self.eval_seed(&self.persisted, &queries, &mutations);
-            program = parse_program(&self.library, &self.config, source, &seed);
+            program = parse_program(&self.library, &self.config, source, &seed, &mut budget);
         }
         self.source = source.to_owned();
         let persisted = self.persisted.clone();
@@ -247,6 +252,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             next_revision,
+            &mut budget,
         )
     }
 
@@ -271,6 +277,7 @@ impl Session {
         }
         let queries = self.queries.clone();
         let mut mutations = self.mutations.clone();
+        let mut budget = EvalBudget::new(&self.config.limits);
         let seed = self.eval_seed(&self.persisted, &queries, &mutations);
         let merged = merge_statements_with_options(
             &self.source,
@@ -279,6 +286,7 @@ impl Session {
             &self.config.limits,
             &self.config.custom_functions,
             &seed,
+            &mut budget,
         );
         let fatal = merged.is_fatal();
         if !fatal {
@@ -289,7 +297,13 @@ impl Session {
             let definitions = program.runtime_program().mutations().to_vec();
             if mutations.synchronize(&definitions) {
                 let seed = self.eval_seed(&self.persisted, &queries, &mutations);
-                program = parse_program(&self.library, &self.config, &self.source, &seed);
+                program = parse_program(
+                    &self.library,
+                    &self.config,
+                    &self.source,
+                    &seed,
+                    &mut budget,
+                );
             }
         }
         let persisted = self.persisted.clone();
@@ -305,6 +319,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             next_revision,
+            &mut budget,
         )
     }
 
@@ -352,6 +367,7 @@ impl Session {
                     let analysis =
                         Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile);
                     let form_index = analysis.nearest_form_for(&suspended.location);
+                    let mut plan_budget = EvalBudget::new(&self.config.limits);
                     let outcome = self.run_plan_steps(
                         suspended.remaining,
                         &suspended.location,
@@ -361,14 +377,22 @@ impl Session {
                         self.queries.clone(),
                         mutations,
                         self.next_request_id,
+                        &mut plan_budget,
+                        true,
                     );
                     if outcome.revision == previous_revision {
                         let persisted = self.persisted.clone();
                         let next_request_id = self.next_request_id;
                         let queries = self.queries.clone();
                         let seed = self.eval_seed(&persisted, &queries, &resolved_mutations);
-                        let program =
-                            parse_program(&self.library, &self.config, &self.source, &seed);
+                        let mut commit_budget = EvalBudget::new(&self.config.limits);
+                        let program = parse_program(
+                            &self.library,
+                            &self.config,
+                            &self.source,
+                            &seed,
+                            &mut commit_budget,
+                        );
                         let next_revision = self.revision.saturating_add(1);
                         return self.commit_ready(
                             program,
@@ -380,6 +404,7 @@ impl Session {
                             Vec::new(),
                             outcome.diagnostics,
                             next_revision,
+                            &mut commit_budget,
                         );
                     }
                     return outcome;
@@ -388,8 +413,15 @@ impl Session {
                     let persisted = self.persisted.clone();
                     let next_request_id = self.next_request_id;
                     let queries = self.queries.clone();
+                    let mut budget = EvalBudget::new(&self.config.limits);
                     let seed = self.eval_seed(&persisted, &queries, &mutations);
-                    let program = parse_program(&self.library, &self.config, &self.source, &seed);
+                    let program = parse_program(
+                        &self.library,
+                        &self.config,
+                        &self.source,
+                        &seed,
+                        &mut budget,
+                    );
                     let next_revision = self.revision.saturating_add(1);
                     return self.commit_ready(
                         program,
@@ -401,6 +433,7 @@ impl Session {
                         Vec::new(),
                         Vec::new(),
                         next_revision,
+                        &mut budget,
                     );
                 }
                 MutationResolution::Unknown => {
@@ -434,8 +467,15 @@ impl Session {
                 let mutations = self.mutations.clone();
                 let persisted = self.persisted.clone();
                 let next_request_id = self.next_request_id;
+                let mut budget = EvalBudget::new(&self.config.limits);
                 let seed = self.eval_seed(&persisted, &queries, &mutations);
-                let program = parse_program(&self.library, &self.config, &self.source, &seed);
+                let program = parse_program(
+                    &self.library,
+                    &self.config,
+                    &self.source,
+                    &seed,
+                    &mut budget,
+                );
                 let next_revision = self.revision.saturating_add(1);
                 self.commit_ready(
                     program,
@@ -447,6 +487,7 @@ impl Session {
                     Vec::new(),
                     Vec::new(),
                     next_revision,
+                    &mut budget,
                 )
             }
         }
@@ -465,6 +506,7 @@ impl Session {
         let mutation_results = mutations.latest_results();
         let mut persisted = self.persisted.clone();
         let mut next_request_id = self.next_request_id;
+        let mut budget = EvalBudget::new(&self.config.limits);
         let effects = match queries.force_fetch(
             query_name,
             &self.runtime_program,
@@ -473,6 +515,7 @@ impl Session {
             &mut persisted,
             &mut next_request_id,
             &mutation_results,
+            &mut budget,
         ) {
             Some(QueryFetchOutcome::Effects(effects)) => effects,
             Some(QueryFetchOutcome::LimitExceeded(diagnostics)) => {
@@ -482,7 +525,13 @@ impl Session {
             None => Vec::new(),
         };
         let seed = self.eval_seed(&persisted, &queries, &mutations);
-        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let program = parse_program(
+            &self.library,
+            &self.config,
+            &self.source,
+            &seed,
+            &mut budget,
+        );
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
@@ -494,6 +543,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             next_revision,
+            &mut budget,
         )
     }
 
@@ -558,8 +608,15 @@ impl Session {
         }
         let queries = self.queries.clone();
         let mutations = self.mutations.clone();
+        let mut budget = EvalBudget::new(&self.config.limits);
         let seed = self.eval_seed(&persisted, &queries, &mutations);
-        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let program = parse_program(
+            &self.library,
+            &self.config,
+            &self.source,
+            &seed,
+            &mut budget,
+        );
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
@@ -571,6 +628,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             next_revision,
+            &mut budget,
         )
     }
 
@@ -695,8 +753,15 @@ impl Session {
             if wrote_field {
                 let queries = self.queries.clone();
                 let mutations = self.mutations.clone();
+                let mut budget = EvalBudget::new(&self.config.limits);
                 let seed = self.eval_seed(&working, &queries, &mutations);
-                let program = parse_program(&self.library, &self.config, &self.source, &seed);
+                let program = parse_program(
+                    &self.library,
+                    &self.config,
+                    &self.source,
+                    &seed,
+                    &mut budget,
+                );
                 let next_revision = self.revision.saturating_add(1);
                 // An invalid submit stores its pending values and re-renders,
                 // but must not synchronize queries: dependency changes are
@@ -712,6 +777,7 @@ impl Session {
                     Vec::new(),
                     Vec::new(),
                     next_revision,
+                    &mut budget,
                 );
                 if !outcome.diagnostics.contains(&diagnostic) {
                     outcome.diagnostics.push(diagnostic);
@@ -730,8 +796,15 @@ impl Session {
         }
         let queries = self.queries.clone();
         let mutations = self.mutations.clone();
+        let mut budget = EvalBudget::new(&self.config.limits);
         let seed = self.eval_seed(&working, &queries, &mutations);
-        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let program = parse_program(
+            &self.library,
+            &self.config,
+            &self.source,
+            &seed,
+            &mut budget,
+        );
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
@@ -743,6 +816,7 @@ impl Session {
             Vec::new(),
             Vec::new(),
             next_revision,
+            &mut budget,
         )
     }
 
@@ -754,6 +828,7 @@ impl Session {
         form_index: Option<usize>,
         working: PersistedMessageState,
     ) -> RuntimeOutcome {
+        let mut budget = EvalBudget::new(&self.config.limits);
         self.run_plan_steps(
             plan.steps.clone(),
             location,
@@ -763,6 +838,8 @@ impl Session {
             self.queries.clone(),
             self.mutations.clone(),
             self.next_request_id,
+            &mut budget,
+            false,
         )
     }
 
@@ -777,6 +854,8 @@ impl Session {
         mut working_queries: QueryRuntime,
         mut working_mutations: MutationRuntime,
         mut next_request_id: u64,
+        budget: &mut EvalBudget,
+        resuming: bool,
     ) -> RuntimeOutcome {
         let program = Arc::clone(&self.runtime_program);
         let form_path = form_index.map(|index| analysis.forms[index].instance_path.clone());
@@ -795,6 +874,7 @@ impl Session {
                         &self.library,
                         &self.config.custom_functions,
                         &self.config.limits,
+                        budget,
                     );
                     diagnostics.extend(evaluation.diagnostics);
                     if evaluation.limit_exceeded {
@@ -815,6 +895,7 @@ impl Session {
                         &self.library,
                         &self.config.custom_functions,
                         &self.config.limits,
+                        budget,
                     );
                     diagnostics.extend(evaluation.diagnostics);
                     if evaluation.limit_exceeded {
@@ -837,6 +918,7 @@ impl Session {
                             &mut working,
                             &mut next_request_id,
                             &mutation_results,
+                            budget,
                         ) {
                             Some(QueryFetchOutcome::Effects(fetch_effects)) => {
                                 effects.extend(fetch_effects);
@@ -865,6 +947,7 @@ impl Session {
                                 &mut working,
                                 &seed,
                                 &mut next_request_id,
+                                budget,
                             )
                             .expect("mutation target checked above");
                         diagnostics.extend(start.diagnostics);
@@ -875,8 +958,13 @@ impl Session {
                             effects.extend(start.effects);
                             let seed =
                                 self.eval_seed(&working, &working_queries, &working_mutations);
-                            let program_snapshot =
-                                parse_program(&self.library, &self.config, &self.source, &seed);
+                            let program_snapshot = parse_program(
+                                &self.library,
+                                &self.config,
+                                &self.source,
+                                &seed,
+                                budget,
+                            );
                             let next_revision = self.revision.saturating_add(1);
                             let (outcome, limit_aborted) = self.commit_ready_checked(
                                 program_snapshot,
@@ -889,6 +977,7 @@ impl Session {
                                 diagnostics,
                                 next_revision,
                                 true,
+                                budget,
                             );
                             if !limit_aborted {
                                 self.suspended = Some(SuspendedPlan {
@@ -901,7 +990,7 @@ impl Session {
                         }
                         let seed = self.eval_seed(&working, &working_queries, &working_mutations);
                         let program_snapshot =
-                            parse_program(&self.library, &self.config, &self.source, &seed);
+                            parse_program(&self.library, &self.config, &self.source, &seed, budget);
                         let next_revision = self.revision.saturating_add(1);
                         return self.commit_ready(
                             program_snapshot,
@@ -913,17 +1002,29 @@ impl Session {
                             events,
                             diagnostics,
                             next_revision,
+                            budget,
                         );
                     }
                 }
                 ActionStep::ContinueConversation { message, context } => {
-                    let (form_name, form_state) = self.event_context(
+                    let (form_name, form_state) = match self.event_context(
                         location,
                         form_path.as_ref(),
                         &working,
                         &working_queries,
                         &working_mutations,
-                    );
+                        budget,
+                    ) {
+                        Ok(context) => context,
+                        Err(event_diagnostics) => {
+                            if resuming {
+                                diagnostics.extend(event_diagnostics);
+                                return self.action_limit_abort(diagnostics, location);
+                            }
+                            let next_revision = self.revision.saturating_add(1);
+                            return self.commit_query_limit_abort(event_diagnostics, next_revision);
+                        }
+                    };
                     events.push(HostEvent::new(
                         HostEventKind::ContinueConversation {
                             message: message.clone(),
@@ -934,13 +1035,24 @@ impl Session {
                     ));
                 }
                 ActionStep::OpenUrl { url } => {
-                    let (form_name, form_state) = self.event_context(
+                    let (form_name, form_state) = match self.event_context(
                         location,
                         form_path.as_ref(),
                         &working,
                         &working_queries,
                         &working_mutations,
-                    );
+                        budget,
+                    ) {
+                        Ok(context) => context,
+                        Err(event_diagnostics) => {
+                            if resuming {
+                                diagnostics.extend(event_diagnostics);
+                                return self.action_limit_abort(diagnostics, location);
+                            }
+                            let next_revision = self.revision.saturating_add(1);
+                            return self.commit_query_limit_abort(event_diagnostics, next_revision);
+                        }
+                    };
                     events.push(HostEvent::new(
                         HostEventKind::OpenUrl { url: url.clone() },
                         form_name,
@@ -948,13 +1060,24 @@ impl Session {
                     ));
                 }
                 ActionStep::CustomAction { name, params } => {
-                    let (form_name, form_state) = self.event_context(
+                    let (form_name, form_state) = match self.event_context(
                         location,
                         form_path.as_ref(),
                         &working,
                         &working_queries,
                         &working_mutations,
-                    );
+                        budget,
+                    ) {
+                        Ok(context) => context,
+                        Err(event_diagnostics) => {
+                            if resuming {
+                                diagnostics.extend(event_diagnostics);
+                                return self.action_limit_abort(diagnostics, location);
+                            }
+                            let next_revision = self.revision.saturating_add(1);
+                            return self.commit_query_limit_abort(event_diagnostics, next_revision);
+                        }
+                    };
                     events.push(HostEvent::new(
                         HostEventKind::CustomAction {
                             name: name.clone(),
@@ -967,7 +1090,7 @@ impl Session {
             }
         }
         let seed = self.eval_seed(&working, &working_queries, &working_mutations);
-        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let program = parse_program(&self.library, &self.config, &self.source, &seed, budget);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
@@ -979,6 +1102,7 @@ impl Session {
             events,
             diagnostics,
             next_revision,
+            budget,
         )
     }
 
@@ -1055,22 +1179,26 @@ impl Session {
         working: &PersistedMessageState,
         working_queries: &QueryRuntime,
         working_mutations: &MutationRuntime,
-    ) -> (Option<String>, Object) {
+        budget: &mut EvalBudget,
+    ) -> Result<(Option<String>, Object), Vec<Diagnostic>> {
         let seed = self.eval_seed(working, working_queries, working_mutations);
-        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let program = parse_program(&self.library, &self.config, &self.source, &seed, budget);
+        if program.eval_step_limit_exceeded() {
+            return Err(program.diagnostics().to_vec());
+        }
         let analysis = Analysis::new(program.evaluated_tree(), &self.config.profile);
         let form_index = form_path.and_then(|path| {
             analysis
                 .form_index(path)
                 .or_else(|| analysis.nearest_form_for(location))
         });
-        match form_index {
+        Ok(match form_index {
             Some(index) => (
                 analysis.forms[index].name.clone(),
                 analysis.form_event_state(index, working),
             ),
             None => (None, analysis.page_event_state(working)),
-        }
+        })
     }
 
     fn commit_streaming(&mut self, program: ProgramSnapshot) -> RuntimeOutcome {
@@ -1114,6 +1242,7 @@ impl Session {
         events: Vec<HostEvent>,
         extra_diagnostics: Vec<Diagnostic>,
         revision: u64,
+        budget: &mut EvalBudget,
     ) -> RuntimeOutcome {
         self.commit_ready_checked(
             program,
@@ -1126,6 +1255,7 @@ impl Session {
             extra_diagnostics,
             revision,
             true,
+            budget,
         )
         .0
     }
@@ -1142,6 +1272,7 @@ impl Session {
         events: Vec<HostEvent>,
         extra_diagnostics: Vec<Diagnostic>,
         revision: u64,
+        budget: &mut EvalBudget,
     ) -> RuntimeOutcome {
         self.commit_ready_checked(
             program,
@@ -1154,6 +1285,7 @@ impl Session {
             extra_diagnostics,
             revision,
             false,
+            budget,
         )
         .0
     }
@@ -1171,6 +1303,7 @@ impl Session {
         extra_diagnostics: Vec<Diagnostic>,
         revision: u64,
         synchronize_queries: bool,
+        budget: &mut EvalBudget,
     ) -> (RuntimeOutcome, bool) {
         if program.eval_step_limit_exceeded() {
             let diagnostics = program.diagnostics().to_vec();
@@ -1191,6 +1324,7 @@ impl Session {
                 &mut persisted,
                 &mut next_request_id,
                 &mutation_results,
+                budget,
             );
             if let Some(diagnostics) = query_sync.limit_abort {
                 return (self.commit_query_limit_abort(diagnostics, revision), true);
@@ -1204,6 +1338,7 @@ impl Session {
             &mut persisted,
             &queries,
             &mutations,
+            budget,
         ) {
             Ok(statuses) => statuses,
             Err(diagnostics) => {
@@ -1310,6 +1445,7 @@ fn evaluate_query_statuses(
     persisted: &mut PersistedMessageState,
     queries: &QueryRuntime,
     mutations: &MutationRuntime,
+    budget: &mut EvalBudget,
 ) -> Result<Vec<QueryStatus>, Vec<Diagnostic>> {
     let mut base_seed = persisted.eval_state();
     base_seed.query_results = queries.latest_results();
@@ -1322,6 +1458,7 @@ fn evaluate_query_statuses(
             library,
             &config.custom_functions,
             &config.limits,
+            budget,
         );
         if evaluation.limit_exceeded {
             return Err(query_limit_diagnostics(
@@ -1417,13 +1554,15 @@ fn parse_program(
     config: &RuntimeConfig,
     source: &str,
     state: &EvalState,
+    budget: &mut EvalBudget,
 ) -> ProgramSnapshot {
-    parse_with_state_and_limits(
+    parse_with_state_and_limits_and_budget(
         source,
         library,
         &config.custom_functions,
         &config.limits,
         state,
+        budget,
     )
 }
 
