@@ -1192,3 +1192,99 @@ root = Stack([Text($toolRead + $argsRead)])
         Some(&string("args"))
     );
 }
+
+#[test]
+fn resumed_plan_recomputes_form_analysis_after_intervening_query_resolution() {
+    let runtime = runtime_with_tools(&["save", "fetchStats"]);
+    let source = r#"root = Stack([contact, statusText])
+contact = Form(stats.name, [totalField, send])
+totalField = Input("total", "Total", stats.label)
+send = Button("Send", Action([@Run(save), @ToAssistant("saved")]))
+statusText = Text(save.status)
+save = Mutation("save", {})
+stats = Query("fetchStats", {}, {name: "draftForm", label: "draft"})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "fetchStats");
+    let query_request = calls[0].request_id();
+    assert_eq!(
+        session
+            .snapshot()
+            .form(&target("root.children[0]"))
+            .expect("form")
+            .name(),
+        "draftForm"
+    );
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0].children[1]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    let mutation_request = tool_calls(&triggered)[0].request_id();
+    assert_ne!(mutation_request, query_request);
+
+    let query_resolved = session.dispatch(Command::ResolveTool {
+        request_id: query_request,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![
+            ("name", string("resolvedForm")),
+            ("label", string("live")),
+        ]))),
+    });
+    assert_eq!(query_resolved.revision, 2);
+    assert!(
+        query_resolved.diagnostics.is_empty(),
+        "{:?}",
+        query_resolved.diagnostics
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .form(&target("root.children[0]"))
+            .expect("form")
+            .name(),
+        "resolvedForm"
+    );
+
+    let mutation_resolved = session.dispatch(Command::ResolveTool {
+        request_id: mutation_request,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(mutation_resolved.revision, 3);
+    assert!(
+        mutation_resolved.diagnostics.is_empty(),
+        "{:?}",
+        mutation_resolved.diagnostics
+    );
+    assert_eq!(mutation_resolved.events.len(), 1);
+    let event = &mutation_resolved.events[0];
+    assert_eq!(
+        event.kind(),
+        &HostEventKind::ContinueConversation {
+            message: "saved".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(
+        event.form_name(),
+        Some("resolvedForm"),
+        "resumed event must use the current form analysis"
+    );
+    let total = match event.form_state().get("total") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected total field entry, got {other:?}"),
+    };
+    assert_eq!(
+        total.get("value"),
+        Some(&string("live")),
+        "resumed event must report the current query-derived field value"
+    );
+    assert_eq!(total.get("componentType"), Some(&string("input")));
+}
