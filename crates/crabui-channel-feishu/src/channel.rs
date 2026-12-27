@@ -1,9 +1,10 @@
 //! Host-facing Feishu channel, sessions, records, and render results.
 
+use crabui::diagnostics::codes;
 use crabui::{
-    Command, ConfigError, CustomFunctions, Diagnostic, FormSpec, HostEffect, HostEvent, Limits,
-    PersistedMessageState, Runtime, RuntimeConfig, RuntimeMode, RuntimeSnapshot, ToolCatalog,
-    Value,
+    Command, ConfigError, CustomFunctions, Diagnostic, DiagnosticSource, FormSpec, HostEffect,
+    HostEvent, InstancePath, Limits, PersistedMessageState, Runtime, RuntimeConfig, RuntimeMode,
+    RuntimeSnapshot, ToolCatalog, Value,
 };
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,15 @@ pub struct FeishuConfig {
     pub custom_functions: CustomFunctions,
     /// Safety limits applied to parsing and runtime revisions.
     pub limits: Limits,
+}
+
+fn malformed(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(DiagnosticSource::Runtime, codes::RUNTIME_ERROR, message)
+}
+
+enum Routed {
+    Command(Command),
+    Malformed(Diagnostic),
 }
 
 /// The host-persisted state for one Feishu message.
@@ -146,10 +156,91 @@ impl FeishuSession {
         self.render_outcome(outcome)
     }
 
+    /// Applies one normalized interaction and renders the updated snapshot.
+    ///
+    /// In Streaming mode, malformed interactions, and unresolved form paths
+    /// leave the snapshot and record unchanged and return the current card with
+    /// a one-shot `runtime-error` diagnostic. Parseable unknown targets are
+    /// delegated to the core runtime's diagnostic no-op.
+    pub fn apply_interaction(&mut self, interaction: Interaction) -> RenderResult {
+        if self.session.snapshot().mode() != RuntimeMode::Ready {
+            return self
+                .render_static(vec![malformed("interactions are only valid in Ready mode")]);
+        }
+        match self.route_interaction(interaction) {
+            Routed::Command(command) => {
+                let outcome = self.session.dispatch(command);
+                self.render_outcome(outcome)
+            }
+            Routed::Malformed(diagnostic) => self.render_static(vec![diagnostic]),
+        }
+    }
+
+    /// Applies a button/action-only interaction by `action_id`.
+    pub fn apply_action(&mut self, action_id: &str) -> RenderResult {
+        self.apply_interaction(Interaction {
+            action_id: Some(action_id.to_owned()),
+            value: None,
+            patch: None,
+        })
+    }
+
+    /// Submits a form patch keyed by field names to `form_id`.
+    pub fn submit_form(&mut self, form_id: &str, patch: crate::Object) -> RenderResult {
+        self.apply_interaction(Interaction {
+            action_id: Some(form_id.to_owned()),
+            value: None,
+            patch: Some(patch),
+        })
+    }
+
     /// Dispatches a typed host command and renders the updated snapshot.
     pub fn dispatch_command(&mut self, command: Command) -> RenderResult {
         let outcome = self.session.dispatch(command);
         self.render_outcome(outcome)
+    }
+
+    fn route_interaction(&self, interaction: Interaction) -> Routed {
+        let Interaction {
+            action_id,
+            value,
+            patch,
+        } = interaction;
+        if value.is_some() && patch.is_some() {
+            return Routed::Malformed(malformed(
+                "interaction cannot carry both a value and a patch",
+            ));
+        }
+        let Some(action_id) = action_id else {
+            return Routed::Malformed(malformed("interaction requires an action id"));
+        };
+        let Ok(path) = action_id.parse::<InstancePath>() else {
+            return Routed::Malformed(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                format!("invalid action id \"{action_id}\""),
+            ));
+        };
+        if let Some(patch) = patch {
+            if self.session.snapshot().form(&path).is_none() {
+                return Routed::Malformed(
+                    Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("unknown form instance \"{action_id}\""),
+                    )
+                    .with_path(action_id),
+                );
+            }
+            Routed::Command(Command::SubmitForm { form: path, patch })
+        } else if let Some(value) = value {
+            Routed::Command(Command::FieldChange {
+                target: path,
+                value,
+            })
+        } else {
+            Routed::Command(Command::TriggerAction { component: path })
+        }
     }
 
     /// Current immutable runtime snapshot.
@@ -162,6 +253,30 @@ impl FeishuSession {
         MessageRecord {
             source: self.session.source().to_owned(),
             state: self.session.persisted_state(),
+        }
+    }
+
+    fn render_static(&self, extra_diagnostics: Vec<Diagnostic>) -> RenderResult {
+        let snapshot = self.session.snapshot();
+        let mut rendered = render_snapshot(snapshot);
+        let mut diagnostics = snapshot.diagnostics().to_vec();
+        for diagnostic in rendered.diagnostics.drain(..) {
+            if !diagnostics.contains(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
+        }
+        for diagnostic in extra_diagnostics {
+            if !diagnostics.contains(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
+        }
+        RenderResult {
+            card: rendered.card,
+            record: self.record(),
+            effects: Vec::new(),
+            events: Vec::new(),
+            diagnostics,
+            forms: snapshot.forms().to_vec(),
         }
     }
 
