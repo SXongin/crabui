@@ -14,9 +14,11 @@ use super::snapshot::FieldValue;
 /// Descriptor for one evaluated field component.
 ///
 /// A field descriptor exposes the field component's deterministic instance
-/// path, the field name from the profile-declared name prop, the target
-/// `$variable` when the value prop is bound, the binding marker, and the
-/// channel-facing component type string from the runtime profile.
+/// path, the field name from the profile-declared name prop (or the bound
+/// `$variable` without its leading `$`), the target `$variable` when the value
+/// prop is bound, the binding marker, the channel-facing component type string
+/// from the runtime profile, and optional label and options metadata captured
+/// from the profile-declared metadata props.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FormFieldSpec {
@@ -25,15 +27,20 @@ pub struct FormFieldSpec {
     target_variable: Option<String>,
     binding: bool,
     component_type: String,
+    label: Option<String>,
+    options: Option<Value>,
 }
 
 impl FormFieldSpec {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         instance_path: InstancePath,
         name: String,
         target_variable: Option<String>,
         binding: bool,
         component_type: String,
+        label: Option<String>,
+        options: Option<Value>,
     ) -> Self {
         Self {
             instance_path,
@@ -41,6 +48,8 @@ impl FormFieldSpec {
             target_variable,
             binding,
             component_type,
+            label,
+            options,
         }
     }
 
@@ -82,6 +91,20 @@ impl FormFieldSpec {
     /// Alias for [`FormFieldSpec::component_type`].
     pub fn kind(&self) -> &str {
         &self.component_type
+    }
+
+    /// Optional label metadata captured from the profile-declared label prop.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// Optional options metadata captured from the profile-declared options
+    /// prop.
+    ///
+    /// Component instances inside the metadata (for example option components)
+    /// are represented as ordered objects of their plain prop values.
+    pub fn options(&self) -> Option<&Value> {
+        self.options.as_ref()
     }
 }
 
@@ -222,6 +245,8 @@ pub(crate) struct FieldEntry {
     pub(crate) component_type: String,
     pub(crate) binding: bool,
     pub(crate) target_variable: Option<String>,
+    label: Option<String>,
+    options: Option<Value>,
     rules: Value,
     literal_value: Value,
 }
@@ -366,15 +391,29 @@ impl Analysis {
                         .and_then(Node::to_plain_value)
                         .unwrap_or(Value::Null)
                 };
+                let label = field_profile
+                    .label_prop()
+                    .and_then(|prop| component.prop(prop))
+                    .and_then(Node::to_plain_value)
+                    .and_then(|value| match value {
+                        Value::String(label) => Some(label),
+                        _ => None,
+                    });
+                let options = field_profile
+                    .options_prop()
+                    .and_then(|prop| component.prop(prop))
+                    .and_then(metadata_value);
                 let index = self.fields.len();
                 self.fields.push(FieldEntry {
                     component_path: component.path().clone(),
                     form: current_form,
                     scope_path,
-                    name: name.to_owned(),
+                    name,
                     component_type: field_profile.component_type().to_owned(),
                     binding,
                     target_variable,
+                    label,
+                    options,
                     rules,
                     literal_value,
                 });
@@ -403,6 +442,8 @@ impl Analysis {
                             field.target_variable.clone(),
                             field.binding,
                             field.component_type.clone(),
+                            field.label.clone(),
+                            field.options.clone(),
                         )
                     })
                     .collect();
@@ -547,5 +588,31 @@ fn field_name<'a>(
     match component.prop(descriptor.name_prop()) {
         Some(Node::Value(Value::String(name))) => Some(name.as_str()),
         _ => None,
+    }
+}
+
+fn metadata_value(node: &Node) -> Option<Value> {
+    match node {
+        Node::Value(value) => Some(value.clone()),
+        Node::Array(items) => items
+            .iter()
+            .map(metadata_value)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        Node::Object(entries) => {
+            let mut object = Object::with_capacity(entries.len());
+            for (key, value) in entries {
+                object.insert(key.clone(), metadata_value(value)?);
+            }
+            Some(Value::Object(object))
+        }
+        Node::Component(component) => {
+            let mut object = Object::with_capacity(component.props().len());
+            for prop in component.props() {
+                object.insert(prop.name().to_owned(), metadata_value(prop.value())?);
+            }
+            Some(Value::Object(object))
+        }
+        Node::Binding(_) | Node::Action(_) => None,
     }
 }
