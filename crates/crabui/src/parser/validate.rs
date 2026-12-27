@@ -212,7 +212,11 @@ fn type_name_matches(
 ) -> bool {
     match type_name {
         "string" => matches!(node, Node::Value(OpenValue::String(_)) | Node::Binding(_)),
-        "number" | "integer" => matches!(node, Node::Value(OpenValue::Number(_))),
+        "number" => matches!(node, Node::Value(OpenValue::Number(_))),
+        "integer" => matches!(
+            node,
+            Node::Value(OpenValue::Number(number)) if number.as_f64().fract() == 0.0
+        ),
         "boolean" => matches!(node, Node::Value(OpenValue::Bool(_))),
         "null" => matches!(node, Node::Value(OpenValue::Null)),
         "array" => matches!(node, Node::Array(_) | Node::Value(OpenValue::Array(_))),
