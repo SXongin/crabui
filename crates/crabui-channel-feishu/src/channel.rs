@@ -61,9 +61,9 @@ impl MessageRecord {
 
 /// Normalized Feishu card callback interaction.
 ///
-/// Exactly one of `value` and `patch` identifies the interaction kind: a
-/// present `patch` submits a form, a present `value` changes a field, and an
-/// action id alone triggers a component action.
+/// At most one of `value` and `patch` may be present: a present `patch`
+/// submits a form, a present `value` changes a field, and an action id alone
+/// triggers a component action.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Interaction {
     /// Full [`InstancePath`](crabui::InstancePath) string of the target.
@@ -182,6 +182,9 @@ impl FeishuSession {
     }
 
     /// Applies a button/action-only interaction by `action_id`.
+    ///
+    /// Thin sugar for [`FeishuSession::apply_interaction`] with a present
+    /// `action_id` and neither `value` nor `patch`.
     pub fn apply_action(&mut self, action_id: &str) -> RenderResult {
         self.apply_interaction(Interaction {
             action_id: Some(action_id.to_owned()),
@@ -191,6 +194,9 @@ impl FeishuSession {
     }
 
     /// Submits a form patch keyed by field names to `form_id`.
+    ///
+    /// Thin sugar for [`FeishuSession::apply_interaction`] with a present
+    /// `action_id` and `patch`.
     pub fn submit_form(&mut self, form_id: &str, patch: crate::Object) -> RenderResult {
         self.apply_interaction(Interaction {
             action_id: Some(form_id.to_owned()),
@@ -200,6 +206,11 @@ impl FeishuSession {
     }
 
     /// Dispatches a typed host command and renders the updated snapshot.
+    ///
+    /// Forwards commands such as `ResolveTool` and `Refresh` to the core
+    /// session and returns the rendered snapshot with updated record, effects,
+    /// events, diagnostics, and forms. In Streaming mode, commands are rejected
+    /// as a diagnostic no-op without side effects.
     pub fn dispatch_command(&mut self, command: Command) -> RenderResult {
         let outcome = self.session.dispatch(command);
         self.render_outcome(outcome)
