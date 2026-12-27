@@ -1,0 +1,111 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "form",
+        "name": "f_root.children[0]",
+        "elements": [
+          {
+            "tag": "input",
+            "name": "title",
+            "label": {
+              "tag": "plain_text",
+              "content": "Title"
+            },
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Title"
+            },
+            "default_value": ""
+          },
+          {
+            "tag": "input",
+            "name": "desc",
+            "label": {
+              "tag": "plain_text",
+              "content": "Description"
+            },
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Description"
+            },
+            "default_value": "",
+            "input_type": "multiline_text"
+          },
+          {
+            "tag": "input",
+            "name": "points",
+            "label": {
+              "tag": "plain_text",
+              "content": "Points"
+            },
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Points"
+            },
+            "default_value": "3"
+          },
+          {
+            "tag": "select_static",
+            "name": "team",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "team"
+            },
+            "initial_option": "Core",
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Core"
+                },
+                "value": "core"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Web"
+                },
+                "value": "web"
+              }
+            ]
+          },
+          {
+            "tag": "date_picker",
+            "name": "due",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Due"
+            }
+          },
+          {
+            "tag": "date_picker",
+            "name": "when",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "When"
+            },
+            "initial_date": "2026-09-01"
+          },
+          {
+            "tag": "button",
+            "name": "root.children[0]",
+            "text": {
+              "tag": "plain_text",
+              "content": "Submit"
+            },
+            "type": "primary",
+            "form_action_type": "submit",
+            "value": {
+              "actionId": "root.children[0]"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
