@@ -246,6 +246,7 @@ pub(crate) struct MutationStart {
     pub(crate) effects: Vec<HostEffect>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) request_id: Option<RequestId>,
+    pub(crate) limit_exceeded: bool,
 }
 
 impl MutationStart {
@@ -258,6 +259,7 @@ impl MutationStart {
             effects,
             diagnostics,
             request_id: Some(request_id),
+            limit_exceeded: false,
         }
     }
 
@@ -266,6 +268,16 @@ impl MutationStart {
             effects: Vec::new(),
             diagnostics,
             request_id: None,
+            limit_exceeded: false,
+        }
+    }
+
+    fn limit_exceeded(diagnostics: Vec<Diagnostic>) -> Self {
+        Self {
+            effects: Vec::new(),
+            diagnostics,
+            request_id: None,
+            limit_exceeded: true,
         }
     }
 }
@@ -441,7 +453,7 @@ impl MutationRuntime {
                 );
             }
             self.states[index].set_error(codes::LIMIT_EXCEEDED, message, diagnostics.clone());
-            return Some(MutationStart::failed(diagnostics));
+            return Some(MutationStart::limit_exceeded(diagnostics));
         }
         persisted.merge_from_eval_state(&tool_eval.state);
         persisted.merge_from_eval_state(&args_eval.state);

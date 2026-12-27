@@ -868,6 +868,9 @@ impl Session {
                             )
                             .expect("mutation target checked above");
                         diagnostics.extend(start.diagnostics);
+                        if start.limit_exceeded {
+                            return self.action_limit_abort(diagnostics, location);
+                        }
                         if let Some(request_id) = start.request_id {
                             effects.extend(start.effects);
                             let seed =
