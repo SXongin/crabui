@@ -203,6 +203,76 @@ fn field_change_updates_bound_state_tree_and_page_field_view() {
 }
 
 #[test]
+fn field_change_synchronizes_sibling_bound_field_slots_across_source_replacement() {
+    let runtime = reference_runtime();
+    let source = "$query = \"\"\nroot = Stack([search, alias, note, Text(\"You typed: \" + $query)])\nsearch = Input(\"search\", \"Search\", $query)\nalias = Input(\"alias\", \"Alias\", $query)\nnote = Input(\"note\", \"Note\", \"literal\")\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert_eq!(session.snapshot().field_values().len(), 3);
+
+    let changed = session.dispatch(crabui::Command::FieldChange {
+        target: target("root.children[0]"),
+        value: string("late"),
+    });
+    assert_eq!(changed.mode, RuntimeMode::Ready);
+    assert_eq!(changed.revision, 1);
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    assert_eq!(
+        session.snapshot().state().get("$query"),
+        Some(&string("late"))
+    );
+    let fields = session.snapshot().field_values();
+    assert_eq!(fields[0].value(), &string("late"));
+    assert_eq!(fields[1].value(), &string("late"));
+    assert_eq!(fields[2].value(), &string("literal"));
+
+    let replaced = session.replace_source(
+        "$query = \"other\"\nroot = Stack([search, alias, note, Text(\"You typed: \" + $query)])\nsearch = Input(\"search\", \"Search\", $query)\nalias = Input(\"alias\", \"Alias\", \"fallback\")\nnote = Input(\"note\", \"Note\", \"updated literal\")\n",
+    );
+    assert_eq!(replaced.revision, 2);
+    assert_eq!(
+        session.snapshot().state().get("$query"),
+        Some(&string("late"))
+    );
+    let fields = session.snapshot().field_values();
+    assert_eq!(fields[0].name(), "search");
+    assert_eq!(fields[1].name(), "alias");
+    assert_eq!(fields[0].value(), &string("late"));
+    assert_eq!(
+        fields[1].value(),
+        &string("late"),
+        "the sibling's persisted slot must mirror the shared state"
+    );
+    assert_eq!(
+        fields[2].value(),
+        &string("updated literal"),
+        "unbound fields keep their literal behavior"
+    );
+
+    let persisted = session.persisted_state();
+    let edited =
+        session.apply_edit("search = Input(\"search\", \"Search edited\", \"search fallback\")\n");
+    assert_eq!(edited.revision, 3);
+    let fields = session.snapshot().field_values();
+    assert_eq!(
+        fields[0].value(),
+        &string("late"),
+        "the changed field's persisted slot must mirror the shared state"
+    );
+    assert_eq!(fields[1].value(), &string("late"));
+
+    let (reopened, reopen_outcome) = runtime.ready(
+        "root = Stack([search, alias, note, Text(\"You typed: \" + $query)])\nsearch = Input(\"search\", \"Search\", \"x\")\nalias = Input(\"alias\", \"Alias\", \"y\")\nnote = Input(\"note\", \"Note\", \"z\")\n$query = \"default\"\n",
+        persisted,
+    );
+    assert_eq!(reopen_outcome.revision, 0);
+    let fields = reopened.snapshot().field_values();
+    assert_eq!(fields[0].value(), &string("late"));
+    assert_eq!(fields[1].value(), &string("late"));
+    assert_eq!(fields[2].value(), &string("z"));
+}
+
+#[test]
 fn explicit_field_write_clears_pristine_even_when_value_matches_default() {
     let runtime = reference_runtime();
     let source = "$q = \"\"\nroot = Stack([search])\nsearch = Input(\"search\", \"S\", $q)\n";

@@ -570,8 +570,8 @@ impl Session {
                 "field changes are rejected while a mutation plan is suspended",
             ));
         }
-        let scope_path = Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile)
-            .scope_path_for(&target);
+        let analysis = Analysis::new(self.snapshot.evaluated_tree(), &self.config.profile);
+        let scope_path = analysis.scope_path_for(&target);
         let resolved = {
             let tree = self.snapshot.evaluated_tree();
             let Some(component) = find_component(tree.root(), &target) else {
@@ -619,7 +619,8 @@ impl Session {
         let mut persisted = self.persisted.clone();
         persisted.set_field_value(&scope_path, &name, value.clone());
         if let Some(variable) = binding {
-            persisted.write_state(&variable, value);
+            persisted.write_state(&variable, value.clone());
+            analysis.sync_bound_field_slots(&mut persisted, &variable, &value);
         }
         let queries = self.queries.clone();
         let mutations = self.mutations.clone();
