@@ -485,6 +485,13 @@ impl Analysis {
         state
     }
 
+    /// Projects plain page `$variable` state plus page-level field entries.
+    ///
+    /// Plain page `$variable` state takes precedence over page-level fields:
+    /// when a page field name collides with a state key (for example a field
+    /// named `"$x"` alongside `$x = "state"`), the field entry is omitted and
+    /// the state value is preserved. Non-colliding fields still project in
+    /// their `{ value, componentType }` shape.
     pub(crate) fn page_event_state(&self, persisted: &PersistedMessageState) -> Object {
         let mut state = Object::new();
         for (name, value) in persisted.state() {
@@ -492,6 +499,9 @@ impl Analysis {
         }
         for field in &self.fields {
             if field.form.is_none() {
+                if state.contains_key(&field.name) {
+                    continue;
+                }
                 let value = field.current_value(persisted);
                 let mut entry = Object::with_capacity(2);
                 entry.insert("value", value);
