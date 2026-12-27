@@ -12,7 +12,7 @@ use common::{
 };
 use crabui::parser::{
     ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot, StreamParser,
-    parse_with_functions,
+    merge_statements, parse, parse_with, parse_with_functions,
 };
 use crabui::validation::validate_value;
 use crabui::value::Value as OpenValue;
@@ -555,7 +555,6 @@ fn expected_comparison_distinguishes_null_error_object_fields_from_omitted_field
     );
 }
 
-const EDITING_UNIMPLEMENTED_MISMATCH: &str = "statement merge is not implemented yet";
 const SERIALIZATION_UNIMPLEMENTED_MISMATCH: &str = "canonical serialization is not implemented yet";
 
 fn run_validation_fixture(case: &FixtureCase) -> Option<ConformanceOutcome> {
@@ -731,6 +730,29 @@ fn component_to_json(component: &ComponentInstance) -> Value {
     })
 }
 
+fn merged_statement_names(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in source.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let bytes = line.as_bytes();
+        let Some(first) = bytes.first() else {
+            continue;
+        };
+        if !(first.is_ascii_alphabetic() || *first == b'_' || *first == b'$') {
+            continue;
+        }
+        let mut end = 1usize;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        let rest = line[end..].trim_start_matches([' ', '\t']);
+        if rest.starts_with('=') && !rest.starts_with("==") {
+            names.push(line[..end].to_owned());
+        }
+    }
+    names
+}
+
 fn fixture_functions() -> CustomFunctions {
     let mut functions = CustomFunctions::new();
     functions.insert("Upper", |args: &[OpenValue]| match args {
@@ -760,33 +782,73 @@ fn run_fixture(
         )
     });
     let mut mismatches = Vec::new();
-    match input {
-        FixtureInput::Input(source) => {
-            let snapshot = parse_with_functions(&source, library, functions);
-            let actual = program_summary(&snapshot);
-            mismatches.extend(compare_expected_result(&expected, &actual));
+    if let Some(patch) = case.patch() {
+        let FixtureInput::Input(current) = input else {
+            panic!("editing fixture {} must use input.oui", case.id());
+        };
+        let merged = merge_statements(&current, &patch, library);
+        let merged_source = merged.merged_source();
+        let batch = parse_with(merged_source, library, &Limits::default());
+        if merged.diagnostics() != batch.diagnostics() {
+            mismatches.push(format!(
+                "merge diagnostics differ from batch parse for {}",
+                case.id()
+            ));
         }
-        FixtureInput::Chunks(chunks) => {
-            let joined = chunks.join("");
-            let mut stream = StreamParser::new(library);
-            for chunk in &chunks {
-                stream.push(chunk);
-            }
-            let streamed = stream.finish();
-            let streamed_actual = program_summary(&streamed);
-            for mismatch in compare_expected_result(&expected, &streamed_actual) {
-                mismatches.push(format!("streamed finish: {mismatch}"));
-            }
+        let merged_metadata: Vec<&str> = merged
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect();
+        let batch_metadata: Vec<&str> = batch
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect();
+        if merged_metadata != batch_metadata {
+            mismatches.push(format!(
+                "merge statements differ from batch parse for {}",
+                case.id()
+            ));
+        }
+        let snapshot = parse_with_functions(merged_source, library, functions);
+        let mut actual = program_summary(&snapshot);
+        actual["statements"] = json!(merged_statement_names(merged_source));
+        mismatches.extend(compare_expected_result(&expected, &actual));
 
-            let batch = parse_with_functions(&joined, library, functions);
-            let batch_actual = program_summary(&batch);
-            for mismatch in compare_expected_result(&expected, &batch_actual) {
-                mismatches.push(format!("batch parse: {mismatch}"));
+        // Keep the public batch-parse view and merge metadata in agreement.
+        if parse(merged_source, library) != batch {
+            mismatches.push(format!(
+                "batch parse is not deterministic for {}",
+                case.id()
+            ));
+        }
+    } else {
+        match input {
+            FixtureInput::Input(source) => {
+                let snapshot = parse_with_functions(&source, library, functions);
+                let actual = program_summary(&snapshot);
+                mismatches.extend(compare_expected_result(&expected, &actual));
+            }
+            FixtureInput::Chunks(chunks) => {
+                let joined = chunks.join("");
+                let mut stream = StreamParser::new(library);
+                for chunk in &chunks {
+                    stream.push(chunk);
+                }
+                let streamed = stream.finish();
+                let streamed_actual = program_summary(&streamed);
+                for mismatch in compare_expected_result(&expected, &streamed_actual) {
+                    mismatches.push(format!("streamed finish: {mismatch}"));
+                }
+
+                let batch = parse_with_functions(&joined, library, functions);
+                let batch_actual = program_summary(&batch);
+                for mismatch in compare_expected_result(&expected, &batch_actual) {
+                    mismatches.push(format!("batch parse: {mismatch}"));
+                }
             }
         }
-    }
-    if case.patch().is_some() {
-        mismatches.push(format!("{EDITING_UNIMPLEMENTED_MISMATCH}: {}", case.id()));
     }
     if case.id().contains("roundtrip") {
         mismatches.push(format!(

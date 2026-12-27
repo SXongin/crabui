@@ -1,9 +1,10 @@
-//! OpenUI 1.0 source preparation, parsing, and program snapshots.
+//! OpenUI 1.0 source preparation, parsing, program snapshots, and editing.
 //!
 //! The parser accepts raw or marked OpenUI text, prepares it according to
 //! `language.md` §1.2, splits statements with the shared boundary rules, and
-//! returns a read-only [`ProgramSnapshot`]. The lexer, statement scanner,
-//! syntax AST, and analysis internals stay private.
+//! returns a read-only [`ProgramSnapshot`]. Incremental edit-mode replies merge
+//! through [`merge_statements`] into a span-preserving [`MergeResult`]. The
+//! lexer, statement scanner, syntax AST, and analysis internals stay private.
 
 mod boundary;
 mod builtins;

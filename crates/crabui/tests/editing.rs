@@ -248,3 +248,83 @@ fn merge_deleting_root_disables_garbage_collection() {
         ["$s", "a", "b"]
     );
 }
+
+#[test]
+fn merge_preserves_fenced_current_program_and_inserts_inside_the_fence() {
+    let library = load_validated_library();
+    let current = "Intro\n```openui\nroot = Stack([a])\na = Text(\"A\")\n```\nOutro\n";
+    let patch = "root = Stack([a, b])\na = Text(\"A2\")\nb = Text(\"B\")\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert_eq!(
+        result.merged_source(),
+        "Intro\n```openui\nroot = Stack([a, b])\na = Text(\"A2\")\nb = Text(\"B\")\n```\nOutro\n"
+    );
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["root", "a", "b"]
+    );
+}
+
+#[test]
+fn merge_reads_multiline_ternaries_in_both_current_and_patch() {
+    let library = load_validated_library();
+    let current = "root = Stack([t])\n$open = false\nt = Text(\"Closed\")\n";
+    let patch = "$open = true\nt = $open\n  ? Text(\"Open\")\n  : Text(\"Closed\")\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert!(
+        result
+            .merged_source()
+            .contains("t = $open\n  ? Text(\"Open\")\n  : Text(\"Closed\")\n"),
+        "multiline ternary patch statement must be kept intact: {:?}",
+        result.merged_source()
+    );
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["root", "$open", "t"]
+    );
+}
+
+#[test]
+fn merge_dedupes_current_and_patch_duplicates_with_last_definition_winning() {
+    let library = load_validated_library();
+
+    let current = "root = Stack([a])\na = Text(\"first\")\na = Text(\"second\")\n";
+    let deduped = merge_statements(current, "", &library);
+    assert_eq!(
+        statement_names(deduped.merged_source(), &library),
+        ["root", "a"]
+    );
+    assert_eq!(root_text(deduped.program()), "second");
+
+    let patched = merge_statements(
+        "root = Stack([x])\nx = Text(\"old\")\n",
+        "x = Text(\"one\")\nx = Text(\"two\")\n",
+        &library,
+    );
+    assert_eq!(
+        statement_names(patched.merged_source(), &library),
+        ["root", "x"]
+    );
+    assert_eq!(root_text(patched.program()), "two");
+}
+
+fn root_text(program: &crabui::ProgramSnapshot) -> String {
+    let root = match program.evaluated_tree().root() {
+        Some(crabui::parser::Node::Component(root)) => root,
+        other => panic!("expected component root, got {other:?}"),
+    };
+    let children = match root.prop("children") {
+        Some(crabui::parser::Node::Array(children)) => children,
+        other => panic!("expected children array, got {other:?}"),
+    };
+    let first = match &children[0] {
+        crabui::parser::Node::Component(component) => component,
+        other => panic!("expected Text child, got {other:?}"),
+    };
+    match first.prop("text") {
+        Some(crabui::parser::Node::Value(Value::String(text))) => text.clone(),
+        other => panic!("expected string text, got {other:?}"),
+    }
+}

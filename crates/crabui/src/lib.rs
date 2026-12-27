@@ -12,7 +12,7 @@
 //! conversions. The [`validation`] module provides the canonical pure
 //! validation-rules checker. The [`parser`] module prepares source text, splits
 //! statements, and produces a read-only [`ProgramSnapshot`] with an
-//! [`EvaluatedTree`].
+//! [`EvaluatedTree`]; [`merge_statements`] applies incremental edit patches.
 //! [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
 //! [`limits`] defines the [`Limits`] safety configuration. Runtime and channel
 //! modules arrive with later feature specs.
