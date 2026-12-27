@@ -55,6 +55,16 @@ fn tool_calls(outcome: &crabui::RuntimeOutcome) -> Vec<&ToolRequest> {
         .collect()
 }
 
+fn expensive_expression() -> String {
+    format!(
+        "@Count(@Filter([{}], \"\", \">\", 0))",
+        (1..=64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 #[test]
 fn ready_emits_query_tool_calls_in_source_order_and_resolves_success() {
     let runtime = runtime_with_tools(&["listTickets", "fetchStats"]);
@@ -200,6 +210,395 @@ fn missing_query_tool_fails_immediately_with_ordered_catalog_hint_and_defaults()
             "title",
             string("default")
         )]))]))
+    );
+}
+
+#[test]
+fn missing_query_tool_fails_fast_before_expensive_arguments_and_refresh_under_limit() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["Search", "listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(16);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        "root = Stack([Text(q.label)])\nq = Query(\"listtickets\", {{ n: {expensive} }}, {{ label: \"default\" }}, {expensive})\n"
+    );
+    let (session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert_eq!(open.mode, RuntimeMode::Ready);
+    assert_eq!(open.revision, 0);
+    assert!(tool_calls(&open).is_empty());
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(open.events.is_empty(), "{:?}", open.events);
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    let diagnostic = open
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "tool-not-found")
+        .expect("tool-not-found diagnostic");
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Query);
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    assert_eq!(diagnostic.tool_name(), Some("listtickets"));
+    let hint = diagnostic.hint().expect("catalog hint");
+    let search = hint.find("Search").expect("Search in hint");
+    let list = hint.find("listTickets").expect("listTickets in hint");
+    assert!(search < list, "hint must keep catalog order: {hint}");
+
+    let status = session.snapshot().query_status("q").expect("status");
+    assert!(!status.loading());
+    assert!(!status.refetching());
+    assert_eq!(status.tool(), Some("listtickets"));
+    assert_eq!(status.errors().len(), 1);
+    assert_eq!(status.errors()[0].code(), "tool-not-found");
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("label", string("default"))]))
+    );
+    assert_eq!(status.default_data(), status.data());
+}
+
+#[test]
+fn missing_query_tool_dependency_refetch_fails_fast_and_keeps_last_data() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        "$status = \"open\"\nroot = Stack([field, Text(q.label)])\nfield = Input(\"status\", \"Status\", $status)\nq = Query($status == \"open\" ? \"listTickets\" : \"listtickets\", {{ n: $status == \"open\" ? 1 : {expensive} }}, {{ label: \"default\" }})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "listTickets");
+    let request_id = calls[0].request_id();
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("real"))]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .query_status("q")
+            .expect("status")
+            .latest_data(),
+        Some(&Value::Object(object(vec![("label", string("real"))])))
+    );
+
+    let changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("closed"),
+    });
+    assert_eq!(changed.mode, RuntimeMode::Ready);
+    assert_eq!(changed.revision, 2);
+    assert!(changed.effects.is_empty(), "{:?}", changed.effects);
+    assert!(changed.events.is_empty(), "{:?}", changed.events);
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        changed.diagnostics
+    );
+    let diagnostic = changed
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "tool-not-found")
+        .expect("tool-not-found diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    assert_eq!(diagnostic.tool_name(), Some("listtickets"));
+    assert!(changed.effects.is_empty(), "no tool or refresh effect");
+    let status = session.snapshot().query_status("q").expect("status");
+    assert!(!status.loading());
+    assert!(!status.refetching());
+    assert_eq!(status.tool(), Some("listtickets"));
+    assert_eq!(status.errors()[0].code(), "tool-not-found");
+    assert_eq!(
+        status.latest_data(),
+        Some(&Value::Object(object(vec![("label", string("real"))])))
+    );
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("label", string("real"))]))
+    );
+    assert_eq!(
+        status.default_data(),
+        &Value::Object(object(vec![("label", string("default"))]))
+    );
+}
+
+#[test]
+fn missing_query_tool_refresh_command_fails_fast_before_expensive_expressions() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        "$flag = false\nargs = {{ n: $flag ? {expensive} : 1 }}\nrefreshExpr = $flag ? {expensive} : 5\nroot = Stack([go, Text(q.label)])\ngo = Button(\"Go\", Action([@Set($flag, true)]))\nq = Query($flag ? \"listtickets\" : \"listTickets\", args, {{ label: \"default\" }}, refreshExpr)\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "listTickets");
+    assert!(
+        open.effects
+            .iter()
+            .any(|effect| matches!(effect, HostEffect::Refresh(_))),
+        "{:?}",
+        open.effects
+    );
+    let request_id = calls[0].request_id();
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("real"))]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+
+    let toggled = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(toggled.revision, 2);
+    assert!(toggled.diagnostics.is_empty(), "{:?}", toggled.diagnostics);
+    assert!(toggled.effects.is_empty(), "{:?}", toggled.effects);
+
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "q".to_owned(),
+    });
+    assert_eq!(refreshed.mode, RuntimeMode::Ready);
+    assert_eq!(refreshed.revision, 3);
+    assert!(refreshed.effects.is_empty(), "{:?}", refreshed.effects);
+    assert!(refreshed.events.is_empty(), "{:?}", refreshed.events);
+    assert!(
+        refreshed
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        refreshed.diagnostics
+    );
+    let diagnostic = refreshed
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "tool-not-found")
+        .expect("tool-not-found diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    assert_eq!(diagnostic.tool_name(), Some("listtickets"));
+    let status = session.snapshot().query_status("q").expect("status");
+    assert!(!status.loading());
+    assert!(!status.refetching());
+    assert_eq!(status.tool(), Some("listtickets"));
+    assert_eq!(status.errors()[0].code(), "tool-not-found");
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("label", string("real"))]))
+    );
+    assert_eq!(
+        status.default_data(),
+        &Value::Object(object(vec![("label", string("default"))]))
+    );
+}
+
+#[test]
+fn missing_query_tool_run_action_fails_fast_before_expensive_expressions() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        "$flag = false\nargs = {{ n: $flag ? {expensive} : 1 }}\nrefreshExpr = $flag ? {expensive} : 5\nroot = Stack([go, Text(q.label)])\ngo = Button(\"Go\", Action([@Set($flag, true), @Run(q)]))\nq = Query($flag ? \"listtickets\" : \"listTickets\", args, {{ label: \"default\" }}, refreshExpr)\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    let request_id = calls[0].request_id();
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("real"))]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(triggered.mode, RuntimeMode::Ready);
+    assert_eq!(triggered.revision, 2);
+    assert!(triggered.effects.is_empty(), "{:?}", triggered.effects);
+    assert!(triggered.events.is_empty(), "{:?}", triggered.events);
+    assert!(
+        triggered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        triggered.diagnostics
+    );
+    let diagnostic = triggered
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "tool-not-found")
+        .expect("tool-not-found diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    assert_eq!(diagnostic.tool_name(), Some("listtickets"));
+    let status = session.snapshot().query_status("q").expect("status");
+    assert!(!status.loading());
+    assert!(!status.refetching());
+    assert_eq!(status.tool(), Some("listtickets"));
+    assert_eq!(status.errors()[0].code(), "tool-not-found");
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("label", string("real"))]))
+    );
+    assert_eq!(
+        status.default_data(),
+        &Value::Object(object(vec![("label", string("default"))]))
+    );
+}
+
+#[test]
+fn query_tool_expression_step_overflow_still_aborts_with_limit_exceeded() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source =
+        format!("root = Text(\"ok\")\nq = Query({expensive}, {{}}, {{ label: \"default\" }})\n");
+    let (session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(
+        open.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert!(
+        open.diagnostics.iter().all(|diagnostic| {
+            diagnostic.code() != "tool-not-found" && diagnostic.code() != "runtime-error"
+        }),
+        "{:?}",
+        open.diagnostics
+    );
+    assert!(session.snapshot().query_statuses().is_empty());
+}
+
+#[test]
+fn known_query_tool_expensive_refresh_still_aborts_with_limit_exceeded() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        "root = Text(\"ok\")\nq = Query(\"listTickets\", {{}}, {{ label: \"default\" }}, {expensive})\n"
+    );
+    let (session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(
+        open.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert!(session.snapshot().query_statuses().is_empty());
+}
+
+#[test]
+fn invalid_query_tool_or_arguments_fail_before_expensive_expressions() {
+    let expensive = expensive_expression();
+    let make_runtime = || {
+        let mut config = RuntimeConfig::default();
+        config.profile = RuntimeProfile::reference();
+        config.tools = ToolCatalog::from_iter(["listTickets"]);
+        config.limits = Limits::default().with_max_eval_steps(40);
+        Runtime::new(load_validated_library(), config).expect("valid runtime")
+    };
+
+    let tool_source = format!(
+        "root = Stack([Text(q.label)])\nq = Query(5, {{ n: {expensive} }}, {{ label: \"default\" }}, {expensive})\n"
+    );
+    let (session, open) = make_runtime().ready(&tool_source, PersistedMessageState::default());
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    let diagnostic = open
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "runtime-error")
+        .expect("runtime-error diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    let status = session.snapshot().query_status("q").expect("status");
+    assert_eq!(status.tool(), None);
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("label", string("default"))]))
+    );
+
+    let args_source = format!(
+        "root = Stack([Text(q.label)])\nq = Query(\"listTickets\", 5, {{ label: \"default\" }}, {expensive})\n"
+    );
+    let (session, open) = make_runtime().ready(&args_source, PersistedMessageState::default());
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    let diagnostic = open
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "runtime-error")
+        .expect("runtime-error diagnostic");
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    assert_eq!(diagnostic.tool_name(), Some("listTickets"));
+    let status = session.snapshot().query_status("q").expect("status");
+    assert_eq!(status.tool(), Some("listTickets"));
+    assert_eq!(
+        status.data(),
+        &Value::Object(object(vec![("label", string("default"))]))
     );
 }
 

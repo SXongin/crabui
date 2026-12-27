@@ -48,6 +48,16 @@ fn tool_calls(outcome: &crabui::RuntimeOutcome) -> Vec<&crabui::ToolRequest> {
         .collect()
 }
 
+fn expensive_expression() -> String {
+    format!(
+        "@Count(@Filter([{}], \"\", \">\", 0))",
+        (1..=64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 fn text_at(session: &crabui::Session, path: &str) -> Option<Value> {
     fn walk(node: &crabui::Node, path: &str) -> Option<Value> {
         match node {
@@ -470,6 +480,173 @@ newTicket = Mutation("createTicket", {title: $title})
         Some(&string("Bug"))
     );
     assert!(session.snapshot().diagnostics().contains(diagnostic));
+}
+
+#[test]
+fn missing_mutation_tool_fails_fast_before_expensive_arguments_under_limit() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["Search", "listTickets"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        r#"root = Stack([create, statusText])
+create = Button("Create", Action([@Run(newTicket)]))
+statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : newTicket.error.code))
+newTicket = Mutation("createTicket", {{ n: {expensive} }})
+"#
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:clear"))
+    );
+
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.mode, RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 1);
+    assert!(tool_calls(&outcome).is_empty());
+    assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+    let diagnostic = &outcome.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Mutation);
+    assert_eq!(diagnostic.code(), "tool-not-found");
+    assert_eq!(diagnostic.statement_id(), Some("newTicket"));
+    assert_eq!(diagnostic.tool_name(), Some("createTicket"));
+    let hint = diagnostic.hint().expect("catalog hint");
+    let search = hint.find("Search").expect("Search in hint");
+    let list = hint.find("listTickets").expect("listTickets in hint");
+    assert!(search < list, "hint must keep catalog order: {hint}");
+
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert_eq!(status.tool(), Some("createTicket"));
+    assert_eq!(status.data(), &Value::Null);
+    let error = status.error().expect("structured mutation error");
+    assert_eq!(error.code(), "tool-not-found");
+    assert_eq!(error.message(), diagnostic.message());
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:tool-not-found"))
+    );
+}
+
+#[test]
+fn mutation_tool_expression_step_overflow_still_aborts_with_limit_exceeded() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        r#"root = Stack([create, statusText])
+create = Button("Create", Action([@Run(newTicket)]))
+statusText = Text(newTicket.status)
+newTicket = Mutation({expensive}, {{}})
+"#
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let before = session.snapshot().clone();
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.revision, 0, "{:?}", outcome.diagnostics);
+    assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    assert!(
+        outcome.diagnostics.iter().all(|diagnostic| {
+            diagnostic.code() != "tool-not-found" && diagnostic.code() != "runtime-error"
+        }),
+        "{:?}",
+        outcome.diagnostics
+    );
+    assert_eq!(session.snapshot(), &before);
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("newTicket")
+            .expect("status")
+            .status(),
+        MutationState::Idle
+    );
+}
+
+#[test]
+fn invalid_mutation_tool_fails_before_expensive_arguments() {
+    let expensive = expensive_expression();
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = format!(
+        r#"root = Stack([create, statusText])
+create = Button("Create", Action([@Run(newTicket)]))
+statusText = Text(newTicket.status + ":" + (newTicket.error == null ? "clear" : newTicket.error.code))
+newTicket = Mutation(5, {{ n: {expensive} }})
+"#
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.revision, 1);
+    assert!(tool_calls(&outcome).is_empty());
+    assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let diagnostic = outcome
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code() == "runtime-error")
+        .expect("runtime-error diagnostic");
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Mutation);
+    assert_eq!(diagnostic.statement_id(), Some("newTicket"));
+    let status = session
+        .snapshot()
+        .mutation_status("newTicket")
+        .expect("mutation status");
+    assert_eq!(status.status(), MutationState::Error);
+    assert_eq!(status.tool(), None);
+    assert_eq!(status.error().expect("error").code(), "runtime-error");
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("error:runtime-error"))
+    );
 }
 
 #[test]

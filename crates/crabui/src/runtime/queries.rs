@@ -498,6 +498,37 @@ impl QueryRuntime {
         Resolution::Stale
     }
 
+    fn begin_attempt(
+        &mut self,
+        index: usize,
+        definition: &QueryStatement,
+        persisted: &PersistedMessageState,
+        tool_name: Option<String>,
+    ) {
+        let dependency_values = dependency_snapshot(definition.dependencies(), persisted.state());
+        if let Some(old_request) = self.states[index].pending_request.take() {
+            self.pending.remove(&old_request);
+        }
+        self.states[index].last_resolved_sequence = 0;
+        self.states[index].generation = self.states[index].generation.saturating_add(1);
+        self.states[index].tool_name = tool_name;
+        self.states[index].dependency_values = dependency_values;
+    }
+
+    fn fail_attempt(
+        &mut self,
+        index: usize,
+        definition: &QueryStatement,
+        persisted: &PersistedMessageState,
+        tool_name: Option<String>,
+        diagnostic: Diagnostic,
+    ) -> AttemptOutcome {
+        self.begin_attempt(index, definition, persisted, tool_name);
+        self.states[index].errors = vec![diagnostic];
+        self.states[index].pending_request = None;
+        AttemptOutcome::Effects(Vec::new())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn issue_attempt(
         &mut self,
@@ -521,6 +552,43 @@ impl QueryRuntime {
             &config.limits,
             budget,
         );
+        if tool_eval.limit_exceeded {
+            return AttemptOutcome::LimitExceeded(query_limit_diagnostics(
+                definition.name(),
+                tool_eval.diagnostics,
+            ));
+        }
+        let tool_name = match &tool_eval.value {
+            Value::String(name) => Some(name.clone()),
+            _ => None,
+        };
+        let tool_failure = if tool_name.is_none() {
+            Some(
+                Diagnostic::new(
+                    DiagnosticSource::Query,
+                    codes::RUNTIME_ERROR,
+                    "query tool name must evaluate to a string",
+                )
+                .with_statement_id(definition.name()),
+            )
+        } else if let Some(tool) = tool_name.as_deref() {
+            if config.tools.contains(tool) {
+                None
+            } else {
+                Some(tool_not_found_diagnostic(
+                    definition.name(),
+                    tool,
+                    &config.tools,
+                ))
+            }
+        } else {
+            None
+        };
+        if let Some(diagnostic) = tool_failure {
+            persisted.merge_from_eval_state(&tool_eval.state);
+            return self.fail_attempt(index, definition, persisted, tool_name, diagnostic);
+        }
+
         let args_eval = program.evaluate_query_arguments(
             definition,
             &seed,
@@ -529,6 +597,32 @@ impl QueryRuntime {
             &config.limits,
             budget,
         );
+        if args_eval.limit_exceeded {
+            let mut diagnostics = tool_eval.diagnostics;
+            diagnostics.extend(args_eval.diagnostics);
+            return AttemptOutcome::LimitExceeded(query_limit_diagnostics(
+                definition.name(),
+                diagnostics,
+            ));
+        }
+        let arguments = match args_eval.value {
+            Value::Object(object) => Some(object),
+            _ => None,
+        };
+        if arguments.is_none() {
+            let tool = tool_name.clone().expect("validated above");
+            let diagnostic = Diagnostic::new(
+                DiagnosticSource::Query,
+                codes::RUNTIME_ERROR,
+                "query arguments must evaluate to an object",
+            )
+            .with_statement_id(definition.name())
+            .with_tool_name(tool);
+            persisted.merge_from_eval_state(&tool_eval.state);
+            persisted.merge_from_eval_state(&args_eval.state);
+            return self.fail_attempt(index, definition, persisted, tool_name, diagnostic);
+        }
+
         let refresh_eval = program.evaluate_query_refresh(
             definition,
             &seed,
@@ -537,9 +631,8 @@ impl QueryRuntime {
             &config.limits,
             budget,
         );
-        if tool_eval.limit_exceeded || args_eval.limit_exceeded || refresh_eval.limit_exceeded {
-            let mut diagnostics = Vec::new();
-            diagnostics.extend(tool_eval.diagnostics);
+        if refresh_eval.limit_exceeded {
+            let mut diagnostics = tool_eval.diagnostics;
             diagnostics.extend(args_eval.diagnostics);
             diagnostics.extend(refresh_eval.diagnostics);
             return AttemptOutcome::LimitExceeded(query_limit_diagnostics(
@@ -551,70 +644,14 @@ impl QueryRuntime {
         persisted.merge_from_eval_state(&args_eval.state);
         persisted.merge_from_eval_state(&refresh_eval.state);
 
-        let tool_name = match tool_eval.value {
-            Value::String(name) => Some(name),
-            _ => None,
-        };
-        let arguments = match args_eval.value {
-            Value::Object(object) => Some(object),
-            _ => None,
-        };
+        let arguments = arguments.expect("validated above");
         let refresh_seconds = match refresh_eval.value {
             Value::Number(number) if number.as_f64() > 0.0 => Some(number.as_f64()),
             _ => None,
         };
-        let dependency_values = dependency_snapshot(definition.dependencies(), persisted.state());
-
-        if let Some(old_request) = self.states[index].pending_request.take() {
-            self.pending.remove(&old_request);
-        }
-        self.states[index].last_resolved_sequence = 0;
-        self.states[index].generation = self.states[index].generation.saturating_add(1);
-        self.states[index].tool_name = tool_name.clone();
-        self.states[index].dependency_values = dependency_values;
+        let tool = tool_name.clone().expect("validated above");
+        self.begin_attempt(index, definition, persisted, tool_name);
         let generation = self.states[index].generation;
-
-        let failure = if tool_name.is_none() {
-            Some(
-                Diagnostic::new(
-                    DiagnosticSource::Query,
-                    codes::RUNTIME_ERROR,
-                    "query tool name must evaluate to a string",
-                )
-                .with_statement_id(definition.name()),
-            )
-        } else if let Some(tool) = tool_name.as_deref() {
-            if !config.tools.contains(tool) {
-                Some(tool_not_found_diagnostic(
-                    definition.name(),
-                    tool,
-                    &config.tools,
-                ))
-            } else if arguments.is_none() {
-                Some(
-                    Diagnostic::new(
-                        DiagnosticSource::Query,
-                        codes::RUNTIME_ERROR,
-                        "query arguments must evaluate to an object",
-                    )
-                    .with_statement_id(definition.name())
-                    .with_tool_name(tool),
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(diagnostic) = failure {
-            self.states[index].errors = vec![diagnostic];
-            self.states[index].pending_request = None;
-            return AttemptOutcome::Effects(Vec::new());
-        }
-
-        let tool = tool_name.expect("validated above");
-        let arguments = arguments.expect("validated above");
         let sequence = self.allocate_sequence();
         let request_id = encode_query_request_id(sequence);
         self.states[index].pending_request = Some(request_id);

@@ -390,6 +390,30 @@ impl MutationRuntime {
         }
     }
 
+    fn limit_exceeded_start(
+        &mut self,
+        index: usize,
+        name: &str,
+        mut diagnostics: Vec<Diagnostic>,
+    ) -> MutationStart {
+        let message = format!("mutation \"{name}\" evaluation exceeds the step limit");
+        let has_limit = diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED);
+        if !has_limit {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticSource::Mutation,
+                    codes::LIMIT_EXCEEDED,
+                    message.clone(),
+                )
+                .with_statement_id(name),
+            );
+        }
+        self.states[index].set_error(codes::LIMIT_EXCEEDED, message, diagnostics.clone());
+        MutationStart::limit_exceeded(diagnostics)
+    }
+
     /// Starts one mutation run, evaluating tool/args against `seed` and
     /// checking the ordered case-sensitive catalog.
     #[allow(clippy::too_many_arguments)]
@@ -428,73 +452,34 @@ impl MutationRuntime {
             &config.limits,
             budget,
         );
-        let args_eval = program.evaluate_mutation_arguments(
-            &definition,
-            &tool_eval.state,
-            library,
-            &config.custom_functions,
-            &config.limits,
-            budget,
-        );
-        let mut diagnostics = Vec::new();
-        diagnostics.extend(tool_eval.diagnostics);
-        diagnostics.extend(args_eval.diagnostics);
-
-        if tool_eval.limit_exceeded || args_eval.limit_exceeded {
-            let message = format!("mutation \"{name}\" evaluation exceeds the step limit");
-            let has_limit = diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED);
-            if !has_limit {
-                diagnostics.push(
-                    Diagnostic::new(
-                        DiagnosticSource::Mutation,
-                        codes::LIMIT_EXCEEDED,
-                        message.clone(),
-                    )
-                    .with_statement_id(name),
-                );
-            }
-            self.states[index].set_error(codes::LIMIT_EXCEEDED, message, diagnostics.clone());
-            return Some(MutationStart::limit_exceeded(diagnostics));
+        let mut diagnostics = tool_eval.diagnostics;
+        if tool_eval.limit_exceeded {
+            return Some(self.limit_exceeded_start(index, name, diagnostics));
         }
-        persisted.merge_from_eval_state(&tool_eval.state);
-        persisted.merge_from_eval_state(&args_eval.state);
-
-        let tool_name = match tool_eval.value {
-            Value::String(tool) => Some(tool),
-            _ => None,
-        };
-        let arguments = match args_eval.value {
-            Value::Object(object) => Some(object),
+        let tool_name = match &tool_eval.value {
+            Value::String(tool) => Some(tool.clone()),
             _ => None,
         };
         self.states[index].tool_name = tool_name.clone();
-
-        let failure = if tool_name.is_none() {
+        let tool_failure = if tool_name.is_none() {
             Some(MutationError::new(
                 codes::RUNTIME_ERROR,
                 "mutation tool name must evaluate to a string",
             ))
         } else if let Some(tool) = tool_name.as_deref() {
-            if !config.tools.contains(tool) {
+            if config.tools.contains(tool) {
+                None
+            } else {
                 Some(MutationError::new(
                     codes::TOOL_NOT_FOUND,
                     format!("Unknown tool \"{tool}\""),
                 ))
-            } else if arguments.is_none() {
-                Some(MutationError::new(
-                    codes::RUNTIME_ERROR,
-                    "mutation arguments must evaluate to an object",
-                ))
-            } else {
-                None
             }
         } else {
             None
         };
-
-        if let Some(error) = failure {
+        if let Some(error) = tool_failure {
+            persisted.merge_from_eval_state(&tool_eval.state);
             let diagnostic = match (error.code(), tool_name.as_deref()) {
                 (codes::TOOL_NOT_FOUND, Some(tool)) => {
                     tool_not_found_diagnostic(name, tool, &config.tools)
@@ -513,6 +498,39 @@ impl MutationRuntime {
         }
 
         let tool = tool_name.expect("validated above");
+        let args_eval = program.evaluate_mutation_arguments(
+            &definition,
+            &tool_eval.state,
+            library,
+            &config.custom_functions,
+            &config.limits,
+            budget,
+        );
+        diagnostics.extend(args_eval.diagnostics);
+        if args_eval.limit_exceeded {
+            return Some(self.limit_exceeded_start(index, name, diagnostics));
+        }
+        persisted.merge_from_eval_state(&tool_eval.state);
+        persisted.merge_from_eval_state(&args_eval.state);
+
+        let arguments = match args_eval.value {
+            Value::Object(object) => Some(object),
+            _ => None,
+        };
+        if arguments.is_none() {
+            let error = MutationError::new(
+                codes::RUNTIME_ERROR,
+                "mutation arguments must evaluate to an object",
+            );
+            let diagnostic =
+                Diagnostic::new(DiagnosticSource::Mutation, error.code(), error.message())
+                    .with_statement_id(name)
+                    .with_tool_name(tool.clone());
+            diagnostics.push(diagnostic);
+            self.states[index].set_error(error.code(), error.message(), diagnostics.clone());
+            return Some(MutationStart::failed(diagnostics));
+        }
+
         let arguments = arguments.expect("validated above");
         let request_id = allocate_request_id(next_request_id);
         self.states[index].pending_request = Some(request_id);
