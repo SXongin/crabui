@@ -98,3 +98,32 @@ fn feishu_crate_readme_describes_the_implemented_channel() {
         );
     }
 }
+
+#[test]
+fn design_doc_describes_current_host_handoff_not_stale_store_api() {
+    let design = read_repo("docs/design.md");
+    for obsolete in [
+        "MessageStore",
+        "host-implemented trait",
+        "render_state",
+        "create_card_preview",
+        "sample integration snippet",
+    ] {
+        assert!(
+            !design.contains(obsolete),
+            "docs/design.md must not teach obsolete wording {obsolete:?}"
+        );
+    }
+    for current in [
+        "MessageRecord",
+        "FeishuChannel",
+        "FeishuSession",
+        "docs/host-integration.md",
+        "host_flow.rs",
+    ] {
+        assert!(
+            design.contains(current),
+            "docs/design.md should point at current host handoff API {current:?}"
+        );
+    }
+}
