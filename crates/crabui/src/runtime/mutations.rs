@@ -161,12 +161,17 @@ pub(crate) struct MutationRuntimeState {
     data: Value,
     error: Option<MutationError>,
     diagnostics: Vec<Diagnostic>,
+    evaluation_diagnostics: Vec<Diagnostic>,
     pending_request: Option<RequestId>,
 }
 
 impl MutationRuntimeState {
     pub(crate) fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    pub(crate) fn evaluation_diagnostics(&self) -> &[Diagnostic] {
+        &self.evaluation_diagnostics
     }
 
     pub(crate) fn status_view(&self) -> MutationStatus {
@@ -187,6 +192,7 @@ impl MutationRuntimeState {
             data: Value::Null,
             error: None,
             diagnostics: Vec::new(),
+            evaluation_diagnostics: Vec::new(),
             pending_request: None,
         }
     }
@@ -220,6 +226,7 @@ impl MutationRuntimeState {
         self.data = Value::Null;
         self.error = Some(MutationError::new(code, message));
         self.diagnostics = diagnostics;
+        self.evaluation_diagnostics.clear();
         self.pending_request = None;
     }
 }
@@ -250,7 +257,6 @@ pub(crate) enum MutationStart {
     /// The mutation entered `Loading` and emitted one host tool call.
     Started {
         effects: Vec<HostEffect>,
-        diagnostics: Vec<Diagnostic>,
         request_id: RequestId,
     },
     /// The mutation failed before dispatch (for example, a missing catalog
@@ -261,14 +267,9 @@ pub(crate) enum MutationStart {
 }
 
 impl MutationStart {
-    fn started(
-        effects: Vec<HostEffect>,
-        diagnostics: Vec<Diagnostic>,
-        request_id: RequestId,
-    ) -> Self {
+    fn started(effects: Vec<HostEffect>, request_id: RequestId) -> Self {
         Self::Started {
             effects,
-            diagnostics,
             request_id,
         }
     }
@@ -452,6 +453,8 @@ impl MutationRuntime {
             &config.limits,
             budget,
         );
+        let mut evaluation_diagnostics = Vec::new();
+        extend_unique_diagnostics(&mut evaluation_diagnostics, &tool_eval.diagnostics);
         let mut diagnostics = tool_eval.diagnostics;
         if tool_eval.limit_exceeded {
             return Some(self.limit_exceeded_start(index, name, diagnostics));
@@ -506,6 +509,7 @@ impl MutationRuntime {
             &config.limits,
             budget,
         );
+        extend_unique_diagnostics(&mut evaluation_diagnostics, &args_eval.diagnostics);
         diagnostics.extend(args_eval.diagnostics);
         if args_eval.limit_exceeded {
             return Some(self.limit_exceeded_start(index, name, diagnostics));
@@ -533,6 +537,7 @@ impl MutationRuntime {
 
         let arguments = arguments.expect("validated above");
         let request_id = allocate_request_id(next_request_id);
+        self.states[index].evaluation_diagnostics = evaluation_diagnostics;
         self.states[index].pending_request = Some(request_id);
         self.states[index].state = MutationState::Loading;
         self.states[index].tool_name = Some(tool.clone());
@@ -550,9 +555,16 @@ impl MutationRuntime {
                 arguments,
                 kind: ToolKind::Mutation,
             })],
-            diagnostics,
             request_id,
         ))
+    }
+}
+
+fn extend_unique_diagnostics(target: &mut Vec<Diagnostic>, diagnostics: &[Diagnostic]) {
+    for diagnostic in diagnostics {
+        if !target.contains(diagnostic) {
+            target.push(diagnostic.clone());
+        }
     }
 }
 

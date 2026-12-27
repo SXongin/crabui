@@ -603,6 +603,241 @@ fn invalid_query_tool_or_arguments_fail_before_expensive_expressions() {
 }
 
 #[test]
+fn query_argument_expression_diagnostic_is_propagated_with_tool_request_once() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = "root = Stack([Text(q.filter == null ? \"none\" : \"set\")])\nq = Query(\"lookup\", {filter: @NoSuchFunction()}, {filter: null})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    let diagnostics: Vec<_> = open
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == "unknown-function")
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{:?}", open.diagnostics);
+    let diagnostic = diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Parser);
+    assert_eq!(diagnostic.statement_id(), Some("q"));
+    assert_eq!(session.snapshot().diagnostics(), &open.diagnostics);
+
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    assert_eq!(calls[0].kind(), ToolKind::Query);
+    assert_eq!(calls[0].arguments().len(), 1);
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+    let request_id = calls[0].request_id();
+    let status = session.snapshot().query_status("q").expect("status");
+    assert!(status.loading());
+    assert!(status.errors().is_empty(), "{:?}", status.errors());
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("ok", Value::Bool(true))]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "unchanged diagnostics must not repeat in the outcome: {:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(session.snapshot().diagnostics(), &open.diagnostics);
+    assert_eq!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1
+    );
+
+    let persisted = session.persisted_state();
+    let (reopened, reopened_open) = runtime.ready(source, persisted);
+    assert_eq!(
+        reopened_open
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1,
+        "{:?}",
+        reopened_open.diagnostics
+    );
+    assert_eq!(
+        reopened
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1
+    );
+    let calls = tool_calls(&reopened_open);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+}
+
+#[test]
+fn query_default_and_refresh_expression_diagnostics_are_propagated_once() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = "root = Text(\"ok\")\nq = Query(\"lookup\", {a: 1}, {value: @NoSuchDefault()}, @NoSuchRefresh())\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    assert_eq!(open.diagnostics.len(), 2, "{:?}", open.diagnostics);
+    assert_eq!(
+        open.diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code())
+            .collect::<Vec<_>>(),
+        ["unknown-function", "unknown-function"]
+    );
+    assert!(
+        open.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message().contains("@NoSuchDefault"))
+    );
+    assert!(
+        open.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message().contains("@NoSuchRefresh"))
+    );
+    assert_eq!(session.snapshot().diagnostics(), &open.diagnostics);
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    assert_eq!(calls[0].arguments().get("a"), Some(&number(1.0)));
+    assert!(
+        !open
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, HostEffect::Refresh(_))),
+        "{:?}",
+        open.effects
+    );
+    let status = session.snapshot().query_status("q").expect("status");
+    assert!(status.loading());
+    assert_eq!(status.generation(), 1);
+    let Value::Object(defaults) = status.default_data() else {
+        panic!("expected object defaults, got {:?}", status.default_data());
+    };
+    assert_eq!(defaults.get("value"), Some(&Value::Null));
+
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "q".to_owned(),
+    });
+    assert_eq!(refreshed.revision, 1);
+    assert!(
+        refreshed.diagnostics.is_empty(),
+        "unchanged diagnostics must not repeat across refresh: {:?}",
+        refreshed.diagnostics
+    );
+    assert_eq!(tool_calls(&refreshed).len(), 1);
+    assert_eq!(
+        session.snapshot().diagnostics(),
+        open.diagnostics.as_slice(),
+        "snapshot must keep each expression diagnostic exactly once"
+    );
+}
+
+#[test]
+fn query_dependency_refetch_and_run_action_propagate_expression_diagnostics_once() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = r#"$dep = "ok"
+$bad = false
+root = Stack([toggle, run, Text(q1.filter == null ? "none" : q1.filter), Text(q2.filter == null ? "none" : q2.filter)])
+toggle = Button("Toggle", Action([@Set($dep, "bad"), @Set($bad, true)]))
+run = Button("Run", Action([@Run(q2)]))
+args2 = {filter: $bad ? @NoSuchFunction() : "ok"}
+q1 = Query("lookup", {filter: $dep == "ok" ? "good" : @NoSuchDep()}, {filter: null})
+q2 = Query("lookup", args2, {filter: null})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert_eq!(tool_calls(&open).len(), 2);
+
+    let toggled = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(toggled.revision, 1);
+    assert_eq!(toggled.diagnostics.len(), 1, "{:?}", toggled.diagnostics);
+    assert!(toggled.diagnostics[0].message().contains("@NoSuchDep"));
+    assert_eq!(toggled.diagnostics[0].statement_id(), Some("q1"));
+    assert_eq!(session.snapshot().diagnostics(), &toggled.diagnostics);
+    let calls = tool_calls(&toggled);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+
+    let ran = session.dispatch(Command::TriggerAction {
+        component: "root.children[1]".parse().expect("path"),
+    });
+    assert_eq!(ran.revision, 2);
+    assert_eq!(ran.diagnostics.len(), 1, "{:?}", ran.diagnostics);
+    assert!(ran.diagnostics[0].message().contains("@NoSuchFunction"));
+    assert_eq!(ran.diagnostics[0].statement_id(), Some("args2"));
+    let calls = tool_calls(&ran);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+    let snapshot = session.snapshot();
+    assert_eq!(
+        snapshot.diagnostics().len(),
+        2,
+        "{:?}",
+        snapshot.diagnostics()
+    );
+    assert_eq!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| (diagnostic.statement_id(), diagnostic.message()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("q1"), toggled.diagnostics[0].message()),
+            (Some("args2"), ran.diagnostics[0].message()),
+        ]
+    );
+
+    let reran = session.dispatch(Command::TriggerAction {
+        component: "root.children[1]".parse().expect("path"),
+    });
+    assert_eq!(reran.revision, 3);
+    assert!(
+        reran.diagnostics.is_empty(),
+        "unchanged diagnostics must not repeat across @Run: {:?}",
+        reran.diagnostics
+    );
+    assert_eq!(tool_calls(&reran).len(), 1);
+    assert_eq!(session.snapshot().diagnostics().len(), 2);
+}
+
+#[test]
+fn query_tool_expression_diagnostic_is_propagated_once_with_failure() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = "root = Text(\"ok\")\nq = Query(@NoSuchFunction(), {}, {})\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    assert!(tool_calls(&open).is_empty());
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    let codes: Vec<_> = open
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code())
+        .collect();
+    assert_eq!(
+        codes,
+        ["unknown-function", "runtime-error"],
+        "{:?}",
+        open.diagnostics
+    );
+    assert_eq!(session.snapshot().diagnostics(), &open.diagnostics);
+    let status = session.snapshot().query_status("q").expect("status");
+    assert_eq!(status.errors().len(), 1);
+    assert_eq!(status.errors()[0].code(), "runtime-error");
+    assert_eq!(status.tool(), None);
+}
+
+#[test]
 fn resolving_unknown_or_already_resolved_request_ids_is_a_diagnostic_noop() {
     let runtime = runtime_with_tools(&["listTickets"]);
     let source = "root = Stack([Text(\"ok\")])\ntickets = Query(\"listTickets\", {}, {})\n";

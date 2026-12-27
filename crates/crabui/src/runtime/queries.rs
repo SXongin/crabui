@@ -185,6 +185,7 @@ pub(crate) struct QueryRuntimeState {
     dependency_values: Object,
     latest: Option<Value>,
     errors: Vec<Diagnostic>,
+    evaluation_diagnostics: Vec<Diagnostic>,
     pending_request: Option<RequestId>,
     generation: u64,
     /// Sequence of the most recent live request resolved while the request id
@@ -200,6 +201,7 @@ impl QueryRuntimeState {
             dependency_values: Object::new(),
             latest: None,
             errors: Vec::new(),
+            evaluation_diagnostics: Vec::new(),
             pending_request: None,
             generation: 0,
             last_resolved_sequence: 0,
@@ -220,6 +222,10 @@ impl QueryRuntimeState {
 
     pub(crate) fn errors(&self) -> &[Diagnostic] {
         &self.errors
+    }
+
+    pub(crate) fn evaluation_diagnostics(&self) -> &[Diagnostic] {
+        &self.evaluation_diagnostics
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -504,6 +510,7 @@ impl QueryRuntime {
         definition: &QueryStatement,
         persisted: &PersistedMessageState,
         tool_name: Option<String>,
+        evaluation_diagnostics: Vec<Diagnostic>,
     ) {
         let dependency_values = dependency_snapshot(definition.dependencies(), persisted.state());
         if let Some(old_request) = self.states[index].pending_request.take() {
@@ -513,8 +520,10 @@ impl QueryRuntime {
         self.states[index].generation = self.states[index].generation.saturating_add(1);
         self.states[index].tool_name = tool_name;
         self.states[index].dependency_values = dependency_values;
+        self.states[index].evaluation_diagnostics = evaluation_diagnostics;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fail_attempt(
         &mut self,
         index: usize,
@@ -522,8 +531,15 @@ impl QueryRuntime {
         persisted: &PersistedMessageState,
         tool_name: Option<String>,
         diagnostic: Diagnostic,
+        evaluation_diagnostics: Vec<Diagnostic>,
     ) -> AttemptOutcome {
-        self.begin_attempt(index, definition, persisted, tool_name);
+        self.begin_attempt(
+            index,
+            definition,
+            persisted,
+            tool_name,
+            evaluation_diagnostics,
+        );
         self.states[index].errors = vec![diagnostic];
         self.states[index].pending_request = None;
         AttemptOutcome::Effects(Vec::new())
@@ -558,6 +574,8 @@ impl QueryRuntime {
                 tool_eval.diagnostics,
             ));
         }
+        let mut evaluation_diagnostics = Vec::new();
+        extend_unique_diagnostics(&mut evaluation_diagnostics, &tool_eval.diagnostics);
         let tool_name = match &tool_eval.value {
             Value::String(name) => Some(name.clone()),
             _ => None,
@@ -586,7 +604,14 @@ impl QueryRuntime {
         };
         if let Some(diagnostic) = tool_failure {
             persisted.merge_from_eval_state(&tool_eval.state);
-            return self.fail_attempt(index, definition, persisted, tool_name, diagnostic);
+            return self.fail_attempt(
+                index,
+                definition,
+                persisted,
+                tool_name,
+                diagnostic,
+                evaluation_diagnostics,
+            );
         }
 
         let args_eval = program.evaluate_query_arguments(
@@ -605,6 +630,7 @@ impl QueryRuntime {
                 diagnostics,
             ));
         }
+        extend_unique_diagnostics(&mut evaluation_diagnostics, &args_eval.diagnostics);
         let arguments = match args_eval.value {
             Value::Object(object) => Some(object),
             _ => None,
@@ -620,7 +646,14 @@ impl QueryRuntime {
             .with_tool_name(tool);
             persisted.merge_from_eval_state(&tool_eval.state);
             persisted.merge_from_eval_state(&args_eval.state);
-            return self.fail_attempt(index, definition, persisted, tool_name, diagnostic);
+            return self.fail_attempt(
+                index,
+                definition,
+                persisted,
+                tool_name,
+                diagnostic,
+                evaluation_diagnostics,
+            );
         }
 
         let refresh_eval = program.evaluate_query_refresh(
@@ -640,6 +673,7 @@ impl QueryRuntime {
                 diagnostics,
             ));
         }
+        extend_unique_diagnostics(&mut evaluation_diagnostics, &refresh_eval.diagnostics);
         persisted.merge_from_eval_state(&tool_eval.state);
         persisted.merge_from_eval_state(&args_eval.state);
         persisted.merge_from_eval_state(&refresh_eval.state);
@@ -650,7 +684,13 @@ impl QueryRuntime {
             _ => None,
         };
         let tool = tool_name.clone().expect("validated above");
-        self.begin_attempt(index, definition, persisted, tool_name);
+        self.begin_attempt(
+            index,
+            definition,
+            persisted,
+            tool_name,
+            evaluation_diagnostics,
+        );
         let generation = self.states[index].generation;
         let sequence = self.allocate_sequence();
         let request_id = encode_query_request_id(sequence);
@@ -683,6 +723,14 @@ impl QueryRuntime {
 enum AttemptOutcome {
     Effects(Vec<HostEffect>),
     LimitExceeded(Vec<Diagnostic>),
+}
+
+pub(crate) fn extend_unique_diagnostics(target: &mut Vec<Diagnostic>, diagnostics: &[Diagnostic]) {
+    for diagnostic in diagnostics {
+        if !target.contains(diagnostic) {
+            target.push(diagnostic.clone());
+        }
+    }
 }
 
 pub(crate) fn query_limit_diagnostics(

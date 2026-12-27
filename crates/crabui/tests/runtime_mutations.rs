@@ -650,6 +650,158 @@ newTicket = Mutation(5, {{ n: {expensive} }})
 }
 
 #[test]
+fn mutation_argument_expression_diagnostic_is_propagated_with_tool_request_once() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = r#"root = Stack([run, statusText])
+run = Button("Run", Action([@Run(save)]))
+statusText = Text(save.status)
+save = Mutation("lookup", {filter: @NoSuchFunction()})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    let diagnostics: Vec<_> = triggered
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == "unknown-function")
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{:?}", triggered.diagnostics);
+    assert_eq!(diagnostics[0].statement_id(), Some("save"));
+    assert_eq!(session.snapshot().diagnostics(), &triggered.diagnostics);
+    let calls = tool_calls(&triggered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    assert_eq!(calls[0].kind(), ToolKind::Mutation);
+    assert_eq!(calls[0].arguments().len(), 1);
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+    let request_id = calls[0].request_id();
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Loading
+    );
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(resolved.revision, 2);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "unchanged diagnostics must not repeat in the outcome: {:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(session.snapshot().diagnostics(), &triggered.diagnostics);
+    assert_eq!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Success
+    );
+
+    let persisted = session.persisted_state();
+    let (mut reopened, reopened_open) = runtime.ready(source, persisted);
+    assert!(
+        reopened_open.diagnostics.is_empty(),
+        "{:?}",
+        reopened_open.diagnostics
+    );
+    assert!(reopened.snapshot().diagnostics().is_empty());
+    let rerun = reopened.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(
+        rerun
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1,
+        "{:?}",
+        rerun.diagnostics
+    );
+    let calls = tool_calls(&rerun);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+}
+
+#[test]
+fn resumed_plan_mutation_argument_diagnostic_is_propagated_once() {
+    let runtime = runtime_with_tools(&["lookup"]);
+    let source = r#"root = Stack([run, statusText])
+run = Button("Run", Action([@Run(first), @Run(second)]))
+statusText = Text(first.status + ":" + second.status)
+first = Mutation("lookup", {})
+second = Mutation("lookup", {filter: @NoSuchFunction()})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let started = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert!(started.diagnostics.is_empty(), "{:?}", started.diagnostics);
+    let calls = tool_calls(&started);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    let first_request = calls[0].request_id();
+
+    let resumed = session.dispatch(Command::ResolveTool {
+        request_id: first_request,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(resumed.revision, 2);
+    assert_eq!(resumed.diagnostics.len(), 1, "{:?}", resumed.diagnostics);
+    assert_eq!(resumed.diagnostics[0].code(), "unknown-function");
+    assert_eq!(resumed.diagnostics[0].statement_id(), Some("second"));
+    assert_eq!(session.snapshot().diagnostics(), &resumed.diagnostics);
+    let calls = tool_calls(&resumed);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "lookup");
+    assert_eq!(calls[0].arguments().get("filter"), Some(&Value::Null));
+    let second_request = calls[0].request_id();
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: second_request,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(resolved.revision, 3);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "unchanged diagnostics must not repeat: {:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "unknown-function")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn missing_mutation_tool_without_prior_step_stops_before_later_event_and_recovers() {
     let runtime = runtime_with_tools(&["Search", "CreateTicket", "listTickets"]);
     let source = r#"$title = "Bug"
