@@ -1,6 +1,6 @@
 //! Library-aware program analysis, component validation, and evaluation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
@@ -97,6 +97,7 @@ pub(super) fn analyze_staged<'a>(
         eval_depth: 0,
         reported_limit: HashSet::new(),
         loop_bindings: Vec::new(),
+        origins: BTreeMap::new(),
         max_eval_steps,
         eval_steps: 0,
         step_exceeded: false,
@@ -155,14 +156,15 @@ pub(super) fn analyze_staged<'a>(
         found
     };
 
-    let mut tree = EvaluatedTree::new(None);
+    let mut tree = EvaluatedTree::default();
     if let Some(entry_name) = &entry {
         let result = evaluator.eval_entry(entry_name);
         if evaluator.step_exceeded {
             return eval_step_failure(max_eval_steps);
         }
         if matches!(result.node, Node::Component(_)) && !result.absent {
-            tree = EvaluatedTree::new(Some(result.node));
+            let origins = std::mem::take(&mut evaluator.origins);
+            tree = EvaluatedTree::new(Some(result.node), origins);
             if fallback && !streaming {
                 evaluator
                     .diagnostics
@@ -268,6 +270,7 @@ struct EvalContext {
     statement_index: usize,
     instance_path: Option<String>,
     error_path: String,
+    at_statement_root: bool,
 }
 
 impl EvalContext {
@@ -277,6 +280,7 @@ impl EvalContext {
             statement_index: index,
             instance_path: instance_path.or_else(|| Some(name.to_owned())),
             error_path: String::new(),
+            at_statement_root: true,
         }
     }
 
@@ -293,6 +297,7 @@ impl EvalContext {
             statement_index: self.statement_index,
             instance_path,
             error_path,
+            at_statement_root: false,
         }
     }
 
@@ -309,6 +314,7 @@ impl EvalContext {
             statement_index: self.statement_index,
             instance_path,
             error_path,
+            at_statement_root: false,
         }
     }
 
@@ -321,6 +327,7 @@ impl EvalContext {
             statement_index: self.statement_index,
             instance_path: self.instance_path.clone(),
             error_path,
+            at_statement_root: false,
         }
     }
 
@@ -333,7 +340,14 @@ impl EvalContext {
             statement_index: self.statement_index,
             instance_path: self.instance_path.clone(),
             error_path,
+            at_statement_root: false,
         }
+    }
+
+    fn without_origin(&self) -> Self {
+        let mut context = self.clone();
+        context.at_statement_root = false;
+        context
     }
 
     fn for_referenced_statement(&self, name: &str, index: usize) -> Self {
@@ -342,6 +356,7 @@ impl EvalContext {
             statement_index: index,
             instance_path: self.instance_path.clone(),
             error_path: String::new(),
+            at_statement_root: true,
         }
     }
 }
@@ -392,6 +407,7 @@ struct Evaluator<'a> {
     eval_depth: usize,
     reported_limit: HashSet<String>,
     loop_bindings: Vec<(String, Node)>,
+    origins: BTreeMap<String, String>,
     max_eval_steps: usize,
     eval_steps: usize,
     step_exceeded: bool,
@@ -739,8 +755,9 @@ impl Evaluator<'_> {
             }
             Expr::Object(entries) => {
                 let mut converted = Vec::with_capacity(entries.len());
+                let entry_ctx = ctx.without_origin();
                 for (key, value) in entries {
-                    let result = self.eval_expr(value, ctx);
+                    let result = self.eval_expr(value, &entry_ctx);
                     converted.push((key.clone(), result.node));
                 }
                 let node = if converted
@@ -963,8 +980,9 @@ impl Evaluator<'_> {
         }
         let mut evaluated = Vec::with_capacity(args.len());
         let mut unresolved = false;
+        let argument_ctx = ctx.without_origin();
         for argument in args {
-            let result = self.eval_expr(argument, ctx);
+            let result = self.eval_expr(argument, &argument_ctx);
             unresolved |= result.unresolved;
             evaluated.push(result.node);
         }
@@ -991,8 +1009,9 @@ impl Evaluator<'_> {
     fn eval_action_wrapper(&mut self, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
         let mut calls = Vec::new();
+        let argument_ctx = ctx.without_origin();
         for argument in args {
-            let result = self.eval_value_position(argument, ctx);
+            let result = self.eval_value_position(argument, &argument_ctx);
             if self.step_exceeded {
                 return EvalResult {
                     node: ops::null_value(),
@@ -1017,6 +1036,7 @@ impl Evaluator<'_> {
 
     fn eval_builtin_action(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
+        let argument_ctx = ctx.without_origin();
         let call = match name {
             "Set" => {
                 let Some(target) = args.first().and_then(state_target_name) else {
@@ -1025,7 +1045,7 @@ impl Evaluator<'_> {
                 let Some(value_expr) = args.get(1) else {
                     return no_action(false);
                 };
-                let value = self.eval_value_position(value_expr, ctx);
+                let value = self.eval_value_position(value_expr, &argument_ctx);
                 unresolved |= value.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
@@ -1058,7 +1078,7 @@ impl Evaluator<'_> {
                 let Some(message_expr) = args.first() else {
                     return no_action(false);
                 };
-                let message = self.eval_value_position(message_expr, ctx);
+                let message = self.eval_value_position(message_expr, &argument_ctx);
                 unresolved |= message.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
@@ -1068,7 +1088,7 @@ impl Evaluator<'_> {
                 }
                 let mut call_args = vec![message.node];
                 if let Some(context_expr) = args.get(1) {
-                    let context = self.eval_value_position(context_expr, ctx);
+                    let context = self.eval_value_position(context_expr, &argument_ctx);
                     unresolved |= context.unresolved;
                     if self.step_exceeded {
                         return step_exceeded_action();
@@ -1083,7 +1103,7 @@ impl Evaluator<'_> {
                 let Some(url_expr) = args.first() else {
                     return no_action(false);
                 };
-                let url = self.eval_value_position(url_expr, ctx);
+                let url = self.eval_value_position(url_expr, &argument_ctx);
                 unresolved |= url.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
@@ -1644,7 +1664,8 @@ impl Evaluator<'_> {
                 unknown_component: false,
             };
         }
-        let array_result = self.eval_expr(&args[0], ctx);
+        let arg_ctx = ctx.without_origin();
+        let array_result = self.eval_expr(&args[0], &arg_ctx);
         let unresolved = array_result.unresolved;
         let Some(items) = ops::array_items(&array_result.node) else {
             return EvalResult {
@@ -1821,6 +1842,10 @@ impl Evaluator<'_> {
                 absent: true,
                 unknown_component: false,
             };
+        }
+        if ctx.at_statement_root {
+            self.origins
+                .insert(instance_path.as_str().to_owned(), ctx.statement_id.clone());
         }
         let instance = ComponentInstance::new(instance_path, component.name.clone(), props);
         EvalResult {

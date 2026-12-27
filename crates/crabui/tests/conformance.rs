@@ -14,6 +14,7 @@ use crabui::parser::{
     ComponentInstance, CustomFunctionError, CustomFunctions, Node, ProgramSnapshot, StreamParser,
     merge_statements, parse, parse_with, parse_with_functions,
 };
+use crabui::serialize::serialize;
 use crabui::validation::validate_value;
 use crabui::value::Value as OpenValue;
 use crabui::{DiagnosticSource, Limits, ValidatedLibrary};
@@ -555,8 +556,6 @@ fn expected_comparison_distinguishes_null_error_object_fields_from_omitted_field
     );
 }
 
-const SERIALIZATION_UNIMPLEMENTED_MISMATCH: &str = "canonical serialization is not implemented yet";
-
 fn run_validation_fixture(case: &FixtureCase) -> Option<ConformanceOutcome> {
     let validation = case.validation()?;
     let object = validation
@@ -829,6 +828,11 @@ fn run_fixture(
                 let snapshot = parse_with_functions(&source, library, functions);
                 let actual = program_summary(&snapshot);
                 mismatches.extend(compare_expected_result(&expected, &actual));
+                if case.id().contains("roundtrip") {
+                    mismatches.extend(roundtrip_mismatches(
+                        case, &snapshot, library, functions, "input",
+                    ));
+                }
             }
             FixtureInput::Chunks(chunks) => {
                 let joined = chunks.join("");
@@ -847,19 +851,50 @@ fn run_fixture(
                 for mismatch in compare_expected_result(&expected, &batch_actual) {
                     mismatches.push(format!("batch parse: {mismatch}"));
                 }
+                if case.id().contains("roundtrip") {
+                    mismatches.extend(roundtrip_mismatches(
+                        case, &streamed, library, functions, "streamed",
+                    ));
+                    mismatches.extend(roundtrip_mismatches(
+                        case, &batch, library, functions, "batch",
+                    ));
+                }
             }
         }
-    }
-    if case.id().contains("roundtrip") {
-        mismatches.push(format!(
-            "{SERIALIZATION_UNIMPLEMENTED_MISMATCH}: {}",
-            case.id()
-        ));
     }
     if mismatches.is_empty() {
         ConformanceOutcome::Pass
     } else {
         ConformanceOutcome::Fail(mismatches)
+    }
+}
+
+fn root_summary(snapshot: &ProgramSnapshot) -> Value {
+    snapshot
+        .evaluated_tree()
+        .root()
+        .map(node_to_json)
+        .unwrap_or(Value::Null)
+}
+
+fn roundtrip_mismatches(
+    case: &FixtureCase,
+    snapshot: &ProgramSnapshot,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+    label: &str,
+) -> Vec<String> {
+    let serialized = serialize(snapshot, library);
+    let reparsed = parse_with_functions(&serialized, library, functions);
+    let expected_root = root_summary(snapshot);
+    let actual_root = root_summary(&reparsed);
+    if expected_root == actual_root {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{label} round-trip root mismatch for {}: serialized {serialized:?}, expected {expected_root}, got {actual_root}",
+            case.id()
+        )]
     }
 }
 
