@@ -669,6 +669,46 @@ fn fatal_merge_preserves_stored_source_for_subsequent_edits() {
 }
 
 #[test]
+fn non_fatal_delete_all_edit_commits_empty_source() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    let source = "$v = \"kept\"\nroot = Stack([Text(\"a\")])\n";
+    let (mut session, _) = runtime.ready(source, crabui::PersistedMessageState::default());
+
+    let deleted = session.apply_edit("$v = null\nroot = null\n");
+    assert_eq!(deleted.revision, 1);
+    assert!(
+        deleted
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"
+                && diagnostic.code() != "parse-exception"),
+        "delete-all merge must not be fatal: {:?}",
+        deleted.diagnostics
+    );
+    assert_eq!(
+        session.source(),
+        "",
+        "non-fatal empty merge must replace the stored source"
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+
+    let edited = session.apply_edit("root = Stack([Text(\"b\")])\n");
+    assert_eq!(edited.revision, 2);
+    assert_eq!(session.source(), "root = Stack([Text(\"b\")])");
+    assert!(
+        !session.source().contains("$v"),
+        "deleted statement must not be resurrected from a stale stored source"
+    );
+    let root = session
+        .snapshot()
+        .evaluated_tree()
+        .root()
+        .expect("edited root");
+    assert!(matches!(root, crabui::Node::Component(component) if component.component() == "Stack"));
+}
+
+#[test]
 fn streaming_source_stops_growing_when_parser_latches_on_source_limit() {
     let library = load_validated_library();
     let mut config = RuntimeConfig::default();
