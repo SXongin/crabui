@@ -6,13 +6,21 @@ mod common;
 
 use common::{load_library_text, load_validated_library};
 use crabui::{
-    Command, FieldComponentProfile, FormSpec, InstancePath, LibrarySpec, PersistedMessageState,
-    Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, ValidatedLibrary, Value,
+    Command, FieldComponentProfile, FormSpec, HostEffect, InstancePath, LibrarySpec, Node,
+    PersistedMessageState, Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, ToolCatalog,
+    ToolKind, ToolOutcome, ValidatedLibrary, Value,
 };
 
 fn reference_runtime() -> Runtime {
     let mut config = RuntimeConfig::default();
     config.profile = RuntimeProfile::reference();
+    Runtime::new(load_validated_library(), config).expect("valid runtime")
+}
+
+fn reference_runtime_with_tools(tools: &[&str]) -> Runtime {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(tools.iter().copied());
     Runtime::new(load_validated_library(), config).expect("valid runtime")
 }
 
@@ -569,6 +577,149 @@ tierField = Input("tier", "Tier", $tier)
             .iter()
             .any(|field| field.name() == "tier" && field.value() == &string("gold"))
     );
+}
+
+#[test]
+fn invalid_submit_form_bound_to_query_dependency_stores_without_query_effects() {
+    let runtime = reference_runtime_with_tools(&["listTickets"]);
+    let source = r#"$email = ""
+root = Stack([Text($email), signup, Text(tickets.rows[0].title)])
+signup = Form("signup", [emailField])
+emailField = Input("email", "Email", $email, {required: true, email: true})
+tickets = Query("listTickets", {email: $email}, {rows: [{title: "default"}]})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let first_call = open
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            HostEffect::ToolCall(request) => Some(request),
+            HostEffect::Refresh(_) => None,
+        })
+        .expect("initial query fetch");
+    assert_eq!(first_call.kind(), ToolKind::Query);
+    assert_eq!(first_call.arguments().get("email"), Some(&string("")));
+    let first_request_id = first_call.request_id();
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: first_request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![(
+            "rows",
+            Value::Array(vec![Value::Object(object(vec![("title", string("Real"))]))]),
+        )]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    let form_path = form(session.snapshot().forms(), "signup")
+        .instance_path()
+        .clone();
+    let generation_before = session
+        .snapshot()
+        .query_status("tickets")
+        .expect("tickets status")
+        .generation();
+
+    let invalid = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![("email", string("bad"))]),
+    });
+    assert_eq!(invalid.mode, RuntimeMode::Ready);
+    assert_eq!(invalid.revision, 2);
+    assert!(invalid.effects.is_empty(), "{:?}", invalid.effects);
+    assert!(invalid.events.is_empty(), "{:?}", invalid.events);
+    assert_eq!(invalid.diagnostics.len(), 1, "{:?}", invalid.diagnostics);
+    let diagnostic = &invalid.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "validation-failed");
+    assert_eq!(diagnostic.path(), Some(form_path.as_str()));
+    assert!(
+        diagnostic.hint().is_some_and(|hint| hint.contains("email")),
+        "{:?}",
+        diagnostic.hint()
+    );
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("bad"))
+    );
+    let issues = session.snapshot().field_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].field(), "email");
+    assert_eq!(issues[0].rule().name(), "email");
+    assert!(
+        session
+            .snapshot()
+            .field_values()
+            .iter()
+            .any(|field| { field.name() == "email" && field.value() == &string("bad") }),
+        "the invalid patch value is stored in the rendered snapshot"
+    );
+    let root = session.snapshot().evaluated_tree().root().expect("root");
+    let Node::Component(stack) = root else {
+        panic!("expected Stack root");
+    };
+    let first_text = match &stack.children()[0] {
+        Node::Component(text) => text.prop("text").cloned(),
+        other => panic!("expected Text child, got {other:?}"),
+    };
+    assert_eq!(first_text, Some(Node::Value(string("bad"))));
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert_eq!(status.generation(), generation_before);
+    assert!(!status.loading());
+    let latest_title = match status.latest_data() {
+        Some(Value::Object(data)) => match data.get("rows") {
+            Some(Value::Array(rows)) => match rows.first() {
+                Some(Value::Object(row)) => row.get("title"),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    assert_eq!(
+        latest_title,
+        Some(&string("Real")),
+        "the invalid submit keeps the previous query result"
+    );
+
+    let persisted = session.persisted_state();
+    let (reopened, _) = reference_runtime_with_tools(&["listTickets"]).ready(source, persisted);
+    assert!(
+        reopened
+            .snapshot()
+            .field_values()
+            .iter()
+            .any(|field| field.name() == "email" && field.value() == &string("bad")),
+        "invalid submit field values persist across reopen"
+    );
+    assert_eq!(
+        reopened.snapshot().state().get("$email"),
+        Some(&string("bad"))
+    );
+    assert_eq!(reopened.snapshot().field_issues().len(), 1);
+
+    let valid = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![("email", string("a@b.co"))]),
+    });
+    assert_eq!(valid.revision, 3);
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    assert!(valid.events.is_empty());
+    let calls = valid
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            HostEffect::ToolCall(request) => Some(request),
+            HostEffect::Refresh(_) => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1, "{:?}", valid.effects);
+    assert_eq!(calls[0].kind(), ToolKind::Query);
+    assert_eq!(calls[0].arguments().get("email"), Some(&string("a@b.co")));
+    assert_ne!(calls[0].request_id(), first_request_id);
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("a@b.co"))
+    );
+    assert!(session.snapshot().field_issues().is_empty());
 }
 
 #[test]
