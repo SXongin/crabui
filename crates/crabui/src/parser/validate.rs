@@ -59,11 +59,30 @@ pub(super) fn schema_matches(
     schema: &serde_json::Value,
     node: &Node,
 ) -> bool {
+    schema_matches_with_slots(library, schema, node, true)
+}
+
+fn schema_matches_with_slots(
+    library: &ValidatedLibrary,
+    schema: &serde_json::Value,
+    node: &Node,
+    broad_component_slots: bool,
+) -> bool {
     let Some(object) = schema.as_object() else {
         return true;
     };
 
-    if is_component_only_slot(library, schema) {
+    if let Some(serde_json::Value::Array(options)) = object.get("oneOf") {
+        let matches = options
+            .iter()
+            .filter(|option| schema_matches_with_slots(library, option, node, false))
+            .count();
+        if matches != 1 {
+            return false;
+        }
+    }
+
+    if broad_component_slots && is_component_only_slot(library, schema) {
         return matches!(node, Node::Component(_));
     }
 
@@ -80,15 +99,7 @@ pub(super) fn schema_matches(
     if let Some(serde_json::Value::Array(options)) = object.get("anyOf") {
         if !options
             .iter()
-            .any(|option| schema_matches(library, option, node))
-        {
-            return false;
-        }
-    }
-    if let Some(serde_json::Value::Array(options)) = object.get("oneOf") {
-        if !options
-            .iter()
-            .any(|option| schema_matches(library, option, node))
+            .any(|option| schema_matches_with_slots(library, option, node, broad_component_slots))
         {
             return false;
         }
@@ -220,11 +231,21 @@ pub(super) fn value_matches_schema(
     let Some(object) = schema.as_object() else {
         return true;
     };
-    for keyword in ["anyOf", "oneOf"] {
-        if let Some(serde_json::Value::Array(options)) = object.get(keyword) {
-            return options
-                .iter()
-                .any(|option| value_matches_schema(library, option, value));
+    if let Some(serde_json::Value::Array(options)) = object.get("anyOf") {
+        if !options
+            .iter()
+            .any(|option| value_matches_schema(library, option, value))
+        {
+            return false;
+        }
+    }
+    if let Some(serde_json::Value::Array(options)) = object.get("oneOf") {
+        let matches = options
+            .iter()
+            .filter(|option| value_matches_schema(library, option, value))
+            .count();
+        if matches != 1 {
+            return false;
         }
     }
     match value {

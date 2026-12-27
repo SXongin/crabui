@@ -186,6 +186,159 @@ fn library_with_extra_components() -> crabui::ValidatedLibrary {
         .expect("valid extended library")
 }
 
+fn library_with_one_of_props() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    for name in ["Picker", "SingleSlotPicker", "OverlapSlotPicker"] {
+        value["schema"]["properties"][name] =
+            serde_json::json!({"$ref": format!("#/$defs/{name}")});
+        value["components"][name] = serde_json::json!({
+            "signature": format!("{name}()"),
+            "description": "Synthetic oneOf test component"
+        });
+    }
+    value["schema"]["$defs"]["Picker"] = serde_json::json!({
+        "type": "object",
+        "description": "A picker with oneOf props",
+        "properties": {
+            "choice": {
+                "oneOf": [
+                    {"type": "string"},
+                    {"type": ["string", "null"]}
+                ]
+            },
+            "unique": {
+                "oneOf": [
+                    {"type": "string"},
+                    {"type": "number"}
+                ]
+            }
+        }
+    });
+    value["schema"]["$defs"]["SingleSlotPicker"] = serde_json::json!({
+        "type": "object",
+        "description": "A picker with a oneOf component slot",
+        "properties": {
+            "slot": {
+                "oneOf": [
+                    {"$ref": "#/$defs/Text"},
+                    {"$ref": "#/$defs/Card"}
+                ]
+            }
+        }
+    });
+    value["schema"]["$defs"]["OverlapSlotPicker"] = serde_json::json!({
+        "type": "object",
+        "description": "A picker with overlapping oneOf component slots",
+        "properties": {
+            "slot": {
+                "oneOf": [
+                    {"$ref": "#/$defs/Text"},
+                    {"$ref": "#/$defs/Text"}
+                ]
+            }
+        }
+    });
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+#[test]
+fn one_of_prop_schema_requires_exactly_one_alternative_match() {
+    let library = library_with_one_of_props();
+
+    let overlapping = parse("root = Picker(\"ab\")\n", &library);
+    let root = as_component(overlapping.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "Picker");
+    assert!(root.prop("choice").is_none());
+    let mismatches: Vec<_> = overlapping
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .collect();
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0].statement_id(), Some("root"));
+    assert_eq!(mismatches[0].component(), Some("Picker"));
+    assert_eq!(mismatches[0].path(), Some("/choice"));
+
+    let none = parse("root = Picker(5)\n", &library);
+    let root = as_component(none.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "Picker");
+    assert!(root.prop("choice").is_none());
+    assert!(none.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == codes::TYPE_MISMATCH
+            && diagnostic.path() == Some("/choice")
+            && diagnostic.component() == Some("Picker")
+    }));
+
+    let null_only = parse("root = Picker(null)\n", &library);
+    let root = as_component(null_only.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "Picker");
+    assert!(
+        null_only
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+
+    let single_string = parse("root = Picker(\"ab\", \"only-string\")\n", &library);
+    let root = as_component(single_string.evaluated_tree().root().expect("root"));
+    assert_eq!(
+        root.prop("unique"),
+        Some(&Node::Value(Value::String("only-string".to_owned())))
+    );
+    assert_eq!(
+        single_string
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+            .count(),
+        1
+    );
+
+    let single_number = parse("root = Picker(\"ab\", 7)\n", &library);
+    let root = as_component(single_number.evaluated_tree().root().expect("root"));
+    assert_eq!(
+        root.prop("unique"),
+        Some(&Node::Value(Value::from_f64(7.0)))
+    );
+
+    let zero = parse("root = Picker(\"ab\", true)\n", &library);
+    let root = as_component(zero.evaluated_tree().root().expect("root"));
+    assert!(root.prop("unique").is_none());
+    let paths: Vec<_> = zero
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == codes::TYPE_MISMATCH)
+        .filter_map(|diagnostic| diagnostic.path())
+        .collect();
+    assert_eq!(paths, ["/choice", "/unique"]);
+
+    let slot_single = parse("root = SingleSlotPicker(Text(\"ok\"))\n", &library);
+    let root = as_component(slot_single.evaluated_tree().root().expect("root"));
+    assert!(root.prop("slot").is_some());
+    assert!(
+        slot_single
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+    let slot_miss = parse("root = SingleSlotPicker(Stack([]))\n", &library);
+    let root = as_component(slot_miss.evaluated_tree().root().expect("root"));
+    assert!(root.prop("slot").is_none());
+    assert!(slot_miss.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == codes::TYPE_MISMATCH && diagnostic.path() == Some("/slot")
+    }));
+    let slot_overlap = parse("root = OverlapSlotPicker(Text(\"ok\"))\n", &library);
+    let root = as_component(slot_overlap.evaluated_tree().root().expect("root"));
+    assert!(root.prop("slot").is_none());
+    assert!(slot_overlap.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == codes::TYPE_MISMATCH && diagnostic.path() == Some("/slot")
+    }));
+}
+
 #[test]
 fn unknown_component_is_dropped_with_available_component_hint() {
     let library = load_validated_library();
