@@ -112,6 +112,12 @@ fn json_error_is_a_standard_error_with_deterministic_message() {
         non_finite.to_string(),
         "number is not finite and cannot be represented"
     );
+
+    let too_deep = JsonError::NestingTooDeep;
+    assert_eq!(
+        too_deep.to_string(),
+        "value nesting exceeds the maximum conversion depth"
+    );
 }
 
 fn number(value: f64) -> Number {
@@ -398,4 +404,64 @@ fn value_serialization_is_deterministic_and_deserializes_ordered() {
     assert_eq!(parsed_object.get("b"), Some(&Value::Number(number(2.0))));
 
     assert!(serde_json::from_str::<Value>(r#"{"huge":18446744073709551615}"#).is_err());
+}
+
+fn nested_json_arrays(depth: usize, leaf: serde_json::Value) -> serde_json::Value {
+    let mut value = leaf;
+    for _ in 0..depth {
+        value = serde_json::Value::Array(vec![value]);
+    }
+    value
+}
+
+#[test]
+fn deeply_nested_json_values_are_rejected_without_stack_overflow() {
+    let max = crabui::value::MAX_JSON_NESTING_DEPTH;
+    let allowed = nested_json_arrays(max, serde_json::Value::Null);
+    assert!(Value::from_json(allowed.clone()).is_ok());
+    assert!(Value::try_from(&allowed).is_ok());
+
+    let too_deep = nested_json_arrays(max + 1, serde_json::Value::Null);
+    assert_eq!(
+        Value::from_json(too_deep.clone()),
+        Err(JsonError::NestingTooDeep)
+    );
+    assert_eq!(Value::try_from(&too_deep), Err(JsonError::NestingTooDeep));
+
+    let mut map = serde_json::Map::new();
+    map.insert("value".to_owned(), too_deep.clone());
+    assert_eq!(
+        Object::from_json(map.clone()),
+        Err(JsonError::NestingTooDeep)
+    );
+    assert_eq!(Object::try_from(&map), Err(JsonError::NestingTooDeep));
+
+    let very_deep = nested_json_arrays(4096, serde_json::Value::Null);
+    assert_eq!(Value::from_json(very_deep), Err(JsonError::NestingTooDeep));
+    let very_deep = nested_json_arrays(4096, serde_json::Value::Null);
+    assert_eq!(Value::try_from(&very_deep), Err(JsonError::NestingTooDeep));
+}
+
+#[test]
+fn deeply_nested_values_convert_to_json_without_stack_overflow() {
+    let depth = 4096;
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    let json = value.to_json();
+    let mut cursor = &json;
+    for _ in 0..depth {
+        let serde_json::Value::Array(items) = cursor else {
+            panic!("expected nested array");
+        };
+        assert_eq!(items.len(), 1);
+        cursor = &items[0];
+    }
+    assert_eq!(cursor, &serde_json::Value::Null);
+
+    let mut object = Object::new();
+    object.insert("deep", value);
+    let map = object.to_json();
+    assert!(matches!(map.get("deep"), Some(serde_json::Value::Array(_))));
 }

@@ -1,6 +1,6 @@
 //! Property tests for the finite value model and JSON conversions.
 
-use crabui::value::{Number, Object, Value};
+use crabui::value::{JsonError, MAX_JSON_NESTING_DEPTH, Number, Object, Value};
 use proptest::prelude::*;
 use serde_json::Value as JsonValue;
 
@@ -156,5 +156,59 @@ proptest! {
                 serde_json::to_string(&value).expect("repeat serialization")
             );
         }
+    }
+}
+
+fn nested_json_arrays(depth: usize, leaf: JsonValue) -> JsonValue {
+    let mut value = leaf;
+    for _ in 0..depth {
+        value = JsonValue::Array(vec![value]);
+    }
+    value
+}
+
+proptest! {
+    #[test]
+    fn json_nesting_depth_contract_has_checked_boundary(
+        depth in 0usize..=(MAX_JSON_NESTING_DEPTH + 16),
+    ) {
+        let json = nested_json_arrays(depth, JsonValue::String("leaf".to_owned()));
+        let owned = Value::from_json(json.clone());
+        let borrowed = Value::try_from(&json);
+        prop_assert_eq!(owned.is_ok(), borrowed.is_ok());
+        if depth <= MAX_JSON_NESTING_DEPTH {
+            let value = owned.expect("shallow enough");
+            let borrowed = borrowed.expect("shallow enough");
+            prop_assert_eq!(&value, &borrowed);
+            let round_trip = Value::from_json(value.to_json())
+                .expect("canonical JSON converts back");
+            prop_assert_eq!(&round_trip, &value);
+        } else {
+            prop_assert_eq!(owned, Err(JsonError::NestingTooDeep));
+            prop_assert_eq!(borrowed, Err(JsonError::NestingTooDeep));
+        }
+    }
+
+    #[test]
+    fn deeply_nested_json_values_convert_without_stack_overflow(
+        depth in (MAX_JSON_NESTING_DEPTH + 1)..=256usize,
+        as_object_root in any::<bool>(),
+    ) {
+        let inner = nested_json_arrays(depth, JsonValue::Bool(true));
+        let json = if as_object_root {
+            let mut map = serde_json::Map::new();
+            map.insert("deep".to_owned(), inner);
+            JsonValue::Object(map)
+        } else {
+            inner
+        };
+        prop_assert_eq!(
+            Value::from_json(json.clone()),
+            Err(JsonError::NestingTooDeep)
+        );
+        prop_assert_eq!(
+            Value::try_from(&json),
+            Err(JsonError::NestingTooDeep)
+        );
     }
 }

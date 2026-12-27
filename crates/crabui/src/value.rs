@@ -8,9 +8,9 @@
 //! nodes never appear here.
 //!
 //! JSON conversions are checked where the JSON model can hold values the
-//! OpenUI model cannot (non-finite or unrepresentable numbers). JSON numbers
-//! that map exactly onto finite `f64` values round-trip, and object keys keep
-//! their insertion order.
+//! OpenUI model cannot (non-finite or unrepresentable numbers, and nesting
+//! deeper than [`MAX_JSON_NESTING_DEPTH`]). JSON numbers that map exactly onto
+//! finite `f64` values round-trip, and object keys keep their insertion order.
 //!
 //! ```
 //! use crabui::value::{Number, Value};
@@ -27,15 +27,24 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use indexmap::IndexMap;
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
+
+/// Maximum number of nested containers accepted by JSON conversion and
+/// deserialization.
+///
+/// A leaf value sits at depth zero; each enclosing array or object adds one
+/// container level. Host-built JSON values nested deeper than this bound are
+/// rejected with [`JsonError::NestingTooDeep`] instead of recursing without
+/// bound, while conversion to JSON is iterative and accepts any finite depth.
+pub const MAX_JSON_NESTING_DEPTH: usize = 128;
 
 /// Failure converting between OpenUI values and JSON numbers or values.
 ///
 /// Conversion into JSON is always representable for a valid `Value`; the
 /// checked direction rejects JSON inputs that cannot be represented exactly in
-/// the finite OpenUI value model.
+/// the finite OpenUI value model or nested beyond the conversion bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonError {
@@ -43,6 +52,8 @@ pub enum JsonError {
     NonFiniteNumber,
     /// A JSON integer cannot be represented exactly as a finite `f64`.
     UnrepresentableNumber,
+    /// A JSON value nests deeper than [`MAX_JSON_NESTING_DEPTH`] containers.
+    NestingTooDeep,
 }
 
 impl fmt::Display for JsonError {
@@ -50,6 +61,7 @@ impl fmt::Display for JsonError {
         formatter.write_str(match self {
             Self::NonFiniteNumber => "number is not finite and cannot be represented",
             Self::UnrepresentableNumber => "number cannot be represented exactly as a finite f64",
+            Self::NestingTooDeep => "value nesting exceeds the maximum conversion depth",
         })
     }
 }
@@ -299,10 +311,17 @@ impl Value {
         }
     }
 
-    /// Converts a `serde_json` value, checking numbers and preserving object
-    /// key order.
+    /// Converts a `serde_json` value, checking numbers, bounding nesting, and
+    /// preserving object key order.
+    ///
+    /// Inputs nested deeper than [`MAX_JSON_NESTING_DEPTH`] containers return
+    /// [`JsonError::NestingTooDeep`] without recursing on the input tree.
     pub fn from_json(value: serde_json::Value) -> Result<Self, JsonError> {
-        value_from_json(value)
+        let converted = value_ref_from_json(&value);
+        if converted.is_err() {
+            drop_json_iteratively(value);
+        }
+        converted
     }
 
     /// Converts this value to a `serde_json` value, preserving object key
@@ -443,13 +462,14 @@ impl Object {
         self.entries.values()
     }
 
-    /// Converts a `serde_json` map into an object, checking every value.
+    /// Converts a `serde_json` map into an object, checking every value and
+    /// bounding nesting.
     pub fn from_json(map: serde_json::Map<String, serde_json::Value>) -> Result<Self, JsonError> {
-        let mut object = Self::with_capacity(map.len());
-        for (key, value) in map {
-            object.insert(key, value_from_json(value)?);
+        let converted = object_ref_from_json_at(&map, 0);
+        if converted.is_err() {
+            drop_json_iteratively(serde_json::Value::Object(map));
         }
-        Ok(object)
+        converted
     }
 
     /// Converts this object to a `serde_json` map in insertion order.
@@ -652,7 +672,8 @@ impl<'de> Deserialize<'de> for Object {
                 A: MapAccess<'de>,
             {
                 let mut object = Object::with_capacity(access.size_hint().unwrap_or(0));
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                while let Some(key) = access.next_key::<String>()? {
+                    let value = access.next_value_seed(ValueSeed { depth: 1 })?;
                     object.insert(key, value);
                 }
                 Ok(object)
@@ -690,152 +711,245 @@ impl<'de> Deserialize<'de> for Value {
     where
         D: Deserializer<'de>,
     {
-        struct ValueVisitor;
-
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = Value;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an OpenUI value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::Null)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::Null)
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                deserializer.deserialize_any(self)
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                f64_from_i64(value)
-                    .map(|value| Value::Number(Number(value)))
-                    .ok_or_else(|| E::custom(JsonError::UnrepresentableNumber))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                f64_from_u64(value)
-                    .map(|value| Value::Number(Number(value)))
-                    .ok_or_else(|| E::custom(JsonError::UnrepresentableNumber))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Number::new(value)
-                    .map(Value::Number)
-                    .ok_or_else(|| E::custom(JsonError::NonFiniteNumber))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::String(value.to_owned()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::String(value))
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
-                while let Some(value) = sequence.next_element::<Value>()? {
-                    values.push(value);
-                }
-                Ok(Value::Array(values))
-            }
-
-            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut object = Object::with_capacity(access.size_hint().unwrap_or(0));
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
-                    object.insert(key, value);
-                }
-                Ok(Value::Object(object))
-            }
-        }
-
-        deserializer.deserialize_any(ValueVisitor)
+        deserializer.deserialize_any(ValueVisitor { depth: 0 })
     }
 }
 
-fn value_from_json(value: serde_json::Value) -> Result<Value, JsonError> {
-    match value {
-        serde_json::Value::Null => Ok(Value::Null),
-        serde_json::Value::Bool(value) => Ok(Value::Bool(value)),
-        serde_json::Value::Number(value) => Number::from_json(value).map(Value::Number),
-        serde_json::Value::String(value) => Ok(Value::String(value)),
-        serde_json::Value::Array(values) => values
-            .into_iter()
-            .map(value_from_json)
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        serde_json::Value::Object(map) => Object::from_json(map).map(Value::Object),
+struct ValueSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for ValueSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ValueVisitor { depth: self.depth })
+    }
+}
+
+struct ValueVisitor {
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an OpenUI value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        f64_from_i64(value)
+            .map(|value| Value::Number(Number(value)))
+            .ok_or_else(|| E::custom(JsonError::UnrepresentableNumber))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        f64_from_u64(value)
+            .map(|value| Value::Number(Number(value)))
+            .ok_or_else(|| E::custom(JsonError::UnrepresentableNumber))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Number::new(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom(JsonError::NonFiniteNumber))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        if self.depth >= MAX_JSON_NESTING_DEPTH {
+            return Err(de::Error::custom(JsonError::NestingTooDeep));
+        }
+        let depth = self.depth + 1;
+        let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+        while let Some(value) = sequence.next_element_seed(ValueSeed { depth })? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        if self.depth >= MAX_JSON_NESTING_DEPTH {
+            return Err(de::Error::custom(JsonError::NestingTooDeep));
+        }
+        let depth = self.depth + 1;
+        let mut object = Object::with_capacity(access.size_hint().unwrap_or(0));
+        while let Some(key) = access.next_key::<String>()? {
+            let value = access.next_value_seed(ValueSeed { depth })?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+fn drop_json_iteratively(value: serde_json::Value) {
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Array(items) => stack.extend(items),
+            serde_json::Value::Object(map) => {
+                for (_, child) in map {
+                    stack.push(child);
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
     }
 }
 
 fn value_ref_from_json(value: &serde_json::Value) -> Result<Value, JsonError> {
+    value_ref_from_json_at(value, 0)
+}
+
+fn value_ref_from_json_at(value: &serde_json::Value, depth: usize) -> Result<Value, JsonError> {
     match value {
         serde_json::Value::Null => Ok(Value::Null),
         serde_json::Value::Bool(value) => Ok(Value::Bool(*value)),
         serde_json::Value::Number(value) => Number::try_from(value.clone()).map(Value::Number),
         serde_json::Value::String(value) => Ok(Value::String(value.clone())),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .map(value_ref_from_json)
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        serde_json::Value::Object(map) => Object::try_from(map).map(Value::Object),
+        serde_json::Value::Array(values) => {
+            if depth >= MAX_JSON_NESTING_DEPTH {
+                return Err(JsonError::NestingTooDeep);
+            }
+            let child_depth = depth + 1;
+            values
+                .iter()
+                .map(|value| value_ref_from_json_at(value, child_depth))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
+        }
+        serde_json::Value::Object(map) => object_ref_from_json_at(map, depth).map(Value::Object),
     }
 }
 
-fn value_to_json_ref(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(value) => serde_json::Value::Bool(*value),
-        Value::Number(value) => serde_json::Value::Number(value.to_json()),
-        Value::String(value) => serde_json::Value::String(value.clone()),
-        Value::Array(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json_ref).collect())
-        }
-        Value::Object(object) => serde_json::Value::Object(object.to_json()),
+fn object_ref_from_json_at(
+    map: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+) -> Result<Object, JsonError> {
+    if depth >= MAX_JSON_NESTING_DEPTH {
+        return Err(JsonError::NestingTooDeep);
     }
+    let child_depth = depth + 1;
+    let mut object = Object::with_capacity(map.len());
+    for (key, value) in map {
+        object.insert(key.clone(), value_ref_from_json_at(value, child_depth)?);
+    }
+    Ok(object)
+}
+
+enum ToJsonTask<'a> {
+    Value(&'a Value),
+    Array(usize),
+    Object(&'a Object),
+}
+
+fn value_to_json_ref(value: &Value) -> serde_json::Value {
+    let mut tasks = vec![ToJsonTask::Value(value)];
+    let mut outputs: Vec<serde_json::Value> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            ToJsonTask::Value(Value::Null) => outputs.push(serde_json::Value::Null),
+            ToJsonTask::Value(Value::Bool(value)) => {
+                outputs.push(serde_json::Value::Bool(*value));
+            }
+            ToJsonTask::Value(Value::Number(value)) => {
+                outputs.push(serde_json::Value::Number(value.to_json()));
+            }
+            ToJsonTask::Value(Value::String(value)) => {
+                outputs.push(serde_json::Value::String(value.clone()));
+            }
+            ToJsonTask::Value(Value::Array(values)) => {
+                tasks.push(ToJsonTask::Array(values.len()));
+                for child in values.iter().rev() {
+                    tasks.push(ToJsonTask::Value(child));
+                }
+            }
+            ToJsonTask::Value(Value::Object(object)) => {
+                tasks.push(ToJsonTask::Object(object));
+                for (_, child) in object.iter().rev() {
+                    tasks.push(ToJsonTask::Value(child));
+                }
+            }
+            ToJsonTask::Array(len) => {
+                let start = outputs.len() - len;
+                let items = outputs.split_off(start);
+                outputs.push(serde_json::Value::Array(items));
+            }
+            ToJsonTask::Object(object) => {
+                let start = outputs.len() - object.len();
+                let values = outputs.split_off(start);
+                let mut map = serde_json::Map::with_capacity(object.len());
+                for ((key, _), value) in object.iter().zip(values) {
+                    map.insert(key.to_owned(), value);
+                }
+                outputs.push(serde_json::Value::Object(map));
+            }
+        }
+    }
+    outputs.pop().unwrap_or(serde_json::Value::Null)
 }
 
 impl TryFrom<serde_json::Map<String, serde_json::Value>> for Object {
@@ -850,11 +964,7 @@ impl TryFrom<&serde_json::Map<String, serde_json::Value>> for Object {
     type Error = JsonError;
 
     fn try_from(map: &serde_json::Map<String, serde_json::Value>) -> Result<Self, Self::Error> {
-        let mut object = Self::with_capacity(map.len());
-        for (key, value) in map {
-            object.insert(key.clone(), value_ref_from_json(value)?);
-        }
-        Ok(object)
+        object_ref_from_json_at(map, 0)
     }
 }
 
