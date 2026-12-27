@@ -437,3 +437,79 @@ fn stale_generations_are_discarded_and_tool_errors_keep_last_good_data() {
     assert_eq!(status.data(), &error_row(b"Two"));
     assert_eq!(text_at(&session, "root.children[1]"), Some(string("Two")));
 }
+
+fn refresh_schedules(outcome: &crabui::RuntimeOutcome) -> Vec<&crabui::RefreshSchedule> {
+    outcome
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            HostEffect::Refresh(schedule) => Some(schedule),
+            HostEffect::ToolCall(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn positive_refresh_interval_emits_schedule_and_host_refresh_forces_fetch() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {page: 1}, {rows: [{title: \"default\"}]}, 5)\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.effects.len(), 2);
+    let calls = tool_calls(&open);
+    assert_eq!(calls.len(), 1);
+    let first_request_id = calls[0].request_id();
+    let schedules = refresh_schedules(&open);
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].query(), "tickets");
+    assert_eq!(schedules[0].statement_id(), "tickets");
+    assert_eq!(schedules[0].generation(), 1);
+    assert_eq!(schedules[0].interval_seconds(), 5.0);
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: first_request_id,
+        outcome: ToolOutcome::Success(error_row(b"One")),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("One")));
+
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "tickets".to_owned(),
+    });
+    assert_eq!(refreshed.revision, 2);
+    assert_eq!(refreshed.effects.len(), 2);
+    let calls = tool_calls(&refreshed);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool(), "listTickets");
+    assert_ne!(calls[0].request_id(), first_request_id);
+    let schedules = refresh_schedules(&refreshed);
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].generation(), 2);
+    assert_eq!(schedules[0].interval_seconds(), 5.0);
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(status.loading());
+    assert!(status.refetching());
+    assert_eq!(status.generation(), 2);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("One")));
+
+    let before = session.snapshot().clone();
+    let unknown = session.dispatch(Command::Refresh {
+        query: "missing".to_owned(),
+    });
+    assert_eq!(unknown.revision, 2);
+    assert!(unknown.effects.is_empty());
+    assert_eq!(unknown.diagnostics.len(), 1);
+    assert_eq!(unknown.diagnostics[0].source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(unknown.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
+}
+
+#[test]
+fn non_positive_or_invalid_refresh_values_do_not_schedule() {
+    let runtime = runtime_with_tools(&["a", "b", "c", "d"]);
+    let source = "root = Stack([Text(q0.rows[0].x), Text(qneg.rows[0].x), Text(qnull.rows[0].x), Text(qstr.rows[0].x)])\nq0 = Query(\"a\", {}, {rows: [{x: \"0\"}]}, 0)\nqneg = Query(\"b\", {}, {rows: [{x: \"0\"}]}, -3)\nqnull = Query(\"c\", {}, {rows: [{x: \"0\"}]}, null)\nqstr = Query(\"d\", {}, {rows: [{x: \"0\"}]}, \"5\")\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(tool_calls(&open).len(), 4);
+    assert!(refresh_schedules(&open).is_empty());
+    assert!(open.effects.iter().all(|effect| matches!(effect, HostEffect::ToolCall(_))));
+    assert_eq!(session.snapshot().query_statuses().len(), 4);
+}

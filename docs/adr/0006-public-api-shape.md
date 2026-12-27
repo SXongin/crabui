@@ -20,6 +20,15 @@
 > `parse_with_functions` / `parse_with_functions_and_limits`; `new` and
 > `with_limits` keep the empty registry behavior.
 
+> **Amendment (2026-12-27) — host-initiated Query refresh command:**
+> `Command` gains `Refresh { query: String }` to complete the host side of
+> `HostEffect::Refresh(RefreshSchedule)`. In `Ready` mode the runtime forces
+> the named Query statement to fetch again (issuing a fresh `ToolCall` and,
+> when configured, a fresh `RefreshSchedule` with the new request generation
+> and interval seconds); an unknown query name is a diagnostic no-op. Non-
+> positive or invalid refresh intervals emit no schedule, and core continues
+> to own no timer.
+
 CrabUI's `crabui` crate is a module-first public API (`library`, `parser`,
 `message`, `prompt`, `value`, `runtime`, `effects`, `serialize`, `diagnostics`,
 `limits`) with curated root re-exports of the primary host vocabulary and entry
