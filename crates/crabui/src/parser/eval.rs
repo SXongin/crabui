@@ -43,6 +43,7 @@ pub(super) struct Evaluation {
 pub(crate) struct EvalState {
     pub(crate) values: Object,
     pub(crate) pristine: BTreeSet<String>,
+    pub(crate) query_results: BTreeMap<String, Value>,
 }
 
 /// Compiled runtime action plan for one component action prop.
@@ -138,6 +139,38 @@ pub(crate) struct ResetEvaluation {
 pub(crate) struct RuntimeProgram {
     statements: Vec<StatementAst>,
     plans: BTreeMap<(String, String), ActionPlan>,
+    queries: Vec<QueryStatement>,
+}
+
+/// Compiled query statement metadata retained for the runtime lifecycle.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QueryStatement {
+    name: String,
+    tool: Option<Expr>,
+    args: Option<Expr>,
+    defaults: Option<Expr>,
+    refresh: Option<Expr>,
+    dependencies: Vec<String>,
+}
+
+impl QueryStatement {
+    /// Query statement identifier.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Literal `$variables` written directly in the query arguments.
+    pub(crate) fn dependencies(&self) -> &[String] {
+        &self.dependencies
+    }
+
+    /// Compares tool, arguments, and refresh definitions ignoring source spans.
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        self.name == other.name
+            && optional_expr_equivalent(self.tool.as_ref(), other.tool.as_ref())
+            && optional_expr_equivalent(self.args.as_ref(), other.args.as_ref())
+            && optional_expr_equivalent(self.refresh.as_ref(), other.refresh.as_ref())
+    }
 }
 
 impl RuntimeProgram {
@@ -145,6 +178,106 @@ impl RuntimeProgram {
     pub(crate) fn action_plan(&self, component_path: &str, prop: &str) -> Option<&ActionPlan> {
         self.plans
             .get(&(component_path.to_owned(), prop.to_owned()))
+    }
+
+    /// Query statements in deterministic effective source order.
+    pub(crate) fn queries(&self) -> &[QueryStatement] {
+        &self.queries
+    }
+
+    /// Evaluates a query statement's tool-name expression against `seed`.
+    pub(crate) fn evaluate_query_tool(
+        &self,
+        query: &QueryStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_query_expr(query.tool.as_ref(), query, seed, library, functions, limits, "/0")
+    }
+
+    /// Evaluates a query statement's argument expression against `seed`.
+    pub(crate) fn evaluate_query_arguments(
+        &self,
+        query: &QueryStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_query_expr(query.args.as_ref(), query, seed, library, functions, limits, "/1")
+    }
+
+    /// Evaluates a query statement's defaults expression against `seed`.
+    pub(crate) fn evaluate_query_defaults(
+        &self,
+        query: &QueryStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_query_expr(
+            query.defaults.as_ref(),
+            query,
+            seed,
+            library,
+            functions,
+            limits,
+            "/2",
+        )
+    }
+
+    /// Evaluates a query statement's refresh-interval expression against
+    /// `seed`.
+    pub(crate) fn evaluate_query_refresh(
+        &self,
+        query: &QueryStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+    ) -> ExprEvaluation {
+        self.evaluate_query_expr(
+            query.refresh.as_ref(),
+            query,
+            seed,
+            library,
+            functions,
+            limits,
+            "/3",
+        )
+    }
+
+    fn evaluate_query_expr(
+        &self,
+        expr: Option<&Expr>,
+        query: &QueryStatement,
+        seed: &EvalState,
+        library: &ValidatedLibrary,
+        functions: &CustomFunctions,
+        limits: &Limits,
+        error_path: &str,
+    ) -> ExprEvaluation {
+        let Some(expr) = expr else {
+            return ExprEvaluation {
+                value: Value::Null,
+                state: seed.clone(),
+                diagnostics: Vec::new(),
+                limit_exceeded: false,
+            };
+        };
+        self.evaluate_expr(
+            expr,
+            seed,
+            &[],
+            library,
+            functions,
+            limits,
+            query.name(),
+            error_path,
+        )
     }
 
     /// Evaluates a compiled `@Set` step's value expression against `seed`.
@@ -239,6 +372,7 @@ impl RuntimeProgram {
             functions,
             state: seed.values.clone(),
             pristine: seed.pristine.clone(),
+            query_results: seed.query_results.clone(),
             unresolved: Vec::new(),
             unresolved_set: HashSet::new(),
             active: Vec::new(),
@@ -286,6 +420,7 @@ impl RuntimeProgram {
             state: EvalState {
                 values: evaluator.state,
                 pristine: evaluator.pristine,
+                query_results: evaluator.query_results,
             },
             diagnostics,
             limit_exceeded,
@@ -335,6 +470,7 @@ pub(super) fn analyze_staged<'a>(
         functions,
         state: seed.values.clone(),
         pristine: seed.pristine.clone(),
+        query_results: seed.query_results.clone(),
         unresolved: Vec::new(),
         unresolved_set: HashSet::new(),
         active: Vec::new(),
@@ -479,9 +615,14 @@ pub(super) fn analyze_staged<'a>(
             statements.push((*ast).clone());
         }
     }
+    let queries = statements
+        .iter()
+        .filter_map(query_statement_from_ast)
+        .collect();
     let runtime_program = RuntimeProgram {
         statements,
         plans: std::mem::take(&mut evaluator.action_plans),
+        queries,
     };
     Evaluation {
         entry,
@@ -738,6 +879,7 @@ struct Evaluator<'a> {
     functions: &'a CustomFunctions,
     state: Object,
     pristine: BTreeSet<String>,
+    query_results: BTreeMap<String, Value>,
     unresolved: Vec<String>,
     unresolved_set: HashSet<String>,
     active: Vec<String>,
@@ -887,6 +1029,9 @@ impl Evaluator<'_> {
             return unresolved_null_result();
         };
         if self.asts[index].kind == StatementKind::Query {
+            if let Some(result) = self.query_results.get(name).cloned() {
+                return resolved_result(Node::Value(result));
+            }
             return self.eval_query_default(name, index, ctx, value_position);
         }
         if self.asts[index].kind == StatementKind::Mutation {
@@ -1360,8 +1505,13 @@ impl Evaluator<'_> {
     #[inline(never)]
     fn eval_member_expr(&mut self, object: &Expr, field: &str, ctx: &EvalContext) -> EvalResult {
         let result = self.eval_expr(object, ctx);
+        let node = if is_reserved_query_key(field) {
+            Node::Value(Value::Null)
+        } else {
+            ops::member(&result.node, field)
+        };
         EvalResult {
-            node: ops::member(&result.node, field),
+            node,
             unresolved: result.unresolved,
             absent: false,
             unknown_component: result.unknown_component,
@@ -1373,8 +1523,13 @@ impl Evaluator<'_> {
     fn eval_index_expr(&mut self, object: &Expr, index: &Expr, ctx: &EvalContext) -> EvalResult {
         let object_result = self.eval_expr(object, ctx);
         let index_result = self.eval_expr(index, ctx);
+        let node = if is_reserved_query_key(&ops::to_string_coerced(&index_result.node)) {
+            Node::Value(Value::Null)
+        } else {
+            ops::index(&object_result.node, &index_result.node)
+        };
         EvalResult {
-            node: ops::index(&object_result.node, &index_result.node),
+            node,
             unresolved: object_result.unresolved || index_result.unresolved,
             absent: false,
             unknown_component: object_result.unknown_component || index_result.unknown_component,
@@ -2847,6 +3002,139 @@ fn statement_target_name(expr: &Expr) -> Option<String> {
     match unwrapped_expr(expr) {
         Expr::Reference { name, .. } => Some(name.clone()),
         _ => None,
+    }
+}
+
+fn is_reserved_query_key(key: &str) -> bool {
+    key.starts_with("__openui_")
+}
+
+fn query_statement_from_ast(ast: &StatementAst) -> Option<QueryStatement> {
+    let Expr::Call { target, args, .. } = unwrapped_expr(&ast.expr) else {
+        return None;
+    };
+    let name = match target {
+        CallTarget::Component(name) | CallTarget::Function(name) => name.as_str(),
+    };
+    if name != "Query" {
+        return None;
+    }
+    let args_expr = args.get(1).cloned();
+    let mut dependencies = Vec::new();
+    if let Some(expr) = &args_expr {
+        let mut references = Vec::new();
+        collect_expr_references(expr, &mut references);
+        for reference in references {
+            if reference.starts_with('$') && !dependencies.contains(&reference) {
+                dependencies.push(reference);
+            }
+        }
+    }
+    Some(QueryStatement {
+        name: ast.name.clone(),
+        tool: args.first().cloned(),
+        args: args_expr,
+        defaults: args.get(2).cloned(),
+        refresh: args.get(3).cloned(),
+        dependencies,
+    })
+}
+
+fn optional_expr_equivalent(left: Option<&Expr>, right: Option<&Expr>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => expr_equivalent(left, right),
+        _ => false,
+    }
+}
+
+fn expr_equivalent(left: &Expr, right: &Expr) -> bool {
+    match (unwrapped_expr(left), unwrapped_expr(right)) {
+        (Expr::Literal(left), Expr::Literal(right)) => left == right,
+        (Expr::Array(left), Expr::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| expr_equivalent(left, right))
+        }
+        (Expr::Object(left), Expr::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right.iter()).all(|((lk, lv), (rk, rv))| {
+                    lk == rk && expr_equivalent(lv, rv)
+                })
+        }
+        (Expr::Call { target: lt, args: la, .. }, Expr::Call { target: rt, args: ra, .. }) => {
+            lt == rt
+                && la.len() == ra.len()
+                && la
+                    .iter()
+                    .zip(ra.iter())
+                    .all(|(left, right)| expr_equivalent(left, right))
+        }
+        (Expr::Reference { name: left, .. }, Expr::Reference { name: right, .. }) => {
+            left == right
+        }
+        (
+            Expr::Binding {
+                name: left_name,
+                value: left_value,
+            },
+            Expr::Binding {
+                name: right_name,
+                value: right_value,
+            },
+        ) => left_name == right_name && expr_equivalent(left_value, right_value),
+        (Expr::Unary { op: lo, expr: le }, Expr::Unary { op: ro, expr: re }) => {
+            lo == ro && expr_equivalent(le, re)
+        }
+        (
+            Expr::Binary {
+                op: lo,
+                left: ll,
+                right: lr,
+            },
+            Expr::Binary {
+                op: ro,
+                left: rl,
+                right: rr,
+            },
+        ) => lo == ro && expr_equivalent(ll, rl) && expr_equivalent(lr, rr),
+        (
+            Expr::Ternary {
+                condition: lc,
+                then_branch: lt,
+                else_branch: le,
+            },
+            Expr::Ternary {
+                condition: rc,
+                then_branch: rt,
+                else_branch: re,
+            },
+        ) => {
+            expr_equivalent(lc, rc) && expr_equivalent(lt, rt) && expr_equivalent(le, re)
+        }
+        (
+            Expr::Member {
+                object: lo,
+                field: lf,
+            },
+            Expr::Member {
+                object: ro,
+                field: rf,
+            },
+        ) => lf == rf && expr_equivalent(lo, ro),
+        (
+            Expr::Index {
+                object: lo,
+                index: li,
+            },
+            Expr::Index {
+                object: ro,
+                index: ri,
+            },
+        ) => expr_equivalent(lo, ro) && expr_equivalent(li, ri),
+        _ => false,
     }
 }
 

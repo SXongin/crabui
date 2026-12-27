@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::effects::{Command, HostEvent, HostEventKind};
+use crate::effects::{Command, HostEffect, HostEvent, HostEventKind, ToolOutcome};
 use crate::library::ValidatedLibrary;
 use crate::parser::{
     ActionPlan, ActionStep, ComponentInstance, EvalState, EvaluatedTree, InstancePath, Node,
-    ProgramSnapshot, RuntimeProgram, StreamParser, merge_statements_with_options,
+    ProgramSnapshot, QueryStatement, RuntimeProgram, StreamParser, merge_statements_with_options,
     parse_with_state_and_limits,
 };
 use crate::value::{Object, Value};
@@ -17,6 +17,7 @@ use super::config::RuntimeConfig;
 use super::forms::{Analysis, FormEntry, ValidationIssue};
 use super::persisted::PersistedMessageState;
 use super::profile::FieldComponentProfile;
+use super::queries::{QueryRuntime, QueryStatus, Resolution};
 use super::snapshot::{RuntimeOutcome, RuntimeSnapshot};
 
 /// A per-message runtime session.
@@ -37,6 +38,7 @@ pub struct Session {
     snapshot: RuntimeSnapshot,
     persisted: PersistedMessageState,
     runtime_program: Arc<RuntimeProgram>,
+    queries: QueryRuntime,
 }
 
 impl Session {
@@ -49,17 +51,7 @@ impl Session {
             &config.limits,
             &config.custom_functions,
         );
-        let snapshot = RuntimeSnapshot::new(
-            EvaluatedTree::default(),
-            Object::new(),
-            Object::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            RuntimeMode::Streaming,
-            0,
-        );
+        let snapshot = empty_snapshot(RuntimeMode::Streaming, 0);
         let outcome = RuntimeOutcome {
             effects: Vec::new(),
             events: Vec::new(),
@@ -77,6 +69,7 @@ impl Session {
             snapshot,
             persisted: PersistedMessageState::default(),
             runtime_program: Arc::new(RuntimeProgram::default()),
+            queries: QueryRuntime::new(),
         };
         (session, outcome)
     }
@@ -91,32 +84,8 @@ impl Session {
         persisted.mark_loaded_non_pristine();
         let seed = persisted.eval_state();
         let program = parse_program(&library, &config, source, &seed);
-        let runtime_program = program.runtime_program().clone();
-        persisted.update_from_evaluated(program.state_defaults());
-        let diagnostics = order_diagnostics(program.diagnostics().to_vec());
-        let analysis = Analysis::new(program.evaluated_tree(), &config.profile);
-        let field_values = analysis.field_values(&persisted);
-        let forms = analysis.form_specs();
-        let field_issues = analysis.field_issues(&persisted, &config.limits);
-        let snapshot = RuntimeSnapshot::new(
-            program.evaluated_tree().clone(),
-            persisted.state().clone(),
-            program.state_defaults().clone(),
-            field_values,
-            forms,
-            field_issues,
-            diagnostics.clone(),
-            RuntimeMode::Ready,
-            0,
-        );
-        let outcome = RuntimeOutcome {
-            effects: Vec::new(),
-            events: Vec::new(),
-            diagnostics,
-            mode: RuntimeMode::Ready,
-            revision: 0,
-        };
-        let session = Self {
+        let snapshot = empty_snapshot(RuntimeMode::Ready, 0);
+        let mut session = Self {
             library,
             config,
             mode: RuntimeMode::Ready,
@@ -125,8 +94,17 @@ impl Session {
             stream: None,
             snapshot,
             persisted,
-            runtime_program,
+            runtime_program: Arc::new(RuntimeProgram::default()),
+            queries: QueryRuntime::new(),
         };
+        let outcome = session.commit_ready(
+            program,
+            QueryRuntime::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
         (session, outcome)
     }
 
@@ -162,7 +140,7 @@ impl Session {
             0
         };
         self.source.push_str(&accepted[start..]);
-        self.commit(program, RuntimeMode::Streaming)
+        self.commit_streaming(program)
     }
 
     /// Promotes a Streaming session to Ready and finalizes the pending tail.
@@ -188,7 +166,15 @@ impl Session {
         let source = stream.source().to_owned();
         self.source = source;
         let program = stream.finish();
-        self.commit(program, RuntimeMode::Ready)
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            QueryRuntime::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            next_revision,
+        )
     }
 
     /// Replaces the full Ready source and re-evaluates it.
@@ -202,10 +188,19 @@ impl Session {
                 "replace_source is only valid in Ready mode",
             ));
         }
-        let seed = self.persisted.eval_state();
+        let queries = self.queries.clone();
+        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
         let program = parse_program(&self.library, &self.config, source, &seed);
         self.source = source.to_owned();
-        self.commit(program, RuntimeMode::Ready)
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            queries,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            next_revision,
+        )
     }
 
     /// Merges an incremental edit patch into the Ready source and
@@ -220,7 +215,8 @@ impl Session {
                 "apply_edit is only valid in Ready mode",
             ));
         }
-        let seed = self.persisted.eval_state();
+        let queries = self.queries.clone();
+        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
         let merged = merge_statements_with_options(
             &self.source,
             patch,
@@ -233,7 +229,15 @@ impl Session {
             self.source = merged.merged_source().to_owned();
         }
         let program = merged.program().clone();
-        self.commit(program, RuntimeMode::Ready)
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            queries,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            next_revision,
+        )
     }
 
     /// Dispatches one typed host command from Ready mode.
@@ -252,12 +256,80 @@ impl Session {
             Command::FieldChange { target, value } => self.field_change(target, value),
             Command::TriggerAction { component } => self.trigger_action(component),
             Command::SubmitForm { form, patch } => self.submit_form(form, patch),
-            Command::ResolveTool { request_id, .. } => self.noop(Diagnostic::new(
+            Command::ResolveTool {
+                request_id,
+                outcome,
+            } => self.resolve_tool(request_id, outcome),
+            Command::Refresh { query } => self.refresh_query(&query),
+        }
+    }
+
+    fn resolve_tool(
+        &mut self,
+        request_id: crate::effects::RequestId,
+        outcome: ToolOutcome,
+    ) -> RuntimeOutcome {
+        let mut queries = self.queries.clone();
+        match queries.resolve(request_id, outcome) {
+            Resolution::Stale => RuntimeOutcome {
+                effects: Vec::new(),
+                events: Vec::new(),
+                diagnostics: Vec::new(),
+                mode: self.mode,
+                revision: self.revision,
+            },
+            Resolution::Unknown => self.noop(Diagnostic::new(
                 DiagnosticSource::Runtime,
                 codes::RUNTIME_ERROR,
                 format!("unknown tool request \"{request_id}\""),
             )),
+            Resolution::Resolved => {
+                let seed = self.eval_seed_with_queries(&self.persisted, &queries);
+                let program = parse_program(&self.library, &self.config, &self.source, &seed);
+                let next_revision = self.revision.saturating_add(1);
+                self.commit_ready(
+                    program,
+                    queries,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    next_revision,
+                )
+            }
         }
+    }
+
+    fn refresh_query(&mut self, query_name: &str) -> RuntimeOutcome {
+        if !self.queries.contains(query_name) {
+            return self.noop(Diagnostic::new(
+                DiagnosticSource::Runtime,
+                codes::RUNTIME_ERROR,
+                format!("unknown query \"{query_name}\""),
+            ));
+        }
+        let mut queries = self.queries.clone();
+        let mut persisted = self.persisted.clone();
+        let effects = queries
+            .force_fetch(
+                query_name,
+                &self.runtime_program,
+                &self.library,
+                &self.config,
+                &mut persisted,
+            )
+            .unwrap_or_default();
+        let seed = self.eval_seed_with_queries(&persisted, &queries);
+        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        self.persisted = persisted;
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            queries,
+            effects,
+            Vec::new(),
+            Vec::new(),
+            next_revision,
+        )
     }
 
     fn field_change(&mut self, target: InstancePath, value: Value) -> RuntimeOutcome {
@@ -312,9 +384,18 @@ impl Session {
         if let Some(variable) = binding {
             self.persisted.write_state(&variable, value);
         }
-        let seed = self.persisted.eval_state();
+        let queries = self.queries.clone();
+        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
-        self.commit(program, RuntimeMode::Ready)
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            queries,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            next_revision,
+        )
     }
 
     fn trigger_action(&mut self, component_path: InstancePath) -> RuntimeOutcome {
@@ -423,9 +504,18 @@ impl Session {
             let diagnostic = validation_failed_diagnostic(&analysis.forms[form_index], &issues);
             if wrote_field {
                 self.persisted = working;
-                let seed = self.persisted.eval_state();
+                let queries = self.queries.clone();
+                let seed = self.eval_seed_with_queries(&self.persisted, &queries);
                 let program = parse_program(&self.library, &self.config, &self.source, &seed);
-                let mut outcome = self.commit(program, RuntimeMode::Ready);
+                let next_revision = self.revision.saturating_add(1);
+                let mut outcome = self.commit_ready(
+                    program,
+                    queries,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    next_revision,
+                );
                 if !outcome.diagnostics.contains(&diagnostic) {
                     outcome.diagnostics.push(diagnostic);
                 }
@@ -448,9 +538,18 @@ impl Session {
                 self.persisted.clone(),
             );
         }
-        let seed = self.persisted.eval_state();
+        let queries = self.queries.clone();
+        let seed = self.eval_seed_with_queries(&self.persisted, &queries);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
-        self.commit(program, RuntimeMode::Ready)
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            queries,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            next_revision,
+        )
     }
 
     fn execute_plan(
@@ -462,6 +561,8 @@ impl Session {
         mut working: PersistedMessageState,
     ) -> RuntimeOutcome {
         let program = Arc::clone(&self.runtime_program);
+        let mut working_queries = self.queries.clone();
+        let mut effects = Vec::new();
         let mut events = Vec::new();
         let mut diagnostics = Vec::new();
         let event_context = |working: &PersistedMessageState| match form_index {
@@ -474,9 +575,11 @@ impl Session {
         for step in &plan.steps {
             match step {
                 ActionStep::Set(step) => {
+                    let mut seed = working.eval_state();
+                    seed.query_results = working_queries.latest_results();
                     let evaluation = program.evaluate_set(
                         step,
-                        &working.eval_state(),
+                        &seed,
                         &self.library,
                         &self.config.custom_functions,
                         &self.config.limits,
@@ -491,9 +594,11 @@ impl Session {
                     analysis.sync_bound_field_slots(&mut working, step.target(), &value);
                 }
                 ActionStep::Reset(step) => {
+                    let mut seed = working.eval_state();
+                    seed.query_results = working_queries.latest_results();
                     let evaluation = program.evaluate_reset(
                         step,
-                        &working.eval_state(),
+                        &seed,
                         &self.library,
                         &self.config.custom_functions,
                         &self.config.limits,
@@ -509,7 +614,15 @@ impl Session {
                     }
                 }
                 ActionStep::Run { target } => {
-                    let _ = target;
+                    if let Some(fetch_effects) = working_queries.force_fetch(
+                        target,
+                        &program,
+                        &self.library,
+                        &self.config,
+                        &mut working,
+                    ) {
+                        effects.extend(fetch_effects);
+                    }
                 }
                 ActionStep::ContinueConversation { message, context } => {
                     let (form_name, form_state) = event_context(&working);
@@ -544,16 +657,17 @@ impl Session {
             }
         }
         self.persisted = working;
-        let seed = self.persisted.eval_state();
+        let seed = self.eval_seed_with_queries(&self.persisted, &working_queries);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
-        let mut outcome = self.commit(program, RuntimeMode::Ready);
-        outcome.events = events;
-        for diagnostic in diagnostics {
-            if !outcome.diagnostics.contains(&diagnostic) {
-                outcome.diagnostics.push(diagnostic);
-            }
-        }
-        outcome
+        let next_revision = self.revision.saturating_add(1);
+        self.commit_ready(
+            program,
+            working_queries,
+            effects,
+            events,
+            diagnostics,
+            next_revision,
+        )
     }
 
     fn action_limit_abort(
@@ -607,38 +721,172 @@ impl Session {
         }
     }
 
-    fn commit(&mut self, program: ProgramSnapshot, mode: RuntimeMode) -> RuntimeOutcome {
+    fn eval_seed_with_queries(
+        &self,
+        persisted: &PersistedMessageState,
+        queries: &QueryRuntime,
+    ) -> EvalState {
+        let mut seed = persisted.eval_state();
+        seed.query_results = queries.latest_results();
+        seed
+    }
+
+    fn commit_streaming(&mut self, program: ProgramSnapshot) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
         self.runtime_program = program.runtime_program().clone();
         self.persisted
             .update_from_evaluated(program.state_defaults());
         self.revision = self.revision.saturating_add(1);
-        let diagnostics = order_diagnostics(program.diagnostics().to_vec());
-        let delta = diagnostic_delta(&previous_diagnostics, &diagnostics);
-        self.mode = mode;
-        let analysis = Analysis::new(program.evaluated_tree(), &self.config.profile);
-        let field_values = analysis.field_values(&self.persisted);
-        let forms = analysis.form_specs();
-        let field_issues = analysis.field_issues(&self.persisted, &self.config.limits);
-        self.snapshot = RuntimeSnapshot::new(
-            program.evaluated_tree().clone(),
-            self.persisted.state().clone(),
-            program.state_defaults().clone(),
-            field_values,
-            forms,
-            field_issues,
-            diagnostics,
-            mode,
+        self.mode = RuntimeMode::Streaming;
+        let snapshot = commit_snapshot(
+            &self.library,
+            &self.config,
+            &program,
+            &self.persisted,
+            &self.queries,
+            RuntimeMode::Streaming,
             self.revision,
         );
+        let delta = diagnostic_delta(&previous_diagnostics, snapshot.diagnostics());
+        self.snapshot = snapshot;
         RuntimeOutcome {
             effects: Vec::new(),
             events: Vec::new(),
             diagnostics: delta,
-            mode,
+            mode: RuntimeMode::Streaming,
             revision: self.revision,
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_ready(
+        &mut self,
+        program: ProgramSnapshot,
+        mut queries: QueryRuntime,
+        mut effects: Vec<HostEffect>,
+        events: Vec<HostEvent>,
+        extra_diagnostics: Vec<Diagnostic>,
+        revision: u64,
+    ) -> RuntimeOutcome {
+        let previous_diagnostics = self.snapshot.diagnostics().to_vec();
+        let runtime_program = program.runtime_program().clone();
+        self.persisted
+            .update_from_evaluated(program.state_defaults());
+        let definitions: Vec<QueryStatement> = runtime_program.queries().to_vec();
+        let query_effects = queries.synchronize(
+            &definitions,
+            &runtime_program,
+            &self.library,
+            &self.config,
+            &mut self.persisted,
+        );
+        effects.extend(query_effects);
+        self.runtime_program = runtime_program;
+        self.queries = queries;
+        self.revision = revision;
+        self.mode = RuntimeMode::Ready;
+        let snapshot = commit_snapshot(
+            &self.library,
+            &self.config,
+            &program,
+            &self.persisted,
+            &self.queries,
+            RuntimeMode::Ready,
+            self.revision,
+        );
+        let mut diagnostics = diagnostic_delta(&previous_diagnostics, snapshot.diagnostics());
+        for diagnostic in extra_diagnostics {
+            if !diagnostics.contains(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
+        }
+        self.snapshot = snapshot;
+        RuntimeOutcome {
+            effects,
+            events,
+            diagnostics,
+            mode: RuntimeMode::Ready,
+            revision: self.revision,
+        }
+    }
+
+}
+
+fn empty_snapshot(mode: RuntimeMode, revision: u64) -> RuntimeSnapshot {
+    RuntimeSnapshot::new(
+        EvaluatedTree::default(),
+        Object::new(),
+        Object::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        mode,
+        revision,
+    )
+}
+
+fn commit_snapshot(
+    library: &ValidatedLibrary,
+    config: &RuntimeConfig,
+    program: &ProgramSnapshot,
+    persisted: &PersistedMessageState,
+    queries: &QueryRuntime,
+    mode: RuntimeMode,
+    revision: u64,
+) -> RuntimeSnapshot {
+    let analysis = Analysis::new(program.evaluated_tree(), &config.profile);
+    let field_values = analysis.field_values(persisted);
+    let forms = analysis.form_specs();
+    let field_issues = analysis.field_issues(persisted, &config.limits);
+    let runtime_program = program.runtime_program();
+    let mut base_seed = persisted.eval_state();
+    base_seed.query_results = queries.latest_results();
+    let mut query_statuses = Vec::with_capacity(queries.states().len());
+    for state in queries.states() {
+        let defaults = runtime_program
+            .evaluate_query_defaults(
+                state.definition(),
+                &base_seed,
+                library,
+                &config.custom_functions,
+                &config.limits,
+            )
+            .value;
+        let data = state
+            .latest()
+            .cloned()
+            .unwrap_or_else(|| defaults.clone());
+        query_statuses.push(QueryStatus::new(
+            state.definition().name().to_owned(),
+            state.tool_name().map(str::to_owned),
+            state.is_loading(),
+            state.is_refetching(),
+            state.errors().to_vec(),
+            data,
+            state.latest().cloned(),
+            defaults,
+            state.generation(),
+        ));
+    }
+    let mut diagnostics = program.diagnostics().to_vec();
+    for state in queries.states() {
+        diagnostics.extend(state.errors().iter().cloned());
+    }
+    let diagnostics = order_diagnostics(diagnostics);
+    RuntimeSnapshot::new(
+        program.evaluated_tree().clone(),
+        persisted.state().clone(),
+        program.state_defaults().clone(),
+        field_values,
+        forms,
+        field_issues,
+        query_statuses,
+        diagnostics,
+        mode,
+        revision,
+    )
 }
 
 fn validation_failed_diagnostic(form: &FormEntry, issues: &[ValidationIssue]) -> Diagnostic {
