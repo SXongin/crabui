@@ -6,12 +6,11 @@ use std::panic::{self, AssertUnwindSafe};
 use crate::diagnostics::{Diagnostic, DiagnosticSource, Span, codes};
 use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
-use crate::value::Object;
 
 use super::evaluated::EvaluatedTree;
 use super::source::{self, PreparedSource};
 use super::syntax::{Expr, Literal, StatementAst};
-use super::{CustomFunctions, ProgramSnapshot, StatementKind, boundary, eval};
+use super::{CustomFunctions, EvalState, ProgramSnapshot, StatementKind, boundary, eval};
 
 /// The result of merging an edit-mode patch into a stored program.
 ///
@@ -112,6 +111,7 @@ pub fn merge_statements(current: &str, patch: &str, library: &ValidatedLibrary) 
         library,
         &Limits::default(),
         &CustomFunctions::new(),
+        &EvalState::default(),
     )
 }
 
@@ -121,9 +121,10 @@ pub(crate) fn merge_statements_with_options(
     library: &ValidatedLibrary,
     limits: &Limits,
     functions: &CustomFunctions,
+    state: &EvalState,
 ) -> MergeResult {
     match panic::catch_unwind(AssertUnwindSafe(|| {
-        merge_inner(current, patch, library, limits, functions)
+        merge_inner(current, patch, library, limits, functions, state)
     })) {
         Ok(result) => result,
         Err(_) => MergeResult {
@@ -141,7 +142,7 @@ pub(crate) fn merge_statements_with_options(
                 orphans: Vec::new(),
                 incomplete: false,
                 evaluated_tree: EvaluatedTree::default(),
-                state_defaults: Object::new(),
+                state_defaults: state.values.clone(),
             },
         },
     }
@@ -153,18 +154,21 @@ fn merge_inner(
     library: &ValidatedLibrary,
     limits: &Limits,
     functions: &CustomFunctions,
+    state: &EvalState,
 ) -> MergeResult {
     let max_source_bytes = limits.max_source_bytes();
     if max_source_bytes > 0 && current.len() > max_source_bytes {
         return fatal_limit_result(
             format!("source exceeds limit of {max_source_bytes} bytes"),
             false,
+            state,
         );
     }
     if max_source_bytes > 0 && patch.len() > max_source_bytes {
         return fatal_limit_result(
             format!("source exceeds limit of {max_source_bytes} bytes"),
             false,
+            state,
         );
     }
     let max_nesting_depth = limits.max_nesting_depth();
@@ -173,13 +177,17 @@ fn merge_inner(
     let current_statements =
         match collect_statements(&prepared_current, max_nesting_depth, max_statements) {
             Ok(statements) => statements,
-            Err(limit) => return fatal_limit_result(limit.message, limit.incomplete),
+            Err(limit) => {
+                return fatal_limit_result(limit.message, limit.incomplete, state);
+            }
         };
     let prepared_patch = source::prepare(patch);
     let patch_statements =
         match collect_statements(&prepared_patch, max_nesting_depth, max_statements) {
             Ok(statements) => statements,
-            Err(limit) => return fatal_limit_result(limit.message, limit.incomplete),
+            Err(limit) => {
+                return fatal_limit_result(limit.message, limit.incomplete, state);
+            }
         };
 
     let current_last = last_indices(&current_statements);
@@ -288,7 +296,7 @@ fn merge_inner(
 
     let merged_source = apply_edits(current, edits);
     let program =
-        super::parse_with_functions_and_limits(&merged_source, library, functions, limits);
+        super::parse_with_state_and_limits(&merged_source, library, functions, limits, state);
     MergeResult {
         merged_source,
         program,
@@ -359,10 +367,10 @@ struct MergeLimit {
     incomplete: bool,
 }
 
-fn fatal_limit_result(message: String, incomplete: bool) -> MergeResult {
+fn fatal_limit_result(message: String, incomplete: bool, state: &EvalState) -> MergeResult {
     MergeResult {
         merged_source: String::new(),
-        program: super::fatal_limit_snapshot(message, incomplete),
+        program: super::fatal_limit_snapshot(message, incomplete, &state.values),
         fatal: true,
     }
 }

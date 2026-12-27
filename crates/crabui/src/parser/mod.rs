@@ -63,6 +63,7 @@ pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,
 };
+pub(crate) use eval::EvalState;
 pub use stream::{StreamParser, StreamSnapshot};
 
 /// The kind of an OpenUI statement, classified in `language.md` §2.1 order.
@@ -209,7 +210,26 @@ pub fn parse_with_functions_and_limits(
     functions: &CustomFunctions,
     limits: &Limits,
 ) -> ProgramSnapshot {
-    contain_parser_failure(|| parse_with_inner(source, library, functions, limits))
+    parse_with_state_and_limits(
+        source,
+        library,
+        functions,
+        limits,
+        &EvalState::default(),
+    )
+}
+
+pub(crate) fn parse_with_state_and_limits(
+    source: &str,
+    library: &ValidatedLibrary,
+    functions: &CustomFunctions,
+    limits: &Limits,
+    state: &EvalState,
+) -> ProgramSnapshot {
+    contain_parser_failure(
+        || parse_with_inner(source, library, functions, limits, state),
+        &state.values,
+    )
 }
 
 fn parse_with_inner(
@@ -217,12 +237,14 @@ fn parse_with_inner(
     library: &ValidatedLibrary,
     functions: &CustomFunctions,
     limits: &Limits,
+    state: &EvalState,
 ) -> ProgramSnapshot {
     let max_source_bytes = limits.max_source_bytes();
     if max_source_bytes > 0 && source.len() > max_source_bytes {
         return fatal_limit_snapshot(
             format!("source exceeds limit of {max_source_bytes} bytes"),
             false,
+            &state.values,
         );
     }
     let prepared = source::prepare(source);
@@ -235,7 +257,7 @@ fn parse_with_inner(
             orphans: Vec::new(),
             incomplete: false,
             evaluated_tree: EvaluatedTree::default(),
-            state_defaults: Object::new(),
+            state_defaults: state.values.clone(),
         };
     }
     let scan = boundary::scan(&prepared.text);
@@ -263,6 +285,7 @@ fn parse_with_inner(
                     return fatal_limit_snapshot(
                         format!("statement count exceeds limit of {max_statements}"),
                         scan.incomplete,
+                        &state.values,
                     );
                 }
             }
@@ -292,16 +315,18 @@ fn parse_with_inner(
             orphans: Vec::new(),
             incomplete: scan.incomplete,
             evaluated_tree: EvaluatedTree::default(),
-            state_defaults: Object::new(),
+            state_defaults: state.values.clone(),
         };
     }
     let ast_refs: Vec<&syntax::StatementAst> = asts.iter().collect();
-    let evaluation = eval::analyze(
+    let evaluation = eval::analyze_staged(
         &ast_refs,
         library,
         functions,
         max_nesting_depth,
         limits.max_eval_steps(),
+        eval::AnalysisStage::Batch,
+        state,
     );
     diagnostics.extend(evaluation.diagnostics);
     ProgramSnapshot {
@@ -371,7 +396,11 @@ pub(in crate::parser) fn parse_chunk(
     }
 }
 
-fn fatal_limit_snapshot(message: String, incomplete: bool) -> ProgramSnapshot {
+fn fatal_limit_snapshot(
+    message: String,
+    incomplete: bool,
+    state_defaults: &Object,
+) -> ProgramSnapshot {
     ProgramSnapshot {
         statements: Vec::new(),
         diagnostics: vec![Diagnostic::new(
@@ -384,11 +413,14 @@ fn fatal_limit_snapshot(message: String, incomplete: bool) -> ProgramSnapshot {
         orphans: Vec::new(),
         incomplete,
         evaluated_tree: EvaluatedTree::default(),
-        state_defaults: Object::new(),
+        state_defaults: state_defaults.clone(),
     }
 }
 
-fn contain_parser_failure(parse: impl FnOnce() -> ProgramSnapshot) -> ProgramSnapshot {
+fn contain_parser_failure(
+    parse: impl FnOnce() -> ProgramSnapshot,
+    state_defaults: &Object,
+) -> ProgramSnapshot {
     match panic::catch_unwind(AssertUnwindSafe(parse)) {
         Ok(snapshot) => snapshot,
         Err(_) => ProgramSnapshot {
@@ -403,7 +435,7 @@ fn contain_parser_failure(parse: impl FnOnce() -> ProgramSnapshot) -> ProgramSna
             orphans: Vec::new(),
             incomplete: false,
             evaluated_tree: EvaluatedTree::default(),
-            state_defaults: Object::new(),
+            state_defaults: state_defaults.clone(),
         },
     }
 }
@@ -414,8 +446,10 @@ mod tests {
 
     #[test]
     fn parser_panics_are_contained_as_parse_exception() {
-        let snapshot =
-            contain_parser_failure(|| -> ProgramSnapshot { panic!("internal parser failure") });
+        let snapshot = contain_parser_failure(
+            || -> ProgramSnapshot { panic!("internal parser failure") },
+            &Object::new(),
+        );
         assert!(snapshot.is_empty());
         assert!(snapshot.evaluated_tree().root().is_none());
         assert_eq!(snapshot.diagnostics().len(), 1);

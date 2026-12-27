@@ -5,7 +5,7 @@ use crate::library::ValidatedLibrary;
 use crate::limits::Limits;
 
 use super::boundary;
-use super::{CustomFunctions, ProgramSnapshot, StatementSummary, eval, source, syntax};
+use super::{CustomFunctions, EvalState, ProgramSnapshot, StatementSummary, eval, source, syntax};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedStatement {
@@ -51,6 +51,7 @@ pub struct StreamParser {
     library: ValidatedLibrary,
     limits: Limits,
     functions: CustomFunctions,
+    state: EvalState,
     source: String,
     completed: Vec<CachedStatement>,
     completed_diagnostics: Vec<CachedDiagnostic>,
@@ -96,12 +97,17 @@ impl StreamParser {
             library: library.clone(),
             limits: limits.clone(),
             functions: functions.clone(),
+            state: EvalState::default(),
             source: String::new(),
             completed: Vec::new(),
             completed_diagnostics: Vec::new(),
             completed_prefix: String::new(),
             latched: None,
         }
+    }
+
+    pub(crate) fn set_runtime_state(&mut self, state: EvalState) {
+        self.state = state;
     }
 
     /// Returns the accumulated raw source text received so far.
@@ -128,6 +134,7 @@ impl StreamParser {
                 program: super::fatal_limit_snapshot(
                     format!("source exceeds limit of {max_source_bytes} bytes"),
                     false,
+                    &self.state.values,
                 ),
                 is_incomplete: false,
                 has_implicit_close: false,
@@ -144,11 +151,12 @@ impl StreamParser {
         if let Some(snapshot) = self.latched {
             return snapshot.program;
         }
-        super::parse_with_functions_and_limits(
+        super::parse_with_state_and_limits(
             &self.source,
             &self.library,
             &self.functions,
             &self.limits,
+            &self.state,
         )
     }
 
@@ -223,6 +231,7 @@ impl StreamParser {
                 program: super::fatal_limit_snapshot(
                     format!("statement count exceeds limit of {max_statements}"),
                     scan.incomplete,
+                    &self.state.values,
                 ),
                 is_incomplete: scan.incomplete,
                 has_implicit_close,
@@ -265,6 +274,7 @@ impl StreamParser {
             max_nesting_depth,
             self.limits.max_eval_steps(),
             eval::AnalysisStage::Streaming { pending_index },
+            &self.state,
         );
         diagnostics.extend(evaluation.diagnostics);
         let program = ProgramSnapshot {

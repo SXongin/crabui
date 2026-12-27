@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::Object;
+use crate::parser::EvalState;
+use crate::value::{Object, Value};
 
 /// Opaque serializable runtime state a host persists for one message.
 ///
@@ -16,7 +17,7 @@ use crate::value::Object;
 pub struct PersistedMessageState {
     state: Object,
     pristine: BTreeSet<String>,
-    form_fields: BTreeMap<String, crate::value::Value>,
+    form_fields: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl PersistedMessageState {
@@ -24,20 +25,29 @@ impl PersistedMessageState {
         &self.state
     }
 
-    /// Applies declaration defaults to keys that are absent or still pristine.
-    ///
-    /// Loaded values are non-pristine and are kept; absent or pristine keys
-    /// take the new default in source order; keys are never deleted.
-    pub(crate) fn apply_defaults(&mut self, defaults: &Object) {
-        for (name, value) in defaults.iter() {
-            let replace = match self.state.get(name) {
-                None => true,
-                Some(_) => self.pristine.contains(name),
-            };
-            if replace {
-                self.state.insert(name.to_owned(), value.clone());
+    pub(crate) fn eval_state(&self) -> EvalState {
+        EvalState {
+            values: self.state.clone(),
+            pristine: self.pristine.clone(),
+        }
+    }
+
+    /// Marks all loaded state values as non-pristine before a fresh Ready
+    /// session evaluates its source.
+    pub(crate) fn mark_loaded_non_pristine(&mut self) {
+        self.pristine.clear();
+    }
+
+    /// Replaces the store with the evaluated state and marks newly introduced
+    /// keys pristine. Existing keys keep their pristine marker, and no key is
+    /// ever deleted.
+    pub(crate) fn update_from_evaluated(&mut self, evaluated: &Object) {
+        for (name, _) in evaluated.iter() {
+            if !self.state.contains_key(name) {
                 self.pristine.insert(name.to_owned());
             }
         }
+        self.state = evaluated.clone();
     }
+
 }
