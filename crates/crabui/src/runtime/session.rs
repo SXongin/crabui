@@ -15,7 +15,7 @@ use crate::value::{Object, Value};
 use super::RuntimeMode;
 use super::config::RuntimeConfig;
 use super::forms::{Analysis, FormEntry, ValidationIssue};
-use super::mutations::MutationRuntime;
+use super::mutations::{MutationResolution, MutationRuntime};
 use super::persisted::PersistedMessageState;
 use super::profile::FieldComponentProfile;
 use super::queries::{QueryRuntime, QueryStatus, Resolution};
@@ -48,7 +48,6 @@ pub struct Session {
 #[derive(Debug, Clone)]
 struct SuspendedPlan {
     remaining: Vec<ActionStep>,
-    mutation: String,
     request_id: RequestId,
     location: InstancePath,
     form_index: Option<usize>,
@@ -306,6 +305,53 @@ impl Session {
     }
 
     fn resolve_tool(&mut self, request_id: RequestId, outcome: ToolOutcome) -> RuntimeOutcome {
+        if self
+            .suspended
+            .as_ref()
+            .is_some_and(|plan| plan.request_id == request_id)
+        {
+            let suspended = self.suspended.take().expect("suspended plan checked above");
+            let mut mutations = self.mutations.clone();
+            match mutations.resolve(request_id, outcome) {
+                MutationResolution::Success => {
+                    return self.run_plan_steps(
+                        suspended.remaining,
+                        &suspended.location,
+                        &suspended.analysis,
+                        suspended.form_index,
+                        suspended.working,
+                        self.queries.clone(),
+                        mutations,
+                        self.next_request_id,
+                    );
+                }
+                MutationResolution::Failure => {
+                    let persisted = self.persisted.clone();
+                    let queries = self.queries.clone();
+                    let seed = self.eval_seed(&persisted, &queries, &mutations);
+                    let program =
+                        parse_program(&self.library, &self.config, &self.source, &seed);
+                    let next_revision = self.revision.saturating_add(1);
+                    return self.commit_ready(
+                        program,
+                        queries,
+                        mutations,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        next_revision,
+                    );
+                }
+                MutationResolution::Unknown => {
+                    self.suspended = Some(suspended);
+                    return self.noop(Diagnostic::new(
+                        DiagnosticSource::Runtime,
+                        codes::RUNTIME_ERROR,
+                        format!("unknown tool request \"{request_id}\""),
+                    ));
+                }
+            }
+        }
         let mut queries = self.queries.clone();
         match queries.resolve(request_id, outcome) {
             Resolution::Stale => RuntimeOutcome {
@@ -773,7 +819,6 @@ impl Session {
                             );
                             self.suspended = Some(SuspendedPlan {
                                 remaining: steps[index + 1..].to_vec(),
-                                mutation: target.clone(),
                                 request_id,
                                 location: location.clone(),
                                 form_index,

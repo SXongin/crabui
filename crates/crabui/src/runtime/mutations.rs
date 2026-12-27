@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
-use crate::effects::{HostEffect, RequestId, ToolKind, ToolRequest};
+use crate::effects::{HostEffect, RequestId, ToolError, ToolKind, ToolOutcome, ToolRequest};
 use crate::library::ValidatedLibrary;
 use crate::parser::{EvalState, MutationStatement, RuntimeProgram};
 use crate::value::{Object, Value};
@@ -233,6 +233,17 @@ struct PendingMutation {
     tool: String,
 }
 
+/// Outcome of resolving one request id against the live mutation set.
+#[derive(Debug, Clone)]
+pub(crate) enum MutationResolution {
+    /// The request id is unknown or already resolved.
+    Unknown,
+    /// A live mutation run succeeded and stored its value.
+    Success,
+    /// A live mutation run failed and stored a structured error.
+    Failure,
+}
+
 /// Outcome of starting one mutation run.
 pub(crate) struct MutationStart {
     pub(crate) effects: Vec<HostEffect>,
@@ -325,6 +336,45 @@ impl MutationRuntime {
         }
         self.states = states;
         changed_existing
+    }
+
+    /// Resolves a live mutation request, storing success data or a mapped
+    /// tool failure and classifying unknown/already-resolved ids.
+    pub(crate) fn resolve(
+        &mut self,
+        request_id: RequestId,
+        outcome: ToolOutcome,
+    ) -> MutationResolution {
+        let Some(pending) = self.pending.remove(&request_id) else {
+            return MutationResolution::Unknown;
+        };
+        let Some(index) = self
+            .states
+            .iter()
+            .position(|state| state.definition.name() == pending.name)
+        else {
+            return MutationResolution::Unknown;
+        };
+        if self.states[index].pending_request != Some(request_id) {
+            return MutationResolution::Unknown;
+        }
+        self.states[index].pending_request = None;
+        match outcome {
+            ToolOutcome::Success(value) => {
+                self.states[index].state = MutationState::Success;
+                self.states[index].data = value;
+                self.states[index].error = None;
+                self.states[index].diagnostics.clear();
+                MutationResolution::Success
+            }
+            ToolOutcome::Error(error) => {
+                let diagnostic = mutation_error_diagnostic(&pending.name, &pending.tool, &error);
+                let code = diagnostic.code().to_owned();
+                let message = diagnostic.message().to_owned();
+                self.states[index].set_error(code, message, vec![diagnostic]);
+                MutationResolution::Failure
+            }
+        }
     }
 
     /// Starts one mutation run, evaluating tool/args against `seed` and
@@ -468,6 +518,17 @@ impl MutationRuntime {
             request_id,
         ))
     }
+}
+
+fn mutation_error_diagnostic(mutation: &str, tool: &str, error: &ToolError) -> Diagnostic {
+    let code = if error.code.as_deref() == Some(codes::MCP_ERROR) {
+        codes::MCP_ERROR
+    } else {
+        codes::TOOL_ERROR
+    };
+    Diagnostic::new(DiagnosticSource::Mutation, code, error.message.clone())
+        .with_statement_id(mutation)
+        .with_tool_name(tool)
 }
 
 fn tool_not_found_diagnostic(
