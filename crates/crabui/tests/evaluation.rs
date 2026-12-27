@@ -153,6 +153,62 @@ fn ecma_coercion_loose_equality_and_arithmetic_semantics_match_openui() {
     );
 }
 
+fn bool_node(value: bool) -> Node {
+    Node::Value(Value::Bool(value))
+}
+
+#[test]
+fn object_like_loose_equality_is_structural_and_negates_consistently() {
+    let library = load_validated_library();
+    let values = eval_expressions(
+        &[
+            "{a: 1} == {a: 1}",
+            "{a: 1} == {a: 2}",
+            "[1, 2] == [1, 2]",
+            "[1, 2] == [2, 1]",
+            "{a: [1, {b: 2}]} == {a: [1, {b: 2}]}",
+            "{a: 1} != {a: 2}",
+            "{a: 1} != {a: 1}",
+            "[] == []",
+            "{} == {}",
+        ],
+        &library,
+    );
+    assert_eq!(
+        values,
+        vec![
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(true),
+        ]
+    );
+}
+
+#[test]
+fn referenced_objects_arrays_and_components_compare_equal_to_themselves() {
+    let library = load_validated_library();
+    let source = "obj = {a: 1}\narr = [1, 2]\nwidget = Text(\"hi\")\nroot = Stack([Table([Col(\"eq\", [obj == obj, obj != obj, arr == arr, arr != arr, widget == widget, widget != widget])])])\n";
+    let snapshot = parse(source, &library);
+    let columns = table_columns(&snapshot);
+    assert_eq!(
+        col_data(&columns[0]),
+        vec![
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(false),
+            bool_node(true),
+            bool_node(false),
+        ]
+    );
+}
+
 #[test]
 fn ecma_number_trimming_excludes_u0085_but_accepts_ecmascript_whitespace() {
     let library = load_validated_library();
