@@ -94,6 +94,9 @@ fn url_requires_an_absolute_scheme_and_host() {
         "http://localhost:8080/path?query=1#fragment",
         "ftp://files.example.com/archive",
         "custom+scheme://host",
+        "https://[::1]/",
+        "http://[2001:db8::1]:8080/x",
+        "https://[::ffff:192.0.2.1]/path",
     ] {
         assert_eq!(
             check(Value::String(valid.to_owned()), url.clone()),
@@ -109,6 +112,15 @@ fn url_requires_an_absolute_scheme_and_host() {
         "mailto:a@b.co",
         "1http://host",
         "https://:8080/path",
+        "https://[abcd]",
+        "https://[gg::1]",
+        "https://[1:2]",
+        "https://[]",
+        "https://[::1",
+        "https://[::1]]",
+        "https://[::1]:",
+        "https://[::1]:abc",
+        "http://[abcd]:8080/x",
     ] {
         assert_eq!(
             check(Value::String(invalid.to_owned()), url.clone()),
