@@ -105,7 +105,9 @@ DOWNSTREAM (host-owned)
 - Model invocation and streaming transport.
 - Feishu open-API calls, tokens, long-connection events, card callback ack
   (must respond within 3 seconds), CardKit/message updates.
-- Message store `{source, state}` per message (via a host-implemented trait).
+- Message record persistence (`MessageRecord { source, state }`) per message in
+  host-owned storage keyed by chat + message id; live sessions stay in memory
+  in the host (no store trait or storage implementation in the crate).
 - Tool/network execution for Query/Mutation (host provides tool results).
 - Observability, telemetry, auth, persistence.
 
@@ -150,30 +152,38 @@ Suggested module areas (names are a starting point, keep boundaries):
 
 ### 4.2 `crabui-channel-feishu`
 
-The channel runtime (engine/walker/`RenderResult`/`Interaction`/`MessageStore`
-equivalent) starts **inside this crate**. Extract a shared `crabui-channels`
-crate only when a second channel actually lands — avoid premature abstraction.
+The channel runtime (sessions, rendering, callbacks, and `RenderResult` /
+`Interaction` / `MessageRecord` vocabulary) starts **inside this crate**.
+Extract a shared `crabui-channels` crate only when a second channel actually
+lands — avoid premature abstraction.
 
 See [`docs/feishu.md`](feishu.md) for the full Feishu contract, mapping,
-callback shapes, limits and streaming notes.
+callback shapes, limits and streaming notes, and
+[`docs/host-integration.md`](host-integration.md) for host responsibilities and
+the runnable `crates/crabui-channel-feishu/examples/host_flow.rs` example.
 
-High-level API shape (subject to refinement in foundation work):
+Public API shape (ADR 0006/0008):
 
-- `feishu_channel()` / library definition (component vocabulary whose schemas
-  and descriptions drive the prompt).
-- `render_state(source, state) -> RenderResult<FeishuCard>` (plus effects /
-  actions / forms / charts / state snapshot as designed).
-- `apply_interaction(source, state, interaction) -> RenderResult<FeishuCard>`;
-  `apply_action`, `submit_form` sugar.
-- `decode_card_action(callback_json, form_spec?) -> Interaction` normalizes
-  `card.action.trigger` callbacks (`{actionId}`, `{actionId, value}`,
-  `{actionId, patch}`).
-- `create_card_preview(...)` for partial-line streaming previews.
-- Validator: rejects duplicate names, nested forms, table/chart/element limits,
-  invalid element tags, etc.
+- `feishu_library()`, `feishu_profile()`, and `feishu_system_prompt(&PromptOptions)`
+  provide the component vocabulary, runtime profile, and model-facing prompt.
+- `FeishuConfig` configures tools, custom functions, and limits;
+  `FeishuChannel::new(FeishuConfig)` owns the fixed-library runtime.
+- `FeishuChannel::open_streaming() -> (FeishuSession, RenderResult)` and
+  `FeishuChannel::open_ready(&MessageRecord) -> (FeishuSession, RenderResult)`
+  open per-message sessions. `FeishuSession` exposes `push_source`,
+  `finish_source`, `replace_source`, `apply_interaction` (with `apply_action`
+  and `submit_form` sugar), `dispatch_command`, `snapshot`, and `record`.
+- `decode_card_action(&payload, &forms) -> Result<Interaction, CallbackError>`
+  normalizes `card.action.trigger` callbacks.
+- `validate_feishu(&FeishuCard) -> Result<(), ValidationErrors>` is the separate
+  structural gate (duplicate names, nested forms, table/chart/element limits,
+  invalid element tags, and so on).
+- The host keeps live sessions in memory and persists only
+  `MessageRecord { source, state }`; there is no store trait or session cache in
+  the crate.
 
-No Feishu HTTP client, secrets, websocket/long connection, or message store
-implementation in this crate.
+No Feishu HTTP client, secrets, websocket/long connection, timer, or message
+store implementation in this crate.
 
 ### 4.3 `crabui-a2ui` (later)
 
@@ -204,10 +214,12 @@ A **channel** is a payload layer, not a transport:
 - normalize callbacks into a single interaction shape:
   `{ actionId?, value?, patch? }` (button click / control change / batched
   form submit);
-- deterministic interaction re-render: apply interaction to stored `{source,
-  state}`, re-evaluate, re-compile — **no model call**;
-- streaming preview: render complete-line prefixes, host edits the message
-  (debounced; no live tool calls during preview).
+- deterministic interaction re-render: apply the decoded interaction through the
+  live session, re-evaluate, re-compile — **no model call** (reopen from the
+  stored record when the live session was evicted);
+- streaming preview: render the accumulating snapshot with implicit closing;
+  the host edits the message on a debounce (~500 ms), and previews are quiet
+  (no live tool calls, effects, or events).
 
 The engine never stores anything; the host persists `{source, state}` keyed by
 message identity (chat id + message id) and delivers/patches payloads.
@@ -265,11 +277,14 @@ message identity (chat id + message id) and delivers/patches payloads.
 
 - Component library definitions + renderers for the full Feishu vocabulary
   (see `docs/feishu.md`).
-- Payload envelope, validator, `decode_card_action`, interaction engine
-  (`render_state`, `apply_interaction`, `apply_action`, `submit_form`).
+- Payload envelope, validator, `decode_card_action`, session-centric channel
+  (`FeishuChannel`, `FeishuSession`, `MessageRecord`, `RenderResult`,
+  `apply_interaction`, `apply_action`, `submit_form`).
 - Streaming preview; golden tests; real sample program → card JSON.
-- Host-facing `MessageStore`/effects boundary documented; sample integration
-  snippet (no transport inside crate).
+- Host-facing effects/session boundary documented in
+  `docs/host-integration.md` with the runnable
+  `crates/crabui-channel-feishu/examples/host_flow.rs` example (no transport
+  inside crate).
 
 **P3 — follow-ups**
 
