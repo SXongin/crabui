@@ -1,0 +1,230 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "Controls"
+    },
+    "template": "blue"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "input",
+        "name": "name",
+        "label": {
+          "tag": "plain_text",
+          "content": "Name"
+        },
+        "placeholder": {
+          "tag": "plain_text",
+          "content": "Name"
+        },
+        "default_value": "Ada",
+        "input_type": "multiline_text",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "actionId": "root.children[2]"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "input",
+        "name": "note",
+        "label": {
+          "tag": "plain_text",
+          "content": "Note"
+        },
+        "placeholder": {
+          "tag": "plain_text",
+          "content": "Note"
+        },
+        "default_value": "",
+        "input_type": "multiline_text",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "actionId": "root.children[3]"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "input",
+        "name": "points",
+        "label": {
+          "tag": "plain_text",
+          "content": "Points"
+        },
+        "placeholder": {
+          "tag": "plain_text",
+          "content": "Points"
+        },
+        "default_value": "3",
+        "input_type": "text",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "actionId": "root.children[4]",
+              "kind": "number"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "date_picker",
+        "name": "due",
+        "placeholder": {
+          "tag": "plain_text",
+          "content": "Due"
+        },
+        "initial_date": "2026-08-01",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "actionId": "root.children[5]"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "select_static",
+        "name": "priority",
+        "placeholder": {
+          "tag": "plain_text",
+          "content": "priority"
+        },
+        "initial_option": "High",
+        "options": [
+          {
+            "text": {
+              "tag": "plain_text",
+              "content": "High"
+            },
+            "value": "high"
+          },
+          {
+            "text": {
+              "tag": "plain_text",
+              "content": "Low"
+            },
+            "value": "low"
+          }
+        ],
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "actionId": "root.children[6]"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Primary"
+                },
+                "type": "primary",
+                "name": "root.children[8].items[0]",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "actionId": "root.children[8].items[0]"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Danger"
+                },
+                "type": "danger",
+                "name": "root.children[8].items[1]",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "actionId": "root.children[8].items[1]"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Plain"
+                },
+                "type": "default",
+                "name": "root.children[8].items[2]",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "actionId": "root.children[8].items[2]"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Docs"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "open_url",
+                    "default_url": "https://example.com/docs"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
