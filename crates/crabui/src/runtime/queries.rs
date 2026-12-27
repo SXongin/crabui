@@ -255,8 +255,8 @@ pub(crate) enum QueryFetchOutcome {
 /// Outcome of resolving one request id against the live query set.
 #[derive(Debug, Clone)]
 pub(crate) enum Resolution {
-    /// The request was issued earlier and is now superseded, removed, or
-    /// aborted; it is discarded silently forever.
+    /// The request was emitted by an earlier committed revision and is now
+    /// superseded or removed; it is discarded silently forever.
     Stale,
     /// The request id is unknown, forged, or already resolved.
     Unknown,
@@ -270,18 +270,23 @@ pub(crate) enum Resolution {
 /// sequence in the low bits. The runtime stores only live states, live pending
 /// requests, and the single `last_issued_sequence` high-watermark, so memory
 /// stays bounded by live queries no matter how many queries are removed,
-/// edited, refetched, or aborted. Classification needs no per-retired-id
-/// history: every issued sequence is in `1..=last_issued_sequence`; a pending
-/// sequence resolves its live request, a live state's remembered
-/// `last_resolved_sequence` makes a repeated resolve of the current
-/// already-resolved id unknown, and every other issued sequence is a silent
-/// stale discard forever. Never-issued sequences are unknown diagnostics.
+/// edited, refetched, or aborted. The high-watermark tracks only sequences
+/// whose effects were emitted by committed revisions; sequences allocated by
+/// an aborted revision's discarded working runtime never become stale.
+/// Classification needs no per-retired-id history: every emitted sequence is
+/// in `1..=last_issued_sequence`; a pending sequence resolves its live
+/// request, a live state's remembered `last_resolved_sequence` makes a
+/// repeated resolve of the current already-resolved id unknown, and every
+/// other emitted sequence is a silent stale discard forever. Never-emitted
+/// sequences, including ids allocated by an aborted revision, are unknown
+/// diagnostics.
 #[derive(Debug, Clone)]
 pub(crate) struct QueryRuntime {
     states: Vec<QueryRuntimeState>,
     pending: BTreeMap<RequestId, PendingRequest>,
-    /// Highest dense query-fetch sequence ever issued in this session,
-    /// including requests retired by source edits, supersession, or aborts.
+    /// Highest dense query-fetch sequence whose effects were emitted by a
+    /// committed revision in this session, including requests retired by
+    /// source edits or supersession. Aborted revisions never advance it.
     last_issued_sequence: u64,
 }
 
@@ -294,26 +299,15 @@ impl QueryRuntime {
         }
     }
 
-    /// Resets live query states after an abort while keeping the sequence
-    /// high-watermark so previously emitted request ids stay stale forever.
+    /// Resets live query states after an abort while keeping the committed
+    /// sequence high-watermark so previously emitted request ids stay stale
+    /// forever. Sequences the aborted working runtime allocated are dropped.
     pub(crate) fn reset_preserving_sequences(&self) -> Self {
         Self {
             states: Vec::new(),
             pending: BTreeMap::new(),
             last_issued_sequence: self.last_issued_sequence,
         }
-    }
-
-    pub(crate) fn sequence_high_watermark(&self) -> u64 {
-        self.last_issued_sequence
-    }
-
-    /// Keeps the sequence high-watermark monotonic across aborted operations
-    /// whose working runtime allocated fresh query-fetch sequences.
-    pub(crate) fn absorb_sequence_high_watermark(&mut self, sequence: u64) {
-        self.last_issued_sequence = self
-            .last_issued_sequence
-            .max(sequence.min(MAX_QUERY_SEQUENCE));
     }
 
     fn allocate_sequence(&mut self) -> u64 {
@@ -460,9 +454,9 @@ impl QueryRuntime {
         )
     }
 
-    /// Resolves a live query request, silently discarding any superseded,
-    /// removed, or aborted request forever and classifying unknown, forged,
-    /// or already-resolved ids as unknown.
+    /// Resolves a live query request, silently discarding any superseded or
+    /// removed emitted request forever and classifying unknown, forged,
+    /// aborted, or already-resolved ids as unknown.
     pub(crate) fn resolve(&mut self, request_id: RequestId, outcome: ToolOutcome) -> Resolution {
         let Some(sequence) = decode_query_request_id(request_id, self.last_issued_sequence) else {
             return Resolution::Unknown;

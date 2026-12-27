@@ -1024,13 +1024,14 @@ fn explicit_refresh_query_evaluation_step_overflow_aborts_atomically_and_recover
     );
     assert_eq!(session.persisted_state(), persisted_before);
 
-    // The pending request cleared by the abort remains a silent stale discard
-    // forever rather than becoming an unknown request diagnostic.
-    let aborted_id = initial_calls[0].request_id();
+    // This request id was emitted by committed revision 0; clearing its
+    // pending state on the abort must keep previously emitted ids silent
+    // stale forever rather than becoming unknown diagnostics.
+    let emitted_id = initial_calls[0].request_id();
     let before_abort_stale = session.snapshot().clone();
     for body in [b"Aborted".as_slice(), b"Again".as_slice()] {
         let stale = session.dispatch(Command::ResolveTool {
-            request_id: aborted_id,
+            request_id: emitted_id,
             outcome: ToolOutcome::Success(error_row(body)),
         });
         assert_eq!(stale.revision, 2);
@@ -1053,7 +1054,7 @@ fn explicit_refresh_query_evaluation_step_overflow_aborts_atomically_and_recover
     assert!(session.snapshot().evaluated_tree().root().is_some());
     let after_recovery = session.snapshot().clone();
     let still_stale = session.dispatch(Command::ResolveTool {
-        request_id: aborted_id,
+        request_id: emitted_id,
         outcome: ToolOutcome::Success(error_row(b"StillAborted")),
     });
     assert_eq!(still_stale.revision, 3);
@@ -1065,6 +1066,311 @@ fn explicit_refresh_query_evaluation_step_overflow_aborts_atomically_and_recover
         still_stale.diagnostics
     );
     assert_eq!(session.snapshot(), &after_recovery);
+}
+
+#[test]
+fn query_sync_limit_abort_discards_issued_ids_as_unknown_while_emitted_ids_stay_stale() {
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(60);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let source = format!(
+        "$n = 0\nroot = Stack([field, Text(q1.label), Text(q2.label), Text(q3.label)])\nfield = Input(\"n\", \"N\", $n)\nq1 = Query(\"get\", {{ n: $n, id: 1 }}, {{ label: \"a\" }})\nq2 = Query(\"get\", {{ n: $n, id: 2 }}, {{ label: \"b\" }})\nq3 = Query(\"get\", {{ n: $n == 0 ? 3 : {expensive} }}, {{ label: \"c\" }})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let emitted_calls = tool_calls(&open);
+    assert_eq!(emitted_calls.len(), 3);
+    let emitted_ids = [
+        emitted_calls[0].request_id(),
+        emitted_calls[1].request_id(),
+        emitted_calls[2].request_id(),
+    ];
+    assert_eq!(
+        emitted_ids,
+        [
+            query_request_id(1),
+            query_request_id(2),
+            query_request_id(3)
+        ]
+    );
+
+    // The field change refetches q1 and q2 in synchronization order, issuing
+    // their effects, then aborts when q3's arguments exceed the step limit.
+    // Every effect from the aborted revision is suppressed, so the sequences
+    // allocated for q1 and q2 were never visible to the host.
+    let changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: number(1.0),
+    });
+    assert_eq!(changed.revision, 1);
+    assert!(changed.effects.is_empty(), "{:?}", changed.effects);
+    assert!(changed.events.is_empty(), "{:?}", changed.events);
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        changed.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+
+    let before_unknown = session.snapshot().clone();
+    for aborted_id in [query_request_id(4), query_request_id(5)] {
+        let unknown = session.dispatch(Command::ResolveTool {
+            request_id: aborted_id,
+            outcome: ToolOutcome::Success(Value::Object(object(vec![(
+                "label",
+                string("Aborted"),
+            )]))),
+        });
+        assert_eq!(unknown.revision, 1);
+        assert!(unknown.effects.is_empty());
+        assert!(unknown.events.is_empty());
+        assert_eq!(unknown.diagnostics.len(), 1, "{:?}", unknown.diagnostics);
+        assert_eq!(
+            unknown.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(unknown.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &before_unknown);
+    }
+
+    // Previously emitted ids remain silent stale forever across the abort.
+    for emitted_id in emitted_ids {
+        for body in [b"Stale".as_slice(), b"Again".as_slice()] {
+            let stale = session.dispatch(Command::ResolveTool {
+                request_id: emitted_id,
+                outcome: ToolOutcome::Success(Value::Object(object(vec![(
+                    "label",
+                    string(std::str::from_utf8(body).expect("ascii")),
+                )]))),
+            });
+            assert_eq!(stale.revision, 1);
+            assert!(stale.effects.is_empty());
+            assert!(stale.events.is_empty());
+            assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+            assert_eq!(session.snapshot(), &before_unknown);
+        }
+    }
+
+    // The committed high-watermark stayed at the last emitted sequence, so a
+    // later successful fetch allocates a fresh sequence that cannot collide
+    // with any host-visible emitted id and resolves normally.
+    let recovered = session.replace_source(
+        "root = Stack([Text(q.label)])\nq = Query(\"get\", { n: 9 }, { label: \"d\" })\n",
+    );
+    assert_eq!(recovered.revision, 2);
+    assert!(
+        recovered.diagnostics.is_empty(),
+        "{:?}",
+        recovered.diagnostics
+    );
+    let fresh_calls = tool_calls(&recovered);
+    assert_eq!(fresh_calls.len(), 1);
+    let fresh_id = fresh_calls[0].request_id();
+    assert_eq!(fresh_id, query_request_id(4));
+    assert!(emitted_ids.iter().all(|id| *id != fresh_id));
+
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: fresh_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("Fresh"))]))),
+    });
+    assert_eq!(live.revision, 3);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
+}
+
+#[test]
+fn post_sync_query_status_limit_abort_discards_issued_ids_as_unknown() {
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(60);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let source = format!(
+        "$n = 0\nroot = Stack([field, Text(q1.label), Text(q2.label)])\nfield = Input(\"n\", \"N\", $n)\nq1 = Query(\"get\", {{ n: $n }}, {{ label: \"a\" }})\nq2 = Query(\"get\", {{ n: $n }}, {{ label: \"b\" }})\nq3 = Query(\"get\", {{ n: $n }}, {{ label: $n == 0 ? \"c\" : {expensive} }})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let emitted_calls = tool_calls(&open);
+    assert_eq!(emitted_calls.len(), 3);
+    let emitted_ids = [
+        emitted_calls[0].request_id(),
+        emitted_calls[1].request_id(),
+        emitted_calls[2].request_id(),
+    ];
+
+    // Synchronization completes and issues all three refetch effects, then
+    // evaluating q3's default data exceeds the step limit and aborts the
+    // revision before any effect reaches the host.
+    let changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: number(1.0),
+    });
+    assert_eq!(changed.revision, 1);
+    assert!(changed.effects.is_empty(), "{:?}", changed.effects);
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        changed.diagnostics
+    );
+    assert!(session.snapshot().query_statuses().is_empty());
+
+    let before_unknown = session.snapshot().clone();
+    for aborted_id in [
+        query_request_id(4),
+        query_request_id(5),
+        query_request_id(6),
+    ] {
+        let unknown = session.dispatch(Command::ResolveTool {
+            request_id: aborted_id,
+            outcome: ToolOutcome::Success(Value::Object(object(vec![(
+                "label",
+                string("Aborted"),
+            )]))),
+        });
+        assert_eq!(unknown.revision, 1);
+        assert!(unknown.effects.is_empty());
+        assert!(unknown.events.is_empty());
+        assert_eq!(unknown.diagnostics.len(), 1, "{:?}", unknown.diagnostics);
+        assert_eq!(
+            unknown.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(unknown.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &before_unknown);
+    }
+
+    for emitted_id in emitted_ids {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: emitted_id,
+            outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("Stale"))]))),
+        });
+        assert_eq!(stale.revision, 1);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &before_unknown);
+    }
+
+    let recovered = session.replace_source(
+        "root = Stack([Text(q.label)])\nq = Query(\"get\", { n: 9 }, { label: \"d\" })\n",
+    );
+    assert_eq!(recovered.revision, 2);
+    let fresh_calls = tool_calls(&recovered);
+    assert_eq!(fresh_calls.len(), 1);
+    let fresh_id = fresh_calls[0].request_id();
+    assert_eq!(fresh_id, query_request_id(4));
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: fresh_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("Fresh"))]))),
+    });
+    assert_eq!(live.revision, 3);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
+}
+
+#[test]
+fn action_plan_query_step_id_in_aborted_revision_is_unknown_and_future_fetch_recovers() {
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(60);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let source = format!(
+        "$flag = false\nroot = Stack([go, Text(q.label), Text($flag ? {expensive} : \"cheap\")])\ngo = Button(\"Go\", Action([@Set($flag, true), @Run(q), @ToAssistant(\"after\")]))\nq = Query(\"get\", {{ marker: $flag }}, {{ label: \"default\" }})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    let emitted_calls = tool_calls(&open);
+    assert_eq!(emitted_calls.len(), 1);
+    let emitted_id = emitted_calls[0].request_id();
+    assert_eq!(emitted_id, query_request_id(1));
+
+    // @Run(q) issues a refetch request inside the plan, then the later event
+    // render exceeds the step limit and aborts the revision, suppressing the
+    // request effect before it ever reaches the host.
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(triggered.effects.is_empty(), "{:?}", triggered.effects);
+    assert!(triggered.events.is_empty(), "{:?}", triggered.events);
+    assert!(
+        triggered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert!(session.snapshot().query_statuses().is_empty());
+
+    let before_unknown = session.snapshot().clone();
+    let aborted_id = query_request_id(2);
+    let unknown = session.dispatch(Command::ResolveTool {
+        request_id: aborted_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("Aborted"))]))),
+    });
+    assert_eq!(unknown.revision, 1);
+    assert!(unknown.effects.is_empty());
+    assert!(unknown.events.is_empty());
+    assert_eq!(unknown.diagnostics.len(), 1, "{:?}", unknown.diagnostics);
+    assert_eq!(
+        unknown.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(unknown.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before_unknown);
+
+    let stale = session.dispatch(Command::ResolveTool {
+        request_id: emitted_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("Stale"))]))),
+    });
+    assert_eq!(stale.revision, 1);
+    assert!(stale.effects.is_empty());
+    assert!(stale.events.is_empty());
+    assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+    assert_eq!(session.snapshot(), &before_unknown);
+
+    let recovered = session.replace_source(
+        "root = Stack([Text(q.label)])\nq = Query(\"get\", { marker: 9 }, { label: \"d\" })\n",
+    );
+    assert_eq!(recovered.revision, 2);
+    let fresh_calls = tool_calls(&recovered);
+    assert_eq!(fresh_calls.len(), 1);
+    let fresh_id = fresh_calls[0].request_id();
+    assert_eq!(fresh_id, query_request_id(2));
+    assert_ne!(fresh_id, emitted_id);
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: fresh_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("label", string("Fresh"))]))),
+    });
+    assert_eq!(live.revision, 3);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
 }
 
 #[test]
