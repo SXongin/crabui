@@ -70,6 +70,9 @@ pub struct FieldComponentProfile {
     pub options_prop: Option<String>,
     /// Optional prop holding a field label.
     pub label_prop: Option<String>,
+    /// Whether the field name is derived from the bound value `$variable`
+    /// instead of [`Self::name_prop`].
+    pub name_from_binding: bool,
 }
 
 impl FieldComponentProfile {
@@ -89,7 +92,32 @@ impl FieldComponentProfile {
             rules_prop: None,
             options_prop: None,
             label_prop: None,
+            name_from_binding: false,
         }
+    }
+
+    /// Creates a bindable field descriptor whose field name comes from the
+    /// bound value `$variable` with its leading `$` stripped.
+    ///
+    /// The descriptor's [`Self::name_prop`] is empty and ignored; configuration
+    /// validation checks [`Self::value_prop`] and any optional metadata props
+    /// instead.
+    pub fn from_binding(
+        component: impl Into<String>,
+        value_prop: impl Into<String>,
+        component_type: impl Into<String>,
+    ) -> Self {
+        let mut profile = Self::new(component, String::new(), value_prop, component_type);
+        profile.name_from_binding = true;
+        profile
+    }
+
+    /// Sets whether the field name is derived from the bound value
+    /// `$variable`.
+    #[must_use]
+    pub fn with_name_from_binding(mut self, name_from_binding: bool) -> Self {
+        self.name_from_binding = name_from_binding;
+        self
     }
 
     /// Sets whether the value prop is a two-way binding.
@@ -180,6 +208,11 @@ impl FieldComponentProfile {
     /// Optional label prop.
     pub fn label_prop(&self) -> Option<&str> {
         self.label_prop.as_deref()
+    }
+
+    /// Whether the field name is derived from the bound value `$variable`.
+    pub fn name_from_binding(&self) -> bool {
+        self.name_from_binding
     }
 }
 

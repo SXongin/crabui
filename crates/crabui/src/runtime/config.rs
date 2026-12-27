@@ -178,7 +178,9 @@ pub(crate) fn validate_profile(
             )));
         }
         let component = require_component(library, &field.component)?;
-        require_prop(component, &field.name_prop)?;
+        if !field.name_from_binding {
+            require_prop(component, &field.name_prop)?;
+        }
         require_prop(component, &field.value_prop)?;
         if let Some(rules_prop) = &field.rules_prop {
             require_prop(component, rules_prop)?;
