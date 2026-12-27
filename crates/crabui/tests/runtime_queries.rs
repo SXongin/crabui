@@ -5,7 +5,7 @@ mod common;
 
 use common::load_validated_library;
 use crabui::{
-    Command, HostEffect, Object, PersistedMessageState, RequestId, Runtime, RuntimeConfig,
+    Command, HostEffect, Limits, Object, PersistedMessageState, RequestId, Runtime, RuntimeConfig,
     RuntimeMode, RuntimeProfile, ToolCatalog, ToolKind, ToolOutcome, ToolRequest, Value,
 };
 
@@ -842,4 +842,324 @@ fn superseding_a_pending_fetch_before_first_success_discards_the_old_request() {
     });
     assert_eq!(current.revision, 2);
     assert_eq!(text_at(&session, "root.children[1]"), Some(string("Fresh")));
+}
+
+#[test]
+fn ready_open_query_evaluation_step_overflow_aborts_atomically_and_recovers() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(8);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let (seed_session, _) = runtime.ready(
+        "$kept = \"value\"\nroot = Stack([Text(\"seed\")])\n",
+        PersistedMessageState::default(),
+    );
+    let persisted_before = seed_session.persisted_state();
+    let (expected_session, _) = runtime.ready("root = Text(\"ok\")\n", persisted_before.clone());
+    let expected_persisted = expected_session.persisted_state();
+
+    let source = "root = Text(\"ok\")\nq = Query(\"get\", { marker: $partial, n: @Count(@Filter([1,2,3,4,5,6,7,8,9,10], \"\", \">\", 0)) })\n";
+    let (mut session, open) = runtime.ready(source, persisted_before.clone());
+    assert_eq!(open.mode, RuntimeMode::Ready);
+    assert_eq!(open.revision, 0);
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(open.events.is_empty(), "{:?}", open.events);
+    assert!(
+        open.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        session.snapshot().diagnostics()
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+    assert_eq!(session.persisted_state(), expected_persisted);
+    assert_eq!(session.snapshot().state().get("$partial"), None);
+
+    let recovered =
+        session.replace_source("$kept = \"value\"\nroot = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 1);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert_eq!(
+        session.snapshot().state().get("$kept"),
+        Some(&string("value"))
+    );
+}
+
+#[test]
+fn explicit_refresh_query_evaluation_step_overflow_aborts_atomically_and_recovers() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let source = format!(
+        "$flag = false\nargs = {{ n: $flag ? {expensive} : 1 }}\nroot = Stack([go, Text(q.n + \"\")])\ngo = Button(\"Go\", Action([@Set($flag, true)]))\nq = Query(\"get\", args, {{n: 0}})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    let initial_calls = tool_calls(&open);
+    assert_eq!(initial_calls.len(), 1);
+    assert_eq!(initial_calls[0].arguments().get("n"), Some(&number(1.0)));
+
+    let changed = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(changed.revision, 1);
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    assert!(tool_calls(&changed).is_empty());
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(true))
+    );
+    let persisted_before = session.persisted_state();
+
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "q".to_owned(),
+    });
+    assert_eq!(refreshed.revision, 2);
+    assert!(refreshed.effects.is_empty(), "{:?}", refreshed.effects);
+    assert!(refreshed.events.is_empty(), "{:?}", refreshed.events);
+    assert!(
+        refreshed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        refreshed.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+    assert!(
+        session
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded")
+    );
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 3);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+}
+
+#[test]
+fn dependency_refetch_query_evaluation_step_overflow_aborts_atomically() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let source = format!(
+        "$flag = false\nroot = Stack([field, Text(q.n + \"\")])\nfield = Input(\"flag\", \"Flag\", $flag)\nq = Query(\"get\", {{ n: $flag ? {expensive} : 1 }}, {{n: 0}})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert_eq!(tool_calls(&open).len(), 1);
+    let persisted_before = session.persisted_state();
+
+    let changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: Value::Bool(true),
+    });
+    assert_eq!(changed.revision, 1);
+    assert!(changed.effects.is_empty(), "{:?}", changed.effects);
+    assert!(changed.events.is_empty(), "{:?}", changed.events);
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        changed.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+
+    let recovered = session.apply_edit("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 2);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+}
+
+#[test]
+fn run_query_action_evaluation_step_overflow_aborts_plan_atomically() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let source = format!(
+        "$flag = false\nargs = {{ n: $flag ? {expensive} : 1 }}\nroot = Stack([go, Text(q.n + \"\")])\ngo = Button(\"Go\", Action([@Set($flag, true), @Run(q), @ToAssistant(\"after\")]))\nq = Query(\"get\", args, {{n: 0}})\n"
+    );
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert_eq!(tool_calls(&open).len(), 1);
+    let before = session.snapshot().clone();
+    let persisted_before = session.persisted_state();
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(triggered.revision, 0);
+    assert!(triggered.effects.is_empty(), "{:?}", triggered.effects);
+    assert!(triggered.events.is_empty(), "{:?}", triggered.events);
+    assert!(
+        triggered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(session.snapshot(), &before);
+    assert_eq!(session.persisted_state(), persisted_before);
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+
+    let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 1);
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+}
+
+#[test]
+fn source_replacement_query_evaluation_step_overflow_aborts_atomically() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(8);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let source = "$kept = \"value\"\nroot = Stack([Text(\"ok\")])\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let persisted_before = session.persisted_state();
+
+    let expensive = "root = Text(\"ok\")\nq = Query(\"get\", { n: @Count(@Filter([1,2,3,4,5,6,7,8,9,10], \"\", \">\", 0)) })\n";
+    let replaced = session.replace_source(expensive);
+    assert_eq!(replaced.revision, 1);
+    assert!(replaced.effects.is_empty(), "{:?}", replaced.effects);
+    assert!(replaced.events.is_empty(), "{:?}", replaced.events);
+    assert!(
+        replaced
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        replaced.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let edited = session.apply_edit("q = null\nroot = Stack([Text(\"recovered\")])\n");
+    assert_eq!(edited.revision, 2);
+    assert!(
+        edited
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        edited.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert_eq!(
+        session.snapshot().state().get("$kept"),
+        Some(&string("value"))
+    );
+}
+
+#[test]
+fn query_default_evaluation_step_overflow_aborts_atomically() {
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["get"]);
+    config.limits = Limits::default().with_max_eval_steps(8);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+
+    let source = "root = Text(\"ok\")\nq = Query(\"get\", {}, { n: @Count(@Filter([1,2,3,4,5,6,7,8,9,10], \"\", \">\", 0)) })\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    assert!(open.effects.is_empty(), "{:?}", open.effects);
+    assert!(open.events.is_empty(), "{:?}", open.events);
+    assert!(
+        open.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        open.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert!(session.snapshot().query_statuses().is_empty());
+
+    let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 1);
+    assert!(session.snapshot().evaluated_tree().root().is_some());
 }

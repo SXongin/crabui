@@ -204,6 +204,23 @@ impl QueryRuntimeState {
     }
 }
 
+/// Effects and optional atomic limit-abort emitted by query synchronization.
+#[derive(Debug, Clone)]
+pub(crate) struct QuerySyncOutcome {
+    pub(crate) effects: Vec<HostEffect>,
+    pub(crate) limit_abort: Option<Vec<Diagnostic>>,
+}
+
+/// Result of forcing one named query to fetch.
+#[derive(Debug, Clone)]
+pub(crate) enum QueryFetchOutcome {
+    /// Normal fetch attempt, with any effects to emit.
+    Effects(Vec<HostEffect>),
+    /// Evaluation-step overflow; the caller must abort the revision
+    /// atomically.
+    LimitExceeded(Vec<Diagnostic>),
+}
+
 /// Outcome of resolving one request id against the live query set.
 #[derive(Debug, Clone)]
 pub(crate) enum Resolution {
@@ -266,7 +283,7 @@ impl QueryRuntime {
         persisted: &mut PersistedMessageState,
         next_request_id: &mut u64,
         mutation_results: &BTreeMap<String, Value>,
-    ) -> Vec<HostEffect> {
+    ) -> QuerySyncOutcome {
         let mut old_by_name: HashMap<String, QueryRuntimeState> = self
             .states
             .drain(..)
@@ -304,7 +321,7 @@ impl QueryRuntime {
                 }
             }
             if should_fetch {
-                effects.extend(self.issue_attempt(
+                match self.issue_attempt(
                     index,
                     &definition,
                     program,
@@ -313,10 +330,23 @@ impl QueryRuntime {
                     persisted,
                     next_request_id,
                     mutation_results,
-                ));
+                ) {
+                    AttemptOutcome::Effects(mut attempt_effects) => {
+                        effects.append(&mut attempt_effects);
+                    }
+                    AttemptOutcome::LimitExceeded(diagnostics) => {
+                        return QuerySyncOutcome {
+                            effects: Vec::new(),
+                            limit_abort: Some(diagnostics),
+                        };
+                    }
+                }
             }
         }
-        effects
+        QuerySyncOutcome {
+            effects,
+            limit_abort: None,
+        }
     }
 
     /// Forces one named query to fetch, returning `None` when the name is not
@@ -331,22 +361,29 @@ impl QueryRuntime {
         persisted: &mut PersistedMessageState,
         next_request_id: &mut u64,
         mutation_results: &BTreeMap<String, Value>,
-    ) -> Option<Vec<HostEffect>> {
+    ) -> Option<QueryFetchOutcome> {
         let index = self
             .states
             .iter()
             .position(|state| state.definition.name() == name)?;
         let definition = self.states[index].definition.clone();
-        Some(self.issue_attempt(
-            index,
-            &definition,
-            program,
-            library,
-            config,
-            persisted,
-            next_request_id,
-            mutation_results,
-        ))
+        Some(
+            match self.issue_attempt(
+                index,
+                &definition,
+                program,
+                library,
+                config,
+                persisted,
+                next_request_id,
+                mutation_results,
+            ) {
+                AttemptOutcome::Effects(effects) => QueryFetchOutcome::Effects(effects),
+                AttemptOutcome::LimitExceeded(diagnostics) => {
+                    QueryFetchOutcome::LimitExceeded(diagnostics)
+                }
+            },
+        )
     }
 
     /// Resolves a live query request, silently classifying superseded or
@@ -398,7 +435,7 @@ impl QueryRuntime {
         persisted: &mut PersistedMessageState,
         next_request_id: &mut u64,
         mutation_results: &BTreeMap<String, Value>,
-    ) -> Vec<HostEffect> {
+    ) -> AttemptOutcome {
         let mut seed = persisted.eval_state();
         seed.query_results = self.latest_results();
         seed.mutation_results = mutation_results.clone();
@@ -423,6 +460,16 @@ impl QueryRuntime {
             &config.custom_functions,
             &config.limits,
         );
+        if tool_eval.limit_exceeded || args_eval.limit_exceeded || refresh_eval.limit_exceeded {
+            let mut diagnostics = Vec::new();
+            diagnostics.extend(tool_eval.diagnostics);
+            diagnostics.extend(args_eval.diagnostics);
+            diagnostics.extend(refresh_eval.diagnostics);
+            return AttemptOutcome::LimitExceeded(query_limit_diagnostics(
+                definition.name(),
+                diagnostics,
+            ));
+        }
         persisted.update_from_evaluated(&args_eval.state.values);
 
         let tool_name = match tool_eval.value {
@@ -484,7 +531,7 @@ impl QueryRuntime {
         if let Some(diagnostic) = failure {
             self.states[index].errors = vec![diagnostic];
             self.states[index].pending_request = None;
-            return Vec::new();
+            return AttemptOutcome::Effects(Vec::new());
         }
 
         let tool = tool_name.expect("validated above");
@@ -513,8 +560,39 @@ impl QueryRuntime {
                 seconds,
             )));
         }
-        effects
+        AttemptOutcome::Effects(effects)
     }
+}
+
+enum AttemptOutcome {
+    Effects(Vec<HostEffect>),
+    LimitExceeded(Vec<Diagnostic>),
+}
+
+pub(crate) fn query_limit_diagnostics(
+    query: &str,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    let mut deduplicated = Vec::with_capacity(diagnostics.len() + 1);
+    for diagnostic in diagnostics.drain(..) {
+        if !deduplicated.contains(&diagnostic) {
+            deduplicated.push(diagnostic);
+        }
+    }
+    if !deduplicated
+        .iter()
+        .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+    {
+        deduplicated.push(
+            Diagnostic::new(
+                DiagnosticSource::Query,
+                codes::LIMIT_EXCEEDED,
+                format!("query \"{query}\" evaluation exceeds the step limit"),
+            )
+            .with_statement_id(query),
+        );
+    }
+    deduplicated
 }
 
 fn dependency_snapshot(dependencies: &[String], values: &Object) -> Object {

@@ -18,7 +18,9 @@ use super::forms::{Analysis, FormEntry, ValidationIssue};
 use super::mutations::{MutationResolution, MutationRuntime};
 use super::persisted::PersistedMessageState;
 use super::profile::FieldComponentProfile;
-use super::queries::{QueryRuntime, QueryStatus, Resolution};
+use super::queries::{
+    QueryFetchOutcome, QueryRuntime, QueryStatus, Resolution, query_limit_diagnostics,
+};
 use super::snapshot::{RuntimeOutcome, RuntimeSnapshot};
 
 /// A per-message runtime session.
@@ -116,10 +118,14 @@ impl Session {
             suspended: None,
             next_request_id: 1,
         };
+        let persisted = session.persisted.clone();
+        let next_request_id = session.next_request_id;
         let outcome = session.commit_ready(
             program,
             QueryRuntime::new(),
             MutationRuntime::new(),
+            persisted,
+            next_request_id,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -186,12 +192,15 @@ impl Session {
         let source = stream.source().to_owned();
         self.source = source;
         let program = stream.finish();
-        self.persisted = PersistedMessageState::default();
+        let persisted = PersistedMessageState::default();
+        let next_request_id = self.next_request_id;
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             QueryRuntime::new(),
             MutationRuntime::new(),
+            persisted,
+            next_request_id,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -227,11 +236,15 @@ impl Session {
             program = parse_program(&self.library, &self.config, source, &seed);
         }
         self.source = source.to_owned();
+        let persisted = self.persisted.clone();
+        let next_request_id = self.next_request_id;
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
             mutations,
+            persisted,
+            next_request_id,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -281,11 +294,15 @@ impl Session {
                 program = parse_program(&self.library, &self.config, &self.source, &seed);
             }
         }
+        let persisted = self.persisted.clone();
+        let next_request_id = self.next_request_id;
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
             mutations,
+            persisted,
+            next_request_id,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -341,6 +358,7 @@ impl Session {
                     );
                     if outcome.revision == previous_revision {
                         let persisted = self.persisted.clone();
+                        let next_request_id = self.next_request_id;
                         let queries = self.queries.clone();
                         let seed = self.eval_seed(&persisted, &queries, &resolved_mutations);
                         let program =
@@ -350,6 +368,8 @@ impl Session {
                             program,
                             queries,
                             resolved_mutations,
+                            persisted,
+                            next_request_id,
                             Vec::new(),
                             Vec::new(),
                             outcome.diagnostics,
@@ -360,6 +380,7 @@ impl Session {
                 }
                 MutationResolution::Failure => {
                     let persisted = self.persisted.clone();
+                    let next_request_id = self.next_request_id;
                     let queries = self.queries.clone();
                     let seed = self.eval_seed(&persisted, &queries, &mutations);
                     let program = parse_program(&self.library, &self.config, &self.source, &seed);
@@ -368,6 +389,8 @@ impl Session {
                         program,
                         queries,
                         mutations,
+                        persisted,
+                        next_request_id,
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -400,13 +423,17 @@ impl Session {
             )),
             Resolution::Resolved => {
                 let mutations = self.mutations.clone();
-                let seed = self.eval_seed(&self.persisted, &queries, &mutations);
+                let persisted = self.persisted.clone();
+                let next_request_id = self.next_request_id;
+                let seed = self.eval_seed(&persisted, &queries, &mutations);
                 let program = parse_program(&self.library, &self.config, &self.source, &seed);
                 let next_revision = self.revision.saturating_add(1);
                 self.commit_ready(
                     program,
                     queries,
                     mutations,
+                    persisted,
+                    next_request_id,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -429,26 +456,31 @@ impl Session {
         let mutation_results = mutations.latest_results();
         let mut persisted = self.persisted.clone();
         let mut next_request_id = self.next_request_id;
-        let effects = queries
-            .force_fetch(
-                query_name,
-                &self.runtime_program,
-                &self.library,
-                &self.config,
-                &mut persisted,
-                &mut next_request_id,
-                &mutation_results,
-            )
-            .unwrap_or_default();
+        let effects = match queries.force_fetch(
+            query_name,
+            &self.runtime_program,
+            &self.library,
+            &self.config,
+            &mut persisted,
+            &mut next_request_id,
+            &mutation_results,
+        ) {
+            Some(QueryFetchOutcome::Effects(effects)) => effects,
+            Some(QueryFetchOutcome::LimitExceeded(diagnostics)) => {
+                let next_revision = self.revision.saturating_add(1);
+                return self.commit_query_limit_abort(diagnostics, next_revision);
+            }
+            None => Vec::new(),
+        };
         let seed = self.eval_seed(&persisted, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
-        self.persisted = persisted;
-        self.next_request_id = next_request_id;
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
             mutations,
+            persisted,
+            next_request_id,
             effects,
             Vec::new(),
             Vec::new(),
@@ -510,20 +542,22 @@ impl Session {
             (name.to_owned(), binding)
         };
         let (name, binding) = resolved;
-        self.persisted
-            .set_field_value(&scope_path, &name, value.clone());
+        let mut persisted = self.persisted.clone();
+        persisted.set_field_value(&scope_path, &name, value.clone());
         if let Some(variable) = binding {
-            self.persisted.write_state(&variable, value);
+            persisted.write_state(&variable, value);
         }
         let queries = self.queries.clone();
         let mutations = self.mutations.clone();
-        let seed = self.eval_seed(&self.persisted, &queries, &mutations);
+        let seed = self.eval_seed(&persisted, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
             mutations,
+            persisted,
+            self.next_request_id,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -650,16 +684,17 @@ impl Session {
         if !issues.is_empty() {
             let diagnostic = validation_failed_diagnostic(&analysis.forms[form_index], &issues);
             if wrote_field {
-                self.persisted = working;
                 let queries = self.queries.clone();
                 let mutations = self.mutations.clone();
-                let seed = self.eval_seed(&self.persisted, &queries, &mutations);
+                let seed = self.eval_seed(&working, &queries, &mutations);
                 let program = parse_program(&self.library, &self.config, &self.source, &seed);
                 let next_revision = self.revision.saturating_add(1);
                 let mut outcome = self.commit_ready(
                     program,
                     queries,
                     mutations,
+                    working,
+                    self.next_request_id,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -672,30 +707,25 @@ impl Session {
             }
             return self.noop(diagnostic);
         }
-        self.persisted = working;
         let plan = analysis.forms[form_index]
             .action_prop
             .as_deref()
             .and_then(|prop| self.runtime_program.action_plan(form_path.as_str(), prop))
             .cloned();
         if let Some(plan) = plan {
-            return self.execute_plan(
-                &plan,
-                &form_path,
-                &analysis,
-                Some(form_index),
-                self.persisted.clone(),
-            );
+            return self.execute_plan(&plan, &form_path, &analysis, Some(form_index), working);
         }
         let queries = self.queries.clone();
         let mutations = self.mutations.clone();
-        let seed = self.eval_seed(&self.persisted, &queries, &mutations);
+        let seed = self.eval_seed(&working, &queries, &mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             queries,
             mutations,
+            working,
+            self.next_request_id,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -792,7 +822,7 @@ impl Session {
                 ActionStep::Run { target } => {
                     if working_queries.contains(target) {
                         let mutation_results = working_mutations.latest_results();
-                        if let Some(fetch_effects) = working_queries.force_fetch(
+                        match working_queries.force_fetch(
                             target,
                             &program,
                             &self.library,
@@ -801,7 +831,14 @@ impl Session {
                             &mut next_request_id,
                             &mutation_results,
                         ) {
-                            effects.extend(fetch_effects);
+                            Some(QueryFetchOutcome::Effects(fetch_effects)) => {
+                                effects.extend(fetch_effects);
+                            }
+                            Some(QueryFetchOutcome::LimitExceeded(fetch_diagnostics)) => {
+                                diagnostics.extend(fetch_diagnostics);
+                                return self.action_limit_abort(diagnostics, location);
+                            }
+                            None => {}
                         }
                         continue;
                     }
@@ -826,38 +863,34 @@ impl Session {
                         diagnostics.extend(start.diagnostics);
                         if let Some(request_id) = start.request_id {
                             effects.extend(start.effects);
-                            self.persisted = working;
-                            self.next_request_id = next_request_id;
-                            let seed = self.eval_seed(
-                                &self.persisted,
-                                &working_queries,
-                                &working_mutations,
-                            );
+                            let seed =
+                                self.eval_seed(&working, &working_queries, &working_mutations);
                             let program_snapshot =
                                 parse_program(&self.library, &self.config, &self.source, &seed);
                             let next_revision = self.revision.saturating_add(1);
-                            let outcome = self.commit_ready(
+                            let (outcome, limit_aborted) = self.commit_ready_checked(
                                 program_snapshot,
                                 working_queries,
                                 working_mutations,
+                                working,
+                                next_request_id,
                                 effects,
                                 events,
                                 diagnostics,
                                 next_revision,
                             );
-                            self.suspended = Some(SuspendedPlan {
-                                remaining: steps[index + 1..].to_vec(),
-                                request_id,
-                                location: location.clone(),
-                                form_index,
-                                analysis: analysis.clone(),
-                            });
+                            if !limit_aborted {
+                                self.suspended = Some(SuspendedPlan {
+                                    remaining: steps[index + 1..].to_vec(),
+                                    request_id,
+                                    location: location.clone(),
+                                    form_index,
+                                    analysis: analysis.clone(),
+                                });
+                            }
                             return outcome;
                         }
-                        self.persisted = working;
-                        self.next_request_id = next_request_id;
-                        let seed =
-                            self.eval_seed(&self.persisted, &working_queries, &working_mutations);
+                        let seed = self.eval_seed(&working, &working_queries, &working_mutations);
                         let program_snapshot =
                             parse_program(&self.library, &self.config, &self.source, &seed);
                         let next_revision = self.revision.saturating_add(1);
@@ -865,6 +898,8 @@ impl Session {
                             program_snapshot,
                             working_queries,
                             working_mutations,
+                            working,
+                            next_request_id,
                             effects,
                             events,
                             diagnostics,
@@ -904,15 +939,15 @@ impl Session {
                 }
             }
         }
-        self.persisted = working;
-        self.next_request_id = next_request_id;
-        let seed = self.eval_seed(&self.persisted, &working_queries, &working_mutations);
+        let seed = self.eval_seed(&working, &working_queries, &working_mutations);
         let program = parse_program(&self.library, &self.config, &self.source, &seed);
         let next_revision = self.revision.saturating_add(1);
         self.commit_ready(
             program,
             working_queries,
             working_mutations,
+            working,
+            next_request_id,
             effects,
             events,
             diagnostics,
@@ -992,12 +1027,12 @@ impl Session {
         self.revision = self.revision.saturating_add(1);
         self.mode = RuntimeMode::Streaming;
         let snapshot = commit_snapshot(
-            &self.library,
             &self.config,
             &program,
             &self.persisted,
             &self.queries,
             &self.mutations,
+            Vec::new(),
             RuntimeMode::Streaming,
             self.revision,
         );
@@ -1016,42 +1051,88 @@ impl Session {
     fn commit_ready(
         &mut self,
         program: ProgramSnapshot,
-        mut queries: QueryRuntime,
-        mut mutations: MutationRuntime,
-        mut effects: Vec<HostEffect>,
+        queries: QueryRuntime,
+        mutations: MutationRuntime,
+        persisted: PersistedMessageState,
+        next_request_id: u64,
+        effects: Vec<HostEffect>,
         events: Vec<HostEvent>,
         extra_diagnostics: Vec<Diagnostic>,
         revision: u64,
     ) -> RuntimeOutcome {
+        self.commit_ready_checked(
+            program,
+            queries,
+            mutations,
+            persisted,
+            next_request_id,
+            effects,
+            events,
+            extra_diagnostics,
+            revision,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_ready_checked(
+        &mut self,
+        program: ProgramSnapshot,
+        mut queries: QueryRuntime,
+        mut mutations: MutationRuntime,
+        mut persisted: PersistedMessageState,
+        mut next_request_id: u64,
+        mut effects: Vec<HostEffect>,
+        events: Vec<HostEvent>,
+        extra_diagnostics: Vec<Diagnostic>,
+        revision: u64,
+    ) -> (RuntimeOutcome, bool) {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
         let runtime_program = program.runtime_program().clone();
-        self.persisted
-            .update_from_evaluated(program.state_defaults());
+        persisted.update_from_evaluated(program.state_defaults());
         mutations.synchronize(runtime_program.mutations());
         let mutation_results = mutations.latest_results();
         let definitions: Vec<QueryStatement> = runtime_program.queries().to_vec();
-        let query_effects = queries.synchronize(
+        let query_sync = queries.synchronize(
             &definitions,
             &runtime_program,
             &self.library,
             &self.config,
-            &mut self.persisted,
-            &mut self.next_request_id,
+            &mut persisted,
+            &mut next_request_id,
             &mutation_results,
         );
-        effects.extend(query_effects);
+        if let Some(diagnostics) = query_sync.limit_abort {
+            return (self.commit_query_limit_abort(diagnostics, revision), true);
+        }
+        effects.extend(query_sync.effects);
+        let query_statuses = match evaluate_query_statuses(
+            &self.library,
+            &self.config,
+            &runtime_program,
+            &persisted,
+            &queries,
+            &mutations,
+        ) {
+            Ok(statuses) => statuses,
+            Err(diagnostics) => {
+                return (self.commit_query_limit_abort(diagnostics, revision), true);
+            }
+        };
+        self.persisted = persisted;
+        self.next_request_id = next_request_id;
         self.runtime_program = runtime_program;
         self.queries = queries;
         self.mutations = mutations;
         self.revision = revision;
         self.mode = RuntimeMode::Ready;
         let snapshot = commit_snapshot(
-            &self.library,
             &self.config,
             &program,
             &self.persisted,
             &self.queries,
             &self.mutations,
+            query_statuses,
             RuntimeMode::Ready,
             self.revision,
         );
@@ -1062,10 +1143,49 @@ impl Session {
             }
         }
         self.snapshot = snapshot;
+        (
+            RuntimeOutcome {
+                effects,
+                events,
+                diagnostics,
+                mode: RuntimeMode::Ready,
+                revision: self.revision,
+            },
+            false,
+        )
+    }
+
+    fn commit_query_limit_abort(
+        &mut self,
+        diagnostics: Vec<Diagnostic>,
+        revision: u64,
+    ) -> RuntimeOutcome {
+        let previous_diagnostics = self.snapshot.diagnostics().to_vec();
+        self.runtime_program = Arc::new(RuntimeProgram::default());
+        self.queries = QueryRuntime::new();
+        self.mutations = MutationRuntime::new();
+        self.revision = revision;
+        self.mode = RuntimeMode::Ready;
+        let state = self.persisted.state().clone();
+        let snapshot = RuntimeSnapshot::new(
+            EvaluatedTree::default(),
+            state.clone(),
+            state,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            order_diagnostics(diagnostics),
+            RuntimeMode::Ready,
+            revision,
+        );
+        let outcome_diagnostics = diagnostic_delta(&previous_diagnostics, snapshot.diagnostics());
+        self.snapshot = snapshot;
         RuntimeOutcome {
-            effects,
-            events,
-            diagnostics,
+            effects: Vec::new(),
+            events: Vec::new(),
+            diagnostics: outcome_diagnostics,
             mode: RuntimeMode::Ready,
             revision: self.revision,
         }
@@ -1089,35 +1209,33 @@ fn empty_snapshot(mode: RuntimeMode, revision: u64) -> RuntimeSnapshot {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit_snapshot(
+fn evaluate_query_statuses(
     library: &ValidatedLibrary,
     config: &RuntimeConfig,
-    program: &ProgramSnapshot,
+    runtime_program: &RuntimeProgram,
     persisted: &PersistedMessageState,
     queries: &QueryRuntime,
     mutations: &MutationRuntime,
-    mode: RuntimeMode,
-    revision: u64,
-) -> RuntimeSnapshot {
-    let analysis = Analysis::new(program.evaluated_tree(), &config.profile);
-    let field_values = analysis.field_values(persisted);
-    let forms = analysis.form_specs();
-    let field_issues = analysis.field_issues(persisted, &config.limits);
-    let runtime_program = program.runtime_program();
+) -> Result<Vec<QueryStatus>, Vec<Diagnostic>> {
     let mut base_seed = persisted.eval_state();
     base_seed.query_results = queries.latest_results();
     base_seed.mutation_results = mutations.latest_results();
     let mut query_statuses = Vec::with_capacity(queries.states().len());
     for state in queries.states() {
-        let defaults = runtime_program
-            .evaluate_query_defaults(
-                state.definition(),
-                &base_seed,
-                library,
-                &config.custom_functions,
-                &config.limits,
-            )
-            .value;
+        let evaluation = runtime_program.evaluate_query_defaults(
+            state.definition(),
+            &base_seed,
+            library,
+            &config.custom_functions,
+            &config.limits,
+        );
+        if evaluation.limit_exceeded {
+            return Err(query_limit_diagnostics(
+                state.definition().name(),
+                evaluation.diagnostics,
+            ));
+        }
+        let defaults = evaluation.value;
         let data = state.latest().cloned().unwrap_or_else(|| defaults.clone());
         query_statuses.push(QueryStatus::new(
             state.definition().name().to_owned(),
@@ -1131,6 +1249,24 @@ fn commit_snapshot(
             state.generation(),
         ));
     }
+    Ok(query_statuses)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_snapshot(
+    config: &RuntimeConfig,
+    program: &ProgramSnapshot,
+    persisted: &PersistedMessageState,
+    queries: &QueryRuntime,
+    mutations: &MutationRuntime,
+    query_statuses: Vec<QueryStatus>,
+    mode: RuntimeMode,
+    revision: u64,
+) -> RuntimeSnapshot {
+    let analysis = Analysis::new(program.evaluated_tree(), &config.profile);
+    let field_values = analysis.field_values(persisted);
+    let forms = analysis.form_specs();
+    let field_issues = analysis.field_issues(persisted, &config.limits);
     let mutation_statuses: Vec<_> = mutations
         .states()
         .iter()
