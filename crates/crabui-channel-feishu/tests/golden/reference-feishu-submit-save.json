@@ -1,0 +1,336 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "Sprint status"
+    },
+    "template": "blue"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "Open issues: **9**"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "bisect",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "markdown",
+                "content": "**Open**\n9"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "markdown",
+                "content": "**Done**\n5"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "markdown",
+                "content": "**Status**\nOn track"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "table",
+        "page_size": 3,
+        "row_height": "auto",
+        "header_style": {
+          "text_align": "left",
+          "text_size": "normal",
+          "background_style": "none",
+          "text_color": "grey",
+          "bold": true,
+          "lines": 1
+        },
+        "columns": [
+          {
+            "name": "c0",
+            "display_name": "Task",
+            "data_type": "text",
+            "horizontal_align": "left",
+            "vertical_align": "top",
+            "width": "auto"
+          },
+          {
+            "name": "c1",
+            "display_name": "Owner",
+            "data_type": "text",
+            "horizontal_align": "left",
+            "vertical_align": "top",
+            "width": "auto"
+          },
+          {
+            "name": "c2",
+            "display_name": "State",
+            "data_type": "text",
+            "horizontal_align": "left",
+            "vertical_align": "top",
+            "width": "auto"
+          }
+        ],
+        "rows": [
+          {
+            "c0": "Login fix",
+            "c1": "Ada",
+            "c2": "Done"
+          },
+          {
+            "c0": "Card API",
+            "c1": "Linus",
+            "c2": "In progress"
+          },
+          {
+            "c0": "Docs",
+            "c1": "Grace",
+            "c2": "Todo"
+          }
+        ]
+      },
+      {
+        "tag": "chart",
+        "element_id": "root_children_5",
+        "aspect_ratio": "16:9",
+        "chart_spec": {
+          "type": "bar",
+          "data": [
+            {
+              "id": "data",
+              "values": [
+                {
+                  "category": "Todo",
+                  "value": 5
+                },
+                {
+                  "category": "Doing",
+                  "value": 3
+                },
+                {
+                  "category": "Done",
+                  "value": 8
+                }
+              ]
+            }
+          ],
+          "xField": "category",
+          "yField": "value",
+          "title": {
+            "text": "Issues by state"
+          }
+        }
+      },
+      {
+        "tag": "markdown",
+        "content": "> Ship early, ship often"
+      },
+      {
+        "tag": "markdown",
+        "content": "```bash\nnpm start\n```"
+      },
+      {
+        "tag": "markdown",
+        "content": "1. first\n2. second"
+      },
+      {
+        "tag": "markdown",
+        "content": "[team](https://example.com/x.png)"
+      },
+      {
+        "tag": "markdown",
+        "content": "Some **bold** and [a link](https://example.com)"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "Updated just now",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      },
+      {
+        "tag": "select_static",
+        "name": "priority",
+        "placeholder": {
+          "tag": "plain_text",
+          "content": "priority"
+        },
+        "initial_option": "High",
+        "options": [
+          {
+            "text": {
+              "tag": "plain_text",
+              "content": "High"
+            },
+            "value": "high"
+          },
+          {
+            "text": {
+              "tag": "plain_text",
+              "content": "Low"
+            },
+            "value": "low"
+          },
+          {
+            "text": {
+              "tag": "plain_text",
+              "content": "All"
+            },
+            "value": "all"
+          }
+        ],
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "actionId": "root.children[12]"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Docs"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "open_url",
+                    "default_url": "https://example.com/docs"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "form",
+        "name": "f_root.children[14]",
+        "elements": [
+          {
+            "tag": "input",
+            "name": "title",
+            "label": {
+              "tag": "plain_text",
+              "content": "Title"
+            },
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Title"
+            },
+            "default_value": "Login bug"
+          },
+          {
+            "tag": "input",
+            "name": "desc",
+            "label": {
+              "tag": "plain_text",
+              "content": "Description"
+            },
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Description"
+            },
+            "default_value": "Details",
+            "input_type": "multiline_text"
+          },
+          {
+            "tag": "input",
+            "name": "points",
+            "label": {
+              "tag": "plain_text",
+              "content": "Points"
+            },
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "Points"
+            },
+            "default_value": "5"
+          },
+          {
+            "tag": "select_static",
+            "name": "team",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "team"
+            },
+            "initial_option": "Web",
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Core"
+                },
+                "value": "core"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Web"
+                },
+                "value": "web"
+              }
+            ]
+          },
+          {
+            "tag": "button",
+            "name": "root.children[14]",
+            "text": {
+              "tag": "plain_text",
+              "content": "Create"
+            },
+            "type": "primary",
+            "form_action_type": "submit",
+            "value": {
+              "actionId": "root.children[14]"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "markdown",
+        "content": "Priority: high · Open: 9 · Saved: yes"
+      }
+    ]
+  }
+}
