@@ -22,15 +22,25 @@ use super::{CustomFunctions, ProgramSnapshot, StatementKind, boundary, eval};
 pub struct MergeResult {
     merged_source: String,
     program: ProgramSnapshot,
+    fatal: bool,
 }
 
 impl MergeResult {
     /// The merged program source text.
     ///
-    /// Empty when the merge fails due to a fatal input limit or contained
-    /// parser failure; [`MergeResult::diagnostics`] then carries the failure.
+    /// Empty when [`MergeResult::is_fatal`] is true; [`MergeResult::diagnostics`]
+    /// then carries the failure. It is also legitimately empty when an edit
+    /// deletes every statement.
     pub fn merged_source(&self) -> &str {
         &self.merged_source
+    }
+
+    /// Whether the merge failed due to a fatal input limit or contained parser
+    /// failure, leaving [`MergeResult::merged_source`] empty and no program
+    /// statements. Callers keep their previously stored source on a fatal
+    /// result.
+    pub fn is_fatal(&self) -> bool {
+        self.fatal
     }
 
     /// Diagnostics from re-parsing and analyzing the merged source.
@@ -118,6 +128,7 @@ pub(crate) fn merge_statements_with_options(
         Ok(result) => result,
         Err(_) => MergeResult {
             merged_source: String::new(),
+            fatal: true,
             program: ProgramSnapshot {
                 statements: Vec::new(),
                 diagnostics: vec![Diagnostic::new(
@@ -281,6 +292,7 @@ fn merge_inner(
     MergeResult {
         merged_source,
         program,
+        fatal: false,
     }
 }
 
@@ -351,6 +363,7 @@ fn fatal_limit_result(message: String, incomplete: bool) -> MergeResult {
     MergeResult {
         merged_source: String::new(),
         program: super::fatal_limit_snapshot(message, incomplete),
+        fatal: true,
     }
 }
 

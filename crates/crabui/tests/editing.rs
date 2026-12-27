@@ -375,6 +375,7 @@ fn root_text(program: &crabui::ProgramSnapshot) -> String {
 }
 
 fn assert_fatal_limit(result: &MergeResult, expected_message: &str) {
+    assert!(result.is_fatal());
     assert_eq!(result.merged_source(), "");
     assert!(result.statements().is_empty());
     assert!(result.program().statements().is_empty());
@@ -388,6 +389,25 @@ fn assert_fatal_limit(result: &MergeResult, expected_message: &str) {
     assert_eq!(diagnostic.code(), codes::LIMIT_EXCEEDED);
     assert_eq!(diagnostic.severity(), None);
     assert_eq!(diagnostic.message(), expected_message);
+}
+
+#[test]
+fn merge_deleting_all_statements_is_not_fatal_and_yields_empty_source() {
+    let library = load_validated_library();
+    let current = "$v = \"kept\"\nroot = Stack([Text(\"a\")])\n";
+
+    let result = merge_statements(current, "$v = null\nroot = null\n", &library);
+    assert_eq!(result.merged_source(), "");
+    assert!(!result.is_fatal());
+    assert!(
+        result
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::LIMIT_EXCEEDED
+                && diagnostic.code() != codes::PARSE_EXCEPTION)
+    );
+    assert!(result.program().statements().is_empty());
+    assert!(result.program().evaluated_tree().root().is_none());
 }
 
 #[test]
