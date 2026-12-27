@@ -60,7 +60,9 @@ pub(crate) fn format_number(value: f64) -> String {
 pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
 pub(crate) use editing::merge_statements_with_options;
 pub use editing::{MergeResult, merge_statements};
-pub(crate) use eval::{ActionPlan, ActionStep, EvalState, QueryStatement, RuntimeProgram};
+pub(crate) use eval::{
+    ActionPlan, ActionStep, EvalState, MutationStatement, QueryStatement, RuntimeProgram,
+};
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,

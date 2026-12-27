@@ -222,7 +222,6 @@ pub(crate) struct QueryRuntime {
     states: Vec<QueryRuntimeState>,
     pending: BTreeMap<RequestId, PendingRequest>,
     stale: BTreeSet<RequestId>,
-    next_request_id: u64,
 }
 
 impl QueryRuntime {
@@ -231,7 +230,6 @@ impl QueryRuntime {
             states: Vec::new(),
             pending: BTreeMap::new(),
             stale: BTreeSet::new(),
-            next_request_id: 1,
         }
     }
 
@@ -258,6 +256,7 @@ impl QueryRuntime {
     /// Reconciles query states with the effective program definitions and
     /// returns any tool-call/refresh effects for initial, changed, new, or
     /// literal-dependency-triggered fetches.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn synchronize(
         &mut self,
         definitions: &[QueryStatement],
@@ -265,6 +264,8 @@ impl QueryRuntime {
         library: &ValidatedLibrary,
         config: &RuntimeConfig,
         persisted: &mut PersistedMessageState,
+        next_request_id: &mut u64,
+        mutation_results: &BTreeMap<String, Value>,
     ) -> Vec<HostEffect> {
         let mut old_by_name: HashMap<String, QueryRuntimeState> = self
             .states
@@ -310,6 +311,8 @@ impl QueryRuntime {
                     library,
                     config,
                     persisted,
+                    next_request_id,
+                    mutation_results,
                 ));
             }
         }
@@ -318,6 +321,7 @@ impl QueryRuntime {
 
     /// Forces one named query to fetch, returning `None` when the name is not
     /// a current query statement.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn force_fetch(
         &mut self,
         name: &str,
@@ -325,13 +329,24 @@ impl QueryRuntime {
         library: &ValidatedLibrary,
         config: &RuntimeConfig,
         persisted: &mut PersistedMessageState,
+        next_request_id: &mut u64,
+        mutation_results: &BTreeMap<String, Value>,
     ) -> Option<Vec<HostEffect>> {
         let index = self
             .states
             .iter()
             .position(|state| state.definition.name() == name)?;
         let definition = self.states[index].definition.clone();
-        Some(self.issue_attempt(index, &definition, program, library, config, persisted))
+        Some(self.issue_attempt(
+            index,
+            &definition,
+            program,
+            library,
+            config,
+            persisted,
+            next_request_id,
+            mutation_results,
+        ))
     }
 
     /// Resolves a live query request, silently classifying superseded or
@@ -372,6 +387,7 @@ impl QueryRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn issue_attempt(
         &mut self,
         index: usize,
@@ -380,9 +396,12 @@ impl QueryRuntime {
         library: &ValidatedLibrary,
         config: &RuntimeConfig,
         persisted: &mut PersistedMessageState,
+        next_request_id: &mut u64,
+        mutation_results: &BTreeMap<String, Value>,
     ) -> Vec<HostEffect> {
         let mut seed = persisted.eval_state();
         seed.query_results = self.latest_results();
+        seed.mutation_results = mutation_results.clone();
         let tool_eval = program.evaluate_query_tool(
             definition,
             &seed,
@@ -470,11 +489,7 @@ impl QueryRuntime {
 
         let tool = tool_name.expect("validated above");
         let arguments = arguments.expect("validated above");
-        let request_id = RequestId::new(self.next_request_id);
-        self.next_request_id = self.next_request_id.saturating_add(1);
-        if self.next_request_id == 0 {
-            self.next_request_id = 1;
-        }
+        let request_id = allocate_request_id(next_request_id);
         self.states[index].pending_request = Some(request_id);
         self.pending.insert(
             request_id,
@@ -527,6 +542,15 @@ fn tool_not_found_diagnostic(
     .with_statement_id(query)
     .with_tool_name(tool)
     .with_hint(format!("Available tools: {names}"))
+}
+
+pub(crate) fn allocate_request_id(next: &mut u64) -> RequestId {
+    let value = *next;
+    *next = next.saturating_add(1);
+    if *next == 0 {
+        *next = 1;
+    }
+    RequestId::new(value)
 }
 
 fn tool_error_diagnostic(query: &str, tool: &str, error: &ToolError) -> Diagnostic {
