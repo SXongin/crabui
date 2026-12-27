@@ -131,7 +131,14 @@ impl Session {
         };
         let snapshot = stream.push(chunk);
         let program = snapshot.program().clone();
-        self.source.push_str(chunk);
+        let accepted = stream.source();
+        let start = if accepted.starts_with(&self.source) {
+            self.source.len()
+        } else {
+            self.source.clear();
+            0
+        };
+        self.source.push_str(&accepted[start..]);
         self.commit(program, RuntimeMode::Streaming)
     }
 
