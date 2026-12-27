@@ -29,6 +29,7 @@ Design boundaries:
 
 - [docs/design.md](docs/design.md) — architecture, crate boundaries, decisions, roadmap
 - [docs/feishu.md](docs/feishu.md) — Feishu Card JSON 2.0 mapping, callbacks, limits, streaming
+- [docs/host-integration.md](docs/host-integration.md) — host responsibilities, runnable host-flow example, and cola adoption checklist
 - [AGENTS.md](AGENTS.md) — repo rules and conventions for coding agents
 
 CrabUI is **unofficial** and not affiliated with Thesys Inc. or the OpenUI
