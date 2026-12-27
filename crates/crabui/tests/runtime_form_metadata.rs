@@ -213,3 +213,35 @@ fn form_metadata_props_are_validated_against_the_library() {
     assert_eq!(error.code(), "unknown-prop");
     assert_eq!(error.prop(), Some("missing"));
 }
+
+#[test]
+fn reference_profile_descriptors_keep_optional_metadata_absent() {
+    let profile = RuntimeProfile::reference();
+    let form_profile = profile
+        .form_component("Form")
+        .expect("reference form profile");
+    assert_eq!(form_profile.title_prop(), None);
+    assert_eq!(form_profile.submit_prop(), None);
+    let field_profile = profile
+        .field_component("Input")
+        .expect("reference field profile");
+    assert!(!field_profile.name_from_binding());
+
+    let library = load_validated_library();
+    let mut config = RuntimeConfig::default();
+    config.profile = profile;
+    let runtime = Runtime::new(library, config).expect("reference profile remains valid");
+    let source =
+        "$email = \"\"\nroot = Form(\"contact\", [Input(\"emailField\", \"Email\", $email)])\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let form = &session.snapshot().forms()[0];
+    assert_eq!(form.name(), "contact");
+    assert_eq!(form.title(), None);
+    assert_eq!(form.submit(), None);
+    let field = &form.fields()[0];
+    assert_eq!(field.name(), "emailField");
+    assert_eq!(field.target_variable(), Some("$email"));
+    assert_eq!(field.label(), None);
+    assert_eq!(field.options(), None);
+}
