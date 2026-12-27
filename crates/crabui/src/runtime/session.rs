@@ -4,7 +4,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::effects::Command;
 use crate::library::ValidatedLibrary;
 use crate::parser::{
-    EvaluatedTree, ProgramSnapshot, StreamParser, merge_statements_with_options,
+    EvaluatedTree, MergeResult, ProgramSnapshot, StreamParser, merge_statements_with_options,
     parse_with_functions_and_limits,
 };
 use crate::value::Object;
@@ -194,7 +194,9 @@ impl Session {
             &self.config.limits,
             &self.config.custom_functions,
         );
-        self.source = merged.merged_source().to_owned();
+        if !is_fatal_merge(&merged) {
+            self.source = merged.merged_source().to_owned();
+        }
         let program = merged.program().clone();
         self.commit(program, RuntimeMode::Ready)
     }
@@ -295,6 +297,10 @@ fn parse_program(
     source: &str,
 ) -> ProgramSnapshot {
     parse_with_functions_and_limits(source, library, &config.custom_functions, &config.limits)
+}
+
+fn is_fatal_merge(result: &MergeResult) -> bool {
+    result.merged_source().is_empty() && !result.diagnostics().is_empty()
 }
 
 fn order_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
