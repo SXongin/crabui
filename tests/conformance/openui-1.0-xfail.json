@@ -1,24 +1,4 @@
 {
-  "editing/001-replace-and-add": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "editing/002-delete-and-gc": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "editing/003-state-delete": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "editing/005-fenced-patch": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
-  "editing/006-no-root-statement-no-gc": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  },
   "grammar/010-roundtrip-tree": {
     "milestone": "P1",
     "reason": "Program conformance runner is unimplemented in Spec 1"

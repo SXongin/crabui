@@ -43,6 +43,11 @@ fn crate_root_reexports_parser_and_evaluated_tree_vocabulary() {
     let _: fn(&str, &crabui::ValidatedLibrary) -> crabui::ProgramSnapshot = crabui::parse;
     let _: fn(&str, &crabui::ValidatedLibrary, &crabui::Limits) -> crabui::ProgramSnapshot =
         crabui::parse_with;
+    let _: fn(&str, &str, &crabui::ValidatedLibrary) -> crabui::MergeResult =
+        crabui::merge_statements;
+    let _: fn(&str, &str, &crabui::ValidatedLibrary) -> crabui::parser::MergeResult =
+        crabui::parser::merge_statements;
+    let _: Option<crabui::MergeResult> = None;
 
     let kind: crabui::StatementKind = crabui::parser::StatementKind::Value;
     assert_eq!(kind, crabui::StatementKind::Value);
