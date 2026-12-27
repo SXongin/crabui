@@ -845,6 +845,70 @@ fn superseding_a_pending_fetch_before_first_success_discards_the_old_request() {
 }
 
 #[test]
+fn stale_query_results_are_consumed_once_and_repeated_supersession_stays_bounded() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "$status = \"open\"\nroot = Stack([statusField, Text(tickets.rows[0].title)])\nstatusField = Input(\"status\", \"Status\", $status)\ntickets = Query(\"listTickets\", {status: $status}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let mut current = tool_calls(&open)[0].request_id();
+    let mut revision = 0;
+
+    for index in 0..32 {
+        let value = format!("status-{index}");
+        let changed = session.dispatch(Command::FieldChange {
+            target: "root.children[0]".parse().expect("path"),
+            value: string(&value),
+        });
+        revision += 1;
+        assert_eq!(changed.revision, revision);
+        let calls = tool_calls(&changed);
+        assert_eq!(calls.len(), 1);
+        let next = calls[0].request_id();
+        assert_ne!(next, current);
+        assert_eq!(calls[0].arguments().get("status"), Some(&string(&value)));
+
+        let before_stale = session.snapshot().clone();
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: current,
+            outcome: ToolOutcome::Success(error_row(b"Stale")),
+        });
+        assert_eq!(stale.revision, revision);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &before_stale);
+
+        // The stale id is consumed by its first resolution; resolving it
+        // again is an unknown/already-resolved diagnostic no-op.
+        let repeated = session.dispatch(Command::ResolveTool {
+            request_id: current,
+            outcome: ToolOutcome::Success(error_row(b"Again")),
+        });
+        assert_eq!(repeated.revision, revision);
+        assert!(repeated.effects.is_empty());
+        assert!(repeated.events.is_empty());
+        assert_eq!(repeated.diagnostics.len(), 1);
+        assert_eq!(
+            repeated.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &before_stale);
+        current = next;
+    }
+
+    // The surviving live request still resolves and updates state.
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: current,
+        outcome: ToolOutcome::Success(error_row(b"Fresh")),
+    });
+    assert_eq!(live.revision, revision + 1);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert!(live.effects.is_empty());
+    assert!(live.events.is_empty());
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("Fresh")));
+}
+
+#[test]
 fn ready_open_query_evaluation_step_overflow_aborts_atomically_and_recovers() {
     let mut config = RuntimeConfig::default();
     config.profile = RuntimeProfile::reference();

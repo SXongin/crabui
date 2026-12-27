@@ -409,13 +409,16 @@ impl Session {
         }
         let mut queries = self.queries.clone();
         match queries.resolve(request_id, outcome) {
-            Resolution::Stale => RuntimeOutcome {
-                effects: Vec::new(),
-                events: Vec::new(),
-                diagnostics: Vec::new(),
-                mode: self.mode,
-                revision: self.revision,
-            },
+            Resolution::Stale => {
+                self.queries = queries;
+                RuntimeOutcome {
+                    effects: Vec::new(),
+                    events: Vec::new(),
+                    diagnostics: Vec::new(),
+                    mode: self.mode,
+                    revision: self.revision,
+                }
+            }
             Resolution::Unknown => self.noop(Diagnostic::new(
                 DiagnosticSource::Runtime,
                 codes::RUNTIME_ERROR,
