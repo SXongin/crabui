@@ -6,6 +6,7 @@ use crate::parser::{EvaluatedTree, InstancePath};
 use crate::value::{Object, Value};
 
 use super::RuntimeMode;
+use super::forms::{FormSpec, ValidationIssue};
 
 /// Read-only page-level field value with its profile component type.
 ///
@@ -60,26 +61,31 @@ impl FieldValue {
 /// Immutable result of one runtime evaluation revision.
 ///
 /// A snapshot exposes the evaluated tree, current public state values, source
-/// state defaults, page-level field values with their profile component
-/// types, the full ordered diagnostics list, the lifecycle mode, and the
-/// monotonic session revision.
+/// state defaults, field values with their profile component types, form
+/// descriptors, field validation issues, the full ordered diagnostics list,
+/// the lifecycle mode, and the monotonic session revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
     evaluated_tree: EvaluatedTree,
     state: Object,
     state_defaults: Object,
     field_values: Vec<FieldValue>,
+    forms: Vec<FormSpec>,
+    field_issues: Vec<ValidationIssue>,
     diagnostics: Vec<Diagnostic>,
     mode: RuntimeMode,
     revision: u64,
 }
 
 impl RuntimeSnapshot {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         evaluated_tree: EvaluatedTree,
         state: Object,
         state_defaults: Object,
         field_values: Vec<FieldValue>,
+        forms: Vec<FormSpec>,
+        field_issues: Vec<ValidationIssue>,
         diagnostics: Vec<Diagnostic>,
         mode: RuntimeMode,
         revision: u64,
@@ -89,6 +95,8 @@ impl RuntimeSnapshot {
             state,
             state_defaults,
             field_values,
+            forms,
+            field_issues,
             diagnostics,
             mode,
             revision,
@@ -117,9 +125,33 @@ impl RuntimeSnapshot {
         &self.state_defaults
     }
 
-    /// Page-level field values in deterministic evaluated-tree order.
+    /// Field values in deterministic evaluated-tree order.
     pub fn field_values(&self) -> &[FieldValue] {
         &self.field_values
+    }
+
+    /// Form descriptors in deterministic evaluated-tree order.
+    pub fn forms(&self) -> &[FormSpec] {
+        &self.forms
+    }
+
+    /// Looks up one form descriptor by form instance path.
+    pub fn form(&self, path: &InstancePath) -> Option<&FormSpec> {
+        self.forms.iter().find(|form| form.instance_path() == path)
+    }
+
+    /// Structured field validation issues in deterministic evaluated-tree
+    /// order, carrying only the first failing canonical rule per field.
+    pub fn field_issues(&self) -> &[ValidationIssue] {
+        &self.field_issues
+    }
+
+    /// Structured field validation issues in deterministic evaluated-tree
+    /// order.
+    ///
+    /// Alias for [`RuntimeSnapshot::field_issues`].
+    pub fn validation_issues(&self) -> &[ValidationIssue] {
+        &self.field_issues
     }
 
     /// Full ordered diagnostics for the current revision.

@@ -63,14 +63,16 @@ impl PersistedMessageState {
         self.pristine.remove(name);
     }
 
-    /// Looks up a stored field value by instance path and field name.
+    /// Looks up a stored field value by nearest form scope key (empty for the
+    /// unnamed page scope) and field name.
     pub(crate) fn field_value(&self, path: &str, name: &str) -> Option<&Value> {
         self.form_fields
             .get(path)
             .and_then(|fields| fields.get(name))
     }
 
-    /// Stores a field value keyed by instance path and field name.
+    /// Stores a field value keyed by nearest form scope key (empty for the
+    /// unnamed page scope) and field name.
     pub(crate) fn set_field_value(&mut self, path: &str, name: &str, value: Value) {
         self.form_fields
             .entry(path.to_owned())
