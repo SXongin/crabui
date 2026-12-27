@@ -766,7 +766,7 @@ impl Session {
                 // but must not synchronize queries: dependency changes are
                 // deferred so no fetch effect is emitted until a later valid
                 // commit.
-                let mut outcome = self.commit_ready_without_query_sync(
+                let outcome = self.commit_ready_without_query_sync(
                     program,
                     queries,
                     mutations,
@@ -774,13 +774,10 @@ impl Session {
                     self.next_request_id,
                     Vec::new(),
                     Vec::new(),
-                    Vec::new(),
+                    vec![diagnostic],
                     next_revision,
                     &mut budget,
                 );
-                if !outcome.diagnostics.contains(&diagnostic) {
-                    outcome.diagnostics.push(diagnostic);
-                }
                 return outcome;
             }
             return self.noop(diagnostic);
@@ -1249,6 +1246,7 @@ impl Session {
             &self.persisted,
             &self.queries,
             &self.mutations,
+            &[],
             Vec::new(),
             RuntimeMode::Streaming,
             self.revision,
@@ -1397,6 +1395,7 @@ impl Session {
             &self.persisted,
             &self.queries,
             &self.mutations,
+            &extra_diagnostics,
             query_statuses,
             RuntimeMode::Ready,
             self.revision,
@@ -1531,6 +1530,7 @@ fn commit_snapshot(
     persisted: &PersistedMessageState,
     queries: &QueryRuntime,
     mutations: &MutationRuntime,
+    extra_diagnostics: &[Diagnostic],
     query_statuses: Vec<QueryStatus>,
     mode: RuntimeMode,
     revision: u64,
@@ -1550,6 +1550,11 @@ fn commit_snapshot(
     }
     for state in mutations.states() {
         diagnostics.extend(state.diagnostics().iter().cloned());
+    }
+    for diagnostic in extra_diagnostics {
+        if !diagnostics.contains(diagnostic) {
+            diagnostics.push(diagnostic.clone());
+        }
     }
     let diagnostics = order_diagnostics(diagnostics);
     let mut state_defaults = program.state_defaults().clone();
