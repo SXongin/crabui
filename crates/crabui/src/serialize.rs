@@ -52,7 +52,7 @@
 //! );
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::library::ValidatedLibrary;
 use crate::parser::{
@@ -87,17 +87,21 @@ pub fn serialize_tree(
         let mut serializer = Serializer {
             library,
             tree,
+            reserved_names: HashSet::from([root_name.clone()]),
             root_name,
-            named_statements: Vec::new(),
-            collected: HashSet::new(),
+            assignments: HashMap::new(),
+            statements: Vec::new(),
+            used_names: HashSet::new(),
+            assigned_origins: HashSet::new(),
         };
+        serializer.collect_reserved_in_children(root);
         serializer.collect_named_in_children(root);
         lines.push(format!(
             "{} = {}",
             serializer.root_name,
             serializer.serialize_component_call(root)
         ));
-        for (name, component) in &serializer.named_statements {
+        for (name, component) in &serializer.statements {
             lines.push(format!(
                 "{name} = {}",
                 serializer.serialize_component_call(component)
@@ -119,17 +123,57 @@ struct Serializer<'a> {
     library: &'a ValidatedLibrary,
     tree: &'a EvaluatedTree,
     root_name: String,
-    named_statements: Vec<(String, &'a ComponentInstance)>,
-    collected: HashSet<String>,
+    assignments: HashMap<String, String>,
+    statements: Vec<(String, &'a ComponentInstance)>,
+    reserved_names: HashSet<String>,
+    used_names: HashSet<String>,
+    assigned_origins: HashSet<String>,
 }
 
 impl<'a> Serializer<'a> {
-    fn named_statement_name<'b>(&'b self, component: &'b ComponentInstance) -> Option<&'b str> {
+    fn hoist_name<'b>(&'b self, component: &ComponentInstance) -> Option<&'b str> {
         let origin = self.tree.component_origin(component.path())?;
         if origin == self.root_name || !is_identifier(origin) {
             return None;
         }
         Some(origin)
+    }
+
+    fn collect_reserved_in_children(&mut self, component: &ComponentInstance) {
+        for prop in component.props() {
+            self.collect_reserved_in_node(prop.value());
+        }
+    }
+
+    fn collect_reserved_in_node(&mut self, node: &Node) {
+        match node {
+            Node::Component(component) => {
+                if let Some(origin) = self.tree.component_origin(component.path()) {
+                    if origin != self.root_name && is_identifier(origin) {
+                        self.reserved_names.insert(origin.to_owned());
+                    }
+                }
+                self.collect_reserved_in_children(component);
+            }
+            Node::Array(items) => {
+                for item in items {
+                    self.collect_reserved_in_node(item);
+                }
+            }
+            Node::Object(entries) => {
+                for (_, value) in entries {
+                    self.collect_reserved_in_node(value);
+                }
+            }
+            Node::Action(action) => {
+                for call in action.calls() {
+                    for argument in call.args() {
+                        self.collect_reserved_in_node(argument);
+                    }
+                }
+            }
+            Node::Value(_) | Node::Binding(_) => {}
+        }
     }
 
     fn collect_named_in_children(&mut self, component: &'a ComponentInstance) {
@@ -141,12 +185,22 @@ impl<'a> Serializer<'a> {
     fn collect_named_in_node(&mut self, node: &'a Node) {
         match node {
             Node::Component(component) => {
-                if let Some(name) = self.named_statement_name(component).map(str::to_owned) {
-                    if !self.collected.insert(name.clone()) {
+                if let Some(origin) = self.hoist_name(component).map(str::to_owned) {
+                    let path = component.path().as_str().to_owned();
+                    if let Some(existing) = self.identical_statement(&origin, component) {
+                        self.assignments.insert(path, existing);
+                        self.collect_named_in_children(component);
                         return;
                     }
+                    let name = if self.assigned_origins.insert(origin.clone()) {
+                        origin.clone()
+                    } else {
+                        self.fresh_name(&origin)
+                    };
+                    self.used_names.insert(name.clone());
+                    self.assignments.insert(path, name.clone());
                     self.collect_named_in_children(component);
-                    self.named_statements.push((name, component));
+                    self.statements.push((name, component));
                 } else {
                     self.collect_named_in_children(component);
                 }
@@ -169,6 +223,84 @@ impl<'a> Serializer<'a> {
                 }
             }
             Node::Value(_) | Node::Binding(_) => {}
+        }
+    }
+
+    fn identical_statement(&self, origin: &str, component: &ComponentInstance) -> Option<String> {
+        self.statements.iter().find_map(|(name, existing)| {
+            (self.tree.component_origin(existing.path()) == Some(origin)
+                && self.components_equivalent(existing, component))
+            .then(|| name.clone())
+        })
+    }
+
+    fn components_equivalent(&self, left: &ComponentInstance, right: &ComponentInstance) -> bool {
+        if self.tree.component_origin(left.path()) != self.tree.component_origin(right.path()) {
+            return false;
+        }
+        if left.component() != right.component() || left.props().len() != right.props().len() {
+            return false;
+        }
+        left.props()
+            .iter()
+            .zip(right.props())
+            .all(|(left_prop, right_prop)| {
+                left_prop.name() == right_prop.name()
+                    && self.nodes_equivalent(left_prop.value(), right_prop.value())
+            })
+    }
+
+    fn nodes_equivalent(&self, left: &Node, right: &Node) -> bool {
+        match (left, right) {
+            (Node::Value(left), Node::Value(right)) => left == right,
+            (Node::Component(left), Node::Component(right)) => {
+                self.components_equivalent(left, right)
+            }
+            (Node::Binding(left), Node::Binding(right)) => left == right,
+            (Node::Action(left), Node::Action(right)) => {
+                let left_calls = left.calls();
+                let right_calls = right.calls();
+                left_calls.len() == right_calls.len()
+                    && left_calls
+                        .iter()
+                        .zip(right_calls)
+                        .all(|(left_call, right_call)| {
+                            left_call.name() == right_call.name()
+                                && left_call.args().len() == right_call.args().len()
+                                && left_call.args().iter().zip(right_call.args()).all(
+                                    |(left_arg, right_arg)| {
+                                        self.nodes_equivalent(left_arg, right_arg)
+                                    },
+                                )
+                        })
+            }
+            (Node::Array(left), Node::Array(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(left_item, right_item)| self.nodes_equivalent(left_item, right_item))
+            }
+            (Node::Object(left), Node::Object(right)) => {
+                left.len() == right.len()
+                    && left.iter().zip(right).all(
+                        |((left_key, left_value), (right_key, right_value))| {
+                            left_key == right_key && self.nodes_equivalent(left_value, right_value)
+                        },
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn fresh_name(&self, origin: &str) -> String {
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{origin}_{suffix}");
+            if !self.reserved_names.contains(&candidate) && !self.used_names.contains(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
         }
     }
 
@@ -219,8 +351,8 @@ impl<'a> Serializer<'a> {
     fn serialize_node(&self, node: &Node) -> String {
         match node {
             Node::Value(value) => serialize_value(value),
-            Node::Component(component) => match self.named_statement_name(component) {
-                Some(name) => name.to_owned(),
+            Node::Component(component) => match self.assignments.get(component.path().as_str()) {
+                Some(name) => name.clone(),
                 None => self.serialize_component_call(component),
             },
             Node::Binding(binding) => binding.name().to_owned(),
