@@ -588,6 +588,168 @@ fn object(entries: Vec<(&str, Value)>) -> crabui::Object {
 }
 
 #[test]
+fn submit_form_synchronizes_sibling_bound_field_slots_across_source_replacement() {
+    let runtime = reference_runtime();
+    let source = r#"$query = ""
+root = Stack([searchForm, Text($query)])
+searchForm = Form("search", [primary, alias])
+primary = Input("primary", "Primary", $query)
+alias = Input("alias", "Alias", $query)
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let form_path = form(session.snapshot().forms(), "search")
+        .instance_path()
+        .clone();
+
+    let submitted = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![("primary", string("typed"))]),
+    });
+    assert_eq!(submitted.mode, RuntimeMode::Ready);
+    assert_eq!(submitted.revision, 1);
+    assert!(
+        submitted.diagnostics.is_empty(),
+        "{:?}",
+        submitted.diagnostics
+    );
+    assert!(submitted.effects.is_empty());
+    assert_eq!(
+        session.snapshot().state().get("$query"),
+        Some(&string("typed"))
+    );
+    let fields = session.snapshot().field_values();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name(), "primary");
+    assert_eq!(fields[1].name(), "alias");
+    assert_eq!(fields[0].value(), &string("typed"));
+    assert_eq!(
+        fields[1].value(),
+        &string("typed"),
+        "the sibling's persisted slot must mirror the shared state"
+    );
+
+    let replaced = session.replace_source(
+        r#"$query = "other"
+root = Stack([searchForm, Text($query)])
+searchForm = Form("search", [primary, alias])
+primary = Input("primary", "Primary", $query)
+alias = Input("alias", "Alias", "fallback")
+"#,
+    );
+    assert_eq!(replaced.revision, 2);
+    assert_eq!(
+        session.snapshot().state().get("$query"),
+        Some(&string("typed"))
+    );
+    let fields = session.snapshot().field_values();
+    assert_eq!(fields[0].name(), "primary");
+    assert_eq!(fields[1].name(), "alias");
+    assert_eq!(fields[0].value(), &string("typed"));
+    assert_eq!(
+        fields[1].value(),
+        &string("typed"),
+        "dropping the sibling's binding must preserve its displayed value"
+    );
+
+    let edited =
+        session.apply_edit("primary = Input(\"primary\", \"Primary\", \"primary fallback\")\n");
+    assert_eq!(edited.revision, 3);
+    let fields = session.snapshot().field_values();
+    assert_eq!(
+        fields[0].value(),
+        &string("typed"),
+        "dropping the patched field's binding must preserve its displayed value"
+    );
+    assert_eq!(fields[1].value(), &string("typed"));
+}
+
+#[test]
+fn submit_form_synchronizes_cross_form_and_each_bound_field_slots_across_source_replacement() {
+    let runtime = reference_runtime();
+    let source = r#"$query = ""
+$items = ["a", "b"]
+root = Stack([firstForm, secondForm, list])
+firstForm = Form("first", [firstField])
+secondForm = Form("second", [secondField])
+firstField = Input("first", "First", $query)
+secondField = Input("second", "Second", $query)
+list = Stack(@Each($items, "item", Form(item, [Input("note", "Note", $query)])))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let form_path = form(session.snapshot().forms(), "second")
+        .instance_path()
+        .clone();
+
+    let submitted = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![("second", string("shared"))]),
+    });
+    assert_eq!(submitted.mode, RuntimeMode::Ready);
+    assert_eq!(submitted.revision, 1);
+    assert!(
+        submitted.diagnostics.is_empty(),
+        "{:?}",
+        submitted.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$query"),
+        Some(&string("shared"))
+    );
+    let assert_all_bound_fields = |session: &crabui::Session| {
+        let fields = session.snapshot().field_values();
+        assert_eq!(fields.len(), 4, "{fields:?}");
+        let first = fields
+            .iter()
+            .find(|field| field.name() == "first")
+            .expect("first field");
+        let second = fields
+            .iter()
+            .find(|field| field.name() == "second")
+            .expect("second field");
+        assert_eq!(first.value(), &string("shared"));
+        assert_eq!(second.value(), &string("shared"));
+        let notes: Vec<_> = fields
+            .iter()
+            .filter(|field| field.name() == "note")
+            .collect();
+        assert_eq!(notes.len(), 2);
+        for note in notes {
+            assert_eq!(
+                note.value(),
+                &string("shared"),
+                "the @Each field slot must mirror the shared state"
+            );
+        }
+    };
+    assert_all_bound_fields(&session);
+
+    let replaced = session.replace_source(
+        r#"$query = "other"
+$items = ["a", "b"]
+root = Stack([firstForm, secondForm, list])
+firstForm = Form("first", [firstField])
+secondForm = Form("second", [secondField])
+firstField = Input("first", "First", "first fallback")
+secondField = Input("second", "Second", $query)
+list = Stack(@Each($items, "item", Form(item, [Input("note", "Note", "note fallback")])))
+"#,
+    );
+    assert_eq!(replaced.revision, 2);
+    assert_eq!(
+        session.snapshot().state().get("$query"),
+        Some(&string("shared"))
+    );
+    assert_all_bound_fields(&session);
+
+    let edited =
+        session.apply_edit("secondField = Input(\"second\", \"Second\", \"second fallback\")\n");
+    assert_eq!(edited.revision, 3);
+    assert_all_bound_fields(&session);
+}
+
+#[test]
 fn submit_form_stores_patch_runs_descriptor_action_only_when_valid_and_persists() {
     let runtime = form_action_runtime_with_descriptor();
     let source = r#"$email = ""

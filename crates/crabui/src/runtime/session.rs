@@ -760,6 +760,7 @@ impl Session {
             working.set_field_value(&field.scope_path, &field.name, value.clone());
             if let Some(variable) = &field.target_variable {
                 working.write_state(variable, value.clone());
+                analysis.sync_bound_field_slots(&mut working, variable, value);
             }
             wrote_field = true;
         }
