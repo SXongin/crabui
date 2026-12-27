@@ -16,14 +16,13 @@
 //! and [`serialize()`] writes canonical OpenUI Lang source back from the
 //! evaluated program view. [`diagnostics`] defines the shared [`Diagnostic`]
 //! wire value, and [`limits`] defines the [`Limits`] safety configuration.
-//! Runtime and channel modules arrive with later feature specs.
 //!
 //! The [`runtime`] module provides the immutable [`Runtime`], per-message
 //! [`Session`] transitions between Streaming and Ready modes, immutable
-//! [`RuntimeSnapshot`] values, and revision [`RuntimeOutcome`] deltas. The
-//! [`effects`] module defines the host-facing [`HostEffect`], [`HostEvent`],
-//! [`ToolCatalog`], and [`Command`] vocabulary; channel crates arrive with
-//! later feature specs.
+//! [`RuntimeSnapshot`] values, profile-driven forms and fields, and revision
+//! [`RuntimeOutcome`] deltas. The [`effects`] module defines the host-facing
+//! [`HostEffect`], [`HostEvent`], [`ToolCatalog`], and [`Command`] vocabulary;
+//! channel crates arrive with later feature specs.
 //!
 //! [OpenUI Lang]: https://github.com/thesysdev/openui
 
