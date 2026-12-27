@@ -1,6 +1,6 @@
 //! Library-aware program analysis, component validation, and evaluation.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 
 use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
@@ -32,6 +32,17 @@ pub(super) struct Evaluation {
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
+/// Seed state for one runtime-aware evaluation pass.
+///
+/// `values` is the current `$state` store and `pristine` marks keys that
+/// still hold an automatically applied default and may be recomputed from
+/// declarations on this pass.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EvalState {
+    pub(crate) values: Object,
+    pub(crate) pristine: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AnalysisStage {
     Batch,
@@ -51,23 +62,6 @@ impl AnalysisStage {
     }
 }
 
-pub(super) fn analyze<'a>(
-    asts: &'a [&'a StatementAst],
-    library: &ValidatedLibrary,
-    functions: &CustomFunctions,
-    max_nesting_depth: usize,
-    max_eval_steps: usize,
-) -> Evaluation {
-    analyze_staged(
-        asts,
-        library,
-        functions,
-        max_nesting_depth,
-        max_eval_steps,
-        AnalysisStage::Batch,
-    )
-}
-
 pub(super) fn analyze_staged<'a>(
     asts: &'a [&'a StatementAst],
     library: &ValidatedLibrary,
@@ -75,8 +69,10 @@ pub(super) fn analyze_staged<'a>(
     max_nesting_depth: usize,
     max_eval_steps: usize,
     stage: AnalysisStage,
+    seed: &EvalState,
 ) -> Evaluation {
     let streaming = stage.is_streaming();
+    let initial_state = seed.values.clone();
     let mut last: HashMap<&str, usize> = HashMap::new();
     for (index, ast) in asts.iter().enumerate() {
         last.insert(ast.name.as_str(), index);
@@ -87,7 +83,8 @@ pub(super) fn analyze_staged<'a>(
         last,
         library,
         functions,
-        state: Object::new(),
+        state: seed.values.clone(),
+        pristine: seed.pristine.clone(),
         unresolved: Vec::new(),
         unresolved_set: HashSet::new(),
         active: Vec::new(),
@@ -107,6 +104,18 @@ pub(super) fn analyze_staged<'a>(
 
     evaluator.collect_static_unresolved();
 
+    // Declared pristine keys are recomputed from scratch on every pass so a
+    // new or completed default is evaluated in source order like a batch
+    // parse, while non-pristine user state and keys whose declarations were
+    // removed stay in the store.
+    for (index, ast) in asts.iter().enumerate() {
+        if evaluator.last.get(ast.name.as_str()) != Some(&index) {
+            continue;
+        }
+        if ast.kind == StatementKind::State && evaluator.pristine.contains(&ast.name) {
+            evaluator.state.remove(&ast.name);
+        }
+    }
     for (index, ast) in asts.iter().enumerate() {
         if evaluator.last.get(ast.name.as_str()) != Some(&index) {
             continue;
@@ -126,11 +135,11 @@ pub(super) fn analyze_staged<'a>(
                 break;
             }
             let value = result.node.to_plain_value().unwrap_or(Value::Null);
-            evaluator.state.insert(ast.name.clone(), value);
+            evaluator.apply_state_default(&ast.name, value);
         }
     }
     if evaluator.step_exceeded {
-        return eval_step_failure(max_eval_steps);
+        return eval_step_failure(max_eval_steps, initial_state);
     }
 
     let mut fallback = false;
@@ -160,7 +169,7 @@ pub(super) fn analyze_staged<'a>(
     if let Some(entry_name) = &entry {
         let result = evaluator.eval_entry(entry_name);
         if evaluator.step_exceeded {
-            return eval_step_failure(max_eval_steps);
+            return eval_step_failure(max_eval_steps, initial_state);
         }
         if matches!(result.node, Node::Component(_)) && !result.absent {
             let origins = std::mem::take(&mut evaluator.origins);
@@ -443,13 +452,13 @@ enum FunctionArgResolution {
     Fail,
 }
 
-fn eval_step_failure(limit: usize) -> Evaluation {
+fn eval_step_failure(limit: usize, state_defaults: Object) -> Evaluation {
     Evaluation {
         entry: None,
         unresolved: Vec::new(),
         orphans: Vec::new(),
         tree: EvaluatedTree::default(),
-        state_defaults: Object::new(),
+        state_defaults,
         diagnostics: vec![Diagnostic::new(
             DiagnosticSource::Parser,
             codes::LIMIT_EXCEEDED,
@@ -464,6 +473,7 @@ struct Evaluator<'a> {
     library: &'a ValidatedLibrary,
     functions: &'a CustomFunctions,
     state: Object,
+    pristine: BTreeSet<String>,
     unresolved: Vec<String>,
     unresolved_set: HashSet<String>,
     active: Vec<String>,
@@ -491,6 +501,14 @@ impl Evaluator<'_> {
     fn ensure_state_default(&mut self, name: &str) {
         if !self.state.contains_key(name) {
             self.state.insert(name.to_owned(), Value::Null);
+            self.pristine.insert(name.to_owned());
+        }
+    }
+
+    fn apply_state_default(&mut self, name: &str, value: Value) {
+        if !self.state.contains_key(name) || self.pristine.contains(name) {
+            self.state.insert(name.to_owned(), value);
+            self.pristine.insert(name.to_owned());
         }
     }
 
@@ -802,6 +820,7 @@ impl Evaluator<'_> {
         let key = format!("${state_name}");
         if !self.state.contains_key(&key) {
             self.state.insert(key.clone(), Value::Null);
+            self.pristine.insert(key.clone());
         }
         let value = self.state.get(&key).cloned().unwrap_or(Value::Null);
         resolved_result(Node::Value(value))

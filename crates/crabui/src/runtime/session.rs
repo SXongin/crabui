@@ -4,8 +4,8 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::effects::Command;
 use crate::library::ValidatedLibrary;
 use crate::parser::{
-    EvaluatedTree, ProgramSnapshot, StreamParser, merge_statements_with_options,
-    parse_with_functions_and_limits,
+    EvaluatedTree, EvalState, ProgramSnapshot, StreamParser, merge_statements_with_options,
+    parse_with_state_and_limits,
 };
 use crate::value::Object;
 
@@ -77,9 +77,11 @@ impl Session {
         source: &str,
         persisted: PersistedMessageState,
     ) -> (Self, RuntimeOutcome) {
-        let program = parse_program(&library, &config, source);
         let mut persisted = persisted;
-        persisted.apply_defaults(program.state_defaults());
+        persisted.mark_loaded_non_pristine();
+        let seed = persisted.eval_state();
+        let program = parse_program(&library, &config, source, &seed);
+        persisted.update_from_evaluated(program.state_defaults());
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
         let snapshot = RuntimeSnapshot::new(
             program.evaluated_tree().clone(),
@@ -122,6 +124,7 @@ impl Session {
                 "push_source is only valid in Streaming mode",
             ));
         }
+        let seed = self.persisted.eval_state();
         let Some(stream) = self.stream.as_mut() else {
             return self.noop(Diagnostic::new(
                 DiagnosticSource::Runtime,
@@ -129,6 +132,7 @@ impl Session {
                 "streaming parser is unavailable",
             ));
         };
+        stream.set_runtime_state(seed);
         let snapshot = stream.push(chunk);
         let program = snapshot.program().clone();
         let accepted = stream.source();
@@ -153,13 +157,15 @@ impl Session {
                 "finish_source is only valid once from Streaming mode",
             ));
         }
-        let Some(stream) = self.stream.take() else {
+        let seed = self.persisted.eval_state();
+        let Some(mut stream) = self.stream.take() else {
             return self.noop(Diagnostic::new(
                 DiagnosticSource::Runtime,
                 codes::RUNTIME_ERROR,
                 "streaming parser is unavailable",
             ));
         };
+        stream.set_runtime_state(seed);
         let source = stream.source().to_owned();
         self.source = source;
         let program = stream.finish();
@@ -177,7 +183,8 @@ impl Session {
                 "replace_source is only valid in Ready mode",
             ));
         }
-        let program = parse_program(&self.library, &self.config, source);
+        let seed = self.persisted.eval_state();
+        let program = parse_program(&self.library, &self.config, source, &seed);
         self.source = source.to_owned();
         self.commit(program, RuntimeMode::Ready)
     }
@@ -194,12 +201,14 @@ impl Session {
                 "apply_edit is only valid in Ready mode",
             ));
         }
+        let seed = self.persisted.eval_state();
         let merged = merge_statements_with_options(
             &self.source,
             patch,
             &self.library,
             &self.config.limits,
             &self.config.custom_functions,
+            &seed,
         );
         if !merged.is_fatal() {
             self.source = merged.merged_source().to_owned();
@@ -275,7 +284,8 @@ impl Session {
 
     fn commit(&mut self, program: ProgramSnapshot, mode: RuntimeMode) -> RuntimeOutcome {
         let previous_diagnostics = self.snapshot.diagnostics().to_vec();
-        self.persisted.apply_defaults(program.state_defaults());
+        self.persisted
+            .update_from_evaluated(program.state_defaults());
         self.revision = self.revision.saturating_add(1);
         let diagnostics = order_diagnostics(program.diagnostics().to_vec());
         let delta = diagnostic_delta(&previous_diagnostics, &diagnostics);
@@ -302,8 +312,15 @@ fn parse_program(
     library: &ValidatedLibrary,
     config: &RuntimeConfig,
     source: &str,
+    state: &EvalState,
 ) -> ProgramSnapshot {
-    parse_with_functions_and_limits(source, library, &config.custom_functions, &config.limits)
+    parse_with_state_and_limits(
+        source,
+        library,
+        &config.custom_functions,
+        &config.limits,
+        state,
+    )
 }
 
 fn order_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
