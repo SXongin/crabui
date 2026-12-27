@@ -3,10 +3,14 @@
 #[allow(dead_code)]
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use common::{load_library_text, load_validated_library};
 use crabui::{
-    Command, HostEventKind, InstancePath, LibrarySpec, PersistedMessageState, Runtime,
-    RuntimeConfig, RuntimeMode, RuntimeProfile, ValidatedLibrary, Value,
+    Command, CustomFunctionError, CustomFunctions, HostEventKind, InstancePath, LibrarySpec,
+    Limits, PersistedMessageState, Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile,
+    ValidatedLibrary, Value,
 };
 
 fn reference_runtime() -> Runtime {
@@ -931,4 +935,99 @@ fn combined_deferred_set_step_evaluation_limit_aborts_action_atomically_and_reco
         Some(&number(11.0))
     );
     assert_eq!(session.snapshot().state().get("$v"), Some(&number(0.0)));
+}
+
+#[test]
+fn ready_open_defers_expensive_set_value_until_trigger_and_aborts_atomically() {
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let source = format!(
+        "$out = 0\nroot = Stack([go, Text($out + \"\")])\ngo = Button(\"Go\", @Set($out, {expensive}))\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "opening Ready must not evaluate @Set value expressions: {:?}",
+        open.diagnostics
+    );
+    assert!(
+        session.snapshot().evaluated_tree().root().is_some(),
+        "Ready open must render a tree even when the deferred @Set value is expensive"
+    );
+    assert_eq!(session.snapshot().state().get("$out"), Some(&number(0.0)));
+    let snapshot_before = session.snapshot().clone();
+    let persisted_before = session.persisted_state();
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.mode, RuntimeMode::Ready);
+    assert_eq!(triggered.revision, 0);
+    assert!(triggered.effects.is_empty(), "{:?}", triggered.effects);
+    assert!(triggered.events.is_empty(), "{:?}", triggered.events);
+    assert!(
+        triggered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "triggering the expensive @Set must hit limit-exceeded: {:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(session.snapshot(), &snapshot_before);
+    assert_eq!(session.persisted_state(), persisted_before);
+    assert_eq!(
+        session.snapshot().state().get("$out"),
+        Some(&number(0.0)),
+        "aborted @Set must not commit its state write"
+    );
+}
+
+#[test]
+fn set_value_custom_function_is_deferred_from_ready_open_until_step_runs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", move |args: &[Value]| match args {
+        [Value::String(text)] => {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::String(text.to_uppercase()))
+        }
+        _ => Err(CustomFunctionError::new("Upper expects one string")),
+    });
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.custom_functions = functions;
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let source = "$out = \"\"\nroot = Stack([go, Text($out + \"\")])\ngo = Button(\"Go\", @Set($out, @Upper(\"ok\")))\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "render and plan compilation must not invoke custom functions in @Set values"
+    );
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert_eq!(triggered.mode, RuntimeMode::Ready);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "triggering the step must evaluate the deferred @Set value expression"
+    );
+    assert_eq!(session.snapshot().state().get("$out"), Some(&string("OK")));
 }
