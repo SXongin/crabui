@@ -1117,7 +1117,7 @@ impl Session {
             &self.library,
             &self.config,
             &runtime_program,
-            &persisted,
+            &mut persisted,
             &queries,
             &mutations,
         ) {
@@ -1223,7 +1223,7 @@ fn evaluate_query_statuses(
     library: &ValidatedLibrary,
     config: &RuntimeConfig,
     runtime_program: &RuntimeProgram,
-    persisted: &PersistedMessageState,
+    persisted: &mut PersistedMessageState,
     queries: &QueryRuntime,
     mutations: &MutationRuntime,
 ) -> Result<Vec<QueryStatus>, Vec<Diagnostic>> {
@@ -1245,6 +1245,8 @@ fn evaluate_query_statuses(
                 evaluation.diagnostics,
             ));
         }
+        persisted.merge_from_eval_state(&evaluation.state);
+        base_seed = evaluation.state;
         let defaults = evaluation.value;
         let data = state.latest().cloned().unwrap_or_else(|| defaults.clone());
         query_statuses.push(QueryStatus::new(
@@ -1290,10 +1292,16 @@ fn commit_snapshot(
         diagnostics.extend(state.diagnostics().iter().cloned());
     }
     let diagnostics = order_diagnostics(diagnostics);
+    let mut state_defaults = program.state_defaults().clone();
+    for (name, value) in persisted.state() {
+        if !state_defaults.contains_key(name) {
+            state_defaults.insert(name.to_owned(), value.clone());
+        }
+    }
     RuntimeSnapshot::new(
         program.evaluated_tree().clone(),
         persisted.state().clone(),
-        program.state_defaults().clone(),
+        state_defaults,
         field_values,
         forms,
         field_issues,

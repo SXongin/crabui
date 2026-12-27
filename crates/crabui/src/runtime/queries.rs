@@ -468,7 +468,9 @@ impl QueryRuntime {
                 diagnostics,
             ));
         }
-        persisted.update_from_evaluated(&args_eval.state.values);
+        persisted.merge_from_eval_state(&tool_eval.state);
+        persisted.merge_from_eval_state(&args_eval.state);
+        persisted.merge_from_eval_state(&refresh_eval.state);
 
         let tool_name = match tool_eval.value {
             Value::String(name) => Some(name),
