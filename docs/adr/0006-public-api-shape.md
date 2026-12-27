@@ -29,6 +29,21 @@
 > positive or invalid refresh intervals emit no schedule, and core continues
 > to own no timer.
 
+> **Amendment (2026-12-28) — Spec 4 form descriptor metadata:** Spec 4 (#24,
+> #61) adds the additive profile and descriptor surfaces channels need without
+> changing runtime semantics. `FieldComponentProfile` gains
+> `from_binding`/`with_name_from_binding` and `name_from_binding` so a field
+> profile can derive its field name from its bound `$variable` with the
+> leading `$` stripped. `FormComponentProfile` gains optional `title_prop` and
+> `submit_prop` builders. `FormFieldSpec` exposes optional `label()` and
+> `options()` metadata captured from the profile-declared label/options props
+> (component instances inside options metadata, such as option components, are
+> exposed as ordered objects of their plain prop values), and `FormSpec`
+> exposes optional `title()` and `submit()` metadata. Runtime construction
+> still validates every referenced component prop (skipping the name prop only
+> for binding-derived field profiles); `RuntimeProfile::reference()` and all
+> existing storage, validation, event, and action behavior remain unchanged.
+
 CrabUI's `crabui` crate is a module-first public API (`library`, `parser`,
 `message`, `prompt`, `value`, `runtime`, `effects`, `serialize`, `diagnostics`,
 `limits`) with curated root re-exports of the primary host vocabulary and entry
