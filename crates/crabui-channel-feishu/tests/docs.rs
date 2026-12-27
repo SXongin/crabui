@@ -75,3 +75,26 @@ fn root_readme_documentation_list_links_host_integration_guide() {
     assert!(documentation.contains("docs/design.md"));
     assert!(documentation.contains("docs/feishu.md"));
 }
+
+#[test]
+fn feishu_crate_readme_describes_the_implemented_channel() {
+    let readme = read_repo("crates/crabui-channel-feishu/README.md");
+    assert!(!readme.contains("placeholder"));
+    assert!(!readme.contains("not implemented yet"));
+    for required in [
+        "feishu_library",
+        "feishu_system_prompt",
+        "FeishuChannel",
+        "FeishuSession",
+        "MessageRecord",
+        "decode_card_action",
+        "validate_feishu",
+        "docs/host-integration.md",
+        "host_flow.rs",
+    ] {
+        assert!(
+            readme.contains(required),
+            "crate README must describe {required:?}"
+        );
+    }
+}
