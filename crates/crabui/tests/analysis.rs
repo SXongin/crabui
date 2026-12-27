@@ -1327,3 +1327,61 @@ fn component_slot_shortcut_respects_sibling_constraints_and_keeps_pure_slots() {
         diagnostic.code() == codes::TYPE_MISMATCH && diagnostic.path() == Some("/slot")
     }));
 }
+
+fn library_with_object_prop() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    value["schema"]["properties"]["PayloadBox"] = serde_json::json!({"$ref": "#/$defs/PayloadBox"});
+    value["schema"]["$defs"]["PayloadBox"] = serde_json::json!({
+        "type": "object",
+        "description": "A component with a structured object prop",
+        "properties": {
+            "payload": {
+                "type": "object",
+                "properties": {"qty": {"type": "number"}},
+                "required": ["qty"],
+                "additionalProperties": false
+            }
+        }
+    });
+    value["components"]["PayloadBox"] = serde_json::json!({
+        "signature": "PayloadBox()",
+        "description": "A component with a structured object prop"
+    });
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+#[test]
+fn component_object_prop_schema_validates_nested_properties() {
+    let library = library_with_object_prop();
+
+    let valid = parse("root = PayloadBox({qty: 2})\n", &library);
+    let root = as_component(valid.evaluated_tree().root().expect("root"));
+    assert!(root.prop("payload").is_some());
+    assert!(
+        valid
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+
+    for source in [
+        "root = PayloadBox({qty: \"bad\"})\n",
+        "root = PayloadBox({})\n",
+        "root = PayloadBox({qty: 1, extra: true})\n",
+    ] {
+        let invalid = parse(source, &library);
+        let root = as_component(invalid.evaluated_tree().root().expect("root"));
+        assert!(root.prop("payload").is_none(), "{source}");
+        assert!(
+            invalid.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code() == codes::TYPE_MISMATCH && diagnostic.path() == Some("/payload")
+            }),
+            "expected /payload type-mismatch for {source}: {:?}",
+            invalid.diagnostics()
+        );
+    }
+}
