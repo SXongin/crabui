@@ -819,7 +819,19 @@ impl Validator {
 }
 
 fn field_path(base: &str, key: &str) -> String {
-    format!("{base}.{key}")
+    if is_identifier_key(key) {
+        format!("{base}.{key}")
+    } else {
+        let quoted = Value::String(key.to_owned()).to_string();
+        format!("{base}[{quoted}]")
+    }
+}
+
+fn is_identifier_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
 }
 
 fn index_path(base: &str, index: usize) -> String {

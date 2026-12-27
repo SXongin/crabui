@@ -1265,3 +1265,46 @@ fn arbitrary_value(rng: &mut Lcg, depth: usize) -> Value {
         _ => json!({"tag": "markdown", "content": format!("c{}", rng.next() % 100)}),
     }
 }
+
+#[test]
+fn plain_text_path_identity_cannot_be_aliased_by_crafted_keys() {
+    let aliased_header = json!({
+        "schema": "2.0",
+        "config": {"update_multi": true},
+        "header": {"title": {"tag": "plain_text", "content": "T"}},
+        "body": {"elements": [{"tag": "markdown", "content": "x"}]},
+        "header.title": {"tag": "plain_text", "content": "evil"}
+    });
+    assert_single_issue(
+        aliased_header.clone(),
+        "$[\"header.title\"]",
+        "plain_text",
+        "plain_text is only allowed in text objects",
+    );
+
+    let mut header_only = aliased_header;
+    header_only
+        .as_object_mut()
+        .expect("object")
+        .remove("header.title")
+        .expect("alias key");
+    assert!(validate_feishu(&card(header_only)).is_ok());
+
+    let aliased_div = json!({
+        "schema": "2.0",
+        "config": {"update_multi": true},
+        "body": {
+            "elements": [{
+                "tag": "div",
+                "text": {"tag": "plain_text", "content": "ok"}
+            }]
+        },
+        "body.elements[0].text": {"tag": "plain_text", "content": "evil"}
+    });
+    assert_single_issue(
+        aliased_div,
+        "$[\"body.elements[0].text\"]",
+        "plain_text",
+        "plain_text is only allowed in text objects",
+    );
+}
