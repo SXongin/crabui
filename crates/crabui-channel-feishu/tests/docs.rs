@@ -127,3 +127,42 @@ fn design_doc_describes_current_host_handoff_not_stale_store_api() {
         );
     }
 }
+
+#[test]
+fn adopting_in_cola_section_uses_generic_seams_without_cola_code_or_paths() {
+    let guide = read_repo("docs/host-integration.md");
+    let heading = "## Adopting in cola";
+    let start = guide
+        .find(heading)
+        .expect("guide must have an Adopting in cola section");
+    let section = &guide[start + heading.len()..];
+    let end = section
+        .find("\n## ")
+        .map(|offset| start + heading.len() + offset)
+        .unwrap_or(guide.len());
+    let adopting = &guide[start..end];
+
+    assert!(
+        adopting.matches("- [ ]").count() >= 5,
+        "Adopting in cola must be a checklist"
+    );
+    for forbidden in ["```", "src/", "crates/", ".rs", "Cargo.toml", "cola/"] {
+        assert!(
+            !adopting.contains(forbidden),
+            "Adopting in cola must stay generic and must not contain {forbidden:?}"
+        );
+    }
+}
+
+#[test]
+fn host_flow_example_is_declared_test_enabled_without_harness() {
+    let manifest = read_repo("crates/crabui-channel-feishu/Cargo.toml");
+    assert!(manifest.contains("[[example]]"));
+    assert!(manifest.contains("name = \"host_flow\""));
+    assert!(manifest.contains("path = \"examples/host_flow.rs\""));
+    assert!(manifest.contains("test = true"));
+    assert!(manifest.contains("harness = false"));
+    let example = read_repo("crates/crabui-channel-feishu/examples/host_flow.rs");
+    assert!(example.contains("fn main()"));
+    assert!(example.contains("validate_feishu"));
+}
