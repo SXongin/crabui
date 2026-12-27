@@ -1,0 +1,24 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "evt_test",
+    "event_type": "card.action.trigger"
+  },
+  "event": {
+    "operator": {
+      "open_id": "ou_test"
+    },
+    "token": "callback-token",
+    "action": {
+      "tag": "button",
+      "name": "root.children[0]",
+      "timezone": "Asia/Shanghai",
+      "form_value": {
+        "title": "bubu",
+        "points": "1,234.5",
+        "team": "web",
+        "unknown": "dropped"
+      }
+    }
+  }
+}

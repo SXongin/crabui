@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod callback;
 mod card;
 mod channel;
 mod library;
@@ -17,6 +18,7 @@ mod prompt;
 mod render;
 mod validator;
 
+pub use callback::{CallbackError, decode_card_action};
 pub use card::FeishuCard;
 pub use channel::{
     FeishuChannel, FeishuConfig, FeishuSession, Interaction, MessageRecord, RenderResult,
