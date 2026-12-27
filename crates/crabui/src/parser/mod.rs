@@ -59,11 +59,11 @@ pub(crate) fn format_number(value: f64) -> String {
 pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
 pub(crate) use editing::merge_statements_with_options;
 pub use editing::{MergeResult, merge_statements};
+pub(crate) use eval::EvalState;
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
     InstancePath, Node,
 };
-pub(crate) use eval::EvalState;
 pub use stream::{StreamParser, StreamSnapshot};
 
 /// The kind of an OpenUI statement, classified in `language.md` §2.1 order.
@@ -210,13 +210,7 @@ pub fn parse_with_functions_and_limits(
     functions: &CustomFunctions,
     limits: &Limits,
 ) -> ProgramSnapshot {
-    parse_with_state_and_limits(
-        source,
-        library,
-        functions,
-        limits,
-        &EvalState::default(),
-    )
+    parse_with_state_and_limits(source, library, functions, limits, &EvalState::default())
 }
 
 pub(crate) fn parse_with_state_and_limits(

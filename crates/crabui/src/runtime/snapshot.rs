@@ -2,21 +2,73 @@
 
 use crate::diagnostics::Diagnostic;
 use crate::effects::{HostEffect, HostEvent};
-use crate::parser::EvaluatedTree;
-use crate::value::Object;
+use crate::parser::{EvaluatedTree, InstancePath};
+use crate::value::{Object, Value};
 
 use super::RuntimeMode;
+
+/// Read-only page-level field value with its profile component type.
+///
+/// Each entry identifies one evaluated field component instance by its
+/// deterministic [`InstancePath`] and profile field name, and exposes the
+/// finite current field value plus the channel-facing component type string
+/// from the runtime profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldValue {
+    instance_path: InstancePath,
+    name: String,
+    value: Value,
+    component_type: String,
+}
+
+impl FieldValue {
+    pub(crate) fn new(
+        instance_path: InstancePath,
+        name: String,
+        value: Value,
+        component_type: String,
+    ) -> Self {
+        Self {
+            instance_path,
+            name,
+            value,
+            component_type,
+        }
+    }
+
+    /// Deterministic instance path of the field component.
+    pub fn instance_path(&self) -> &InstancePath {
+        &self.instance_path
+    }
+
+    /// Field name from the profile-declared field name prop.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Current finite field value.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Channel-facing component type string from the runtime profile.
+    pub fn component_type(&self) -> &str {
+        &self.component_type
+    }
+}
 
 /// Immutable result of one runtime evaluation revision.
 ///
 /// A snapshot exposes the evaluated tree, current public state values, source
-/// state defaults, the full ordered diagnostics list, the lifecycle mode, and
-/// the monotonic session revision.
+/// state defaults, page-level field values with their profile component
+/// types, the full ordered diagnostics list, the lifecycle mode, and the
+/// monotonic session revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
     evaluated_tree: EvaluatedTree,
     state: Object,
     state_defaults: Object,
+    field_values: Vec<FieldValue>,
     diagnostics: Vec<Diagnostic>,
     mode: RuntimeMode,
     revision: u64,
@@ -27,6 +79,7 @@ impl RuntimeSnapshot {
         evaluated_tree: EvaluatedTree,
         state: Object,
         state_defaults: Object,
+        field_values: Vec<FieldValue>,
         diagnostics: Vec<Diagnostic>,
         mode: RuntimeMode,
         revision: u64,
@@ -35,6 +88,7 @@ impl RuntimeSnapshot {
             evaluated_tree,
             state,
             state_defaults,
+            field_values,
             diagnostics,
             mode,
             revision,
@@ -61,6 +115,11 @@ impl RuntimeSnapshot {
     /// State declaration defaults evaluated in the current revision.
     pub fn state_defaults(&self) -> &Object {
         &self.state_defaults
+    }
+
+    /// Page-level field values in deterministic evaluated-tree order.
+    pub fn field_values(&self) -> &[FieldValue] {
+        &self.field_values
     }
 
     /// Full ordered diagnostics for the current revision.

@@ -59,8 +59,8 @@ pub use parser::{
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
 pub use runtime::{
-    ConfigError, FieldComponentProfile, FormComponentProfile, PersistedMessageState, Runtime,
-    RuntimeConfig, RuntimeMode, RuntimeOutcome, RuntimeProfile, RuntimeSnapshot, Session,
+    ConfigError, FieldComponentProfile, FieldValue, FormComponentProfile, PersistedMessageState,
+    Runtime, RuntimeConfig, RuntimeMode, RuntimeOutcome, RuntimeProfile, RuntimeSnapshot, Session,
     TriggerActionProfile,
 };
 pub use serialize::{serialize, serialize_tree};
