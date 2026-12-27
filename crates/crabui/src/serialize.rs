@@ -95,6 +95,16 @@ impl CanonicalProgram for crate::runtime::RuntimeSnapshot {
     }
 }
 
+impl<T: CanonicalProgram + ?Sized> CanonicalProgram for &T {
+    fn canonical_tree(&self) -> &EvaluatedTree {
+        (*self).canonical_tree()
+    }
+
+    fn canonical_state_defaults(&self) -> &Object {
+        (*self).canonical_state_defaults()
+    }
+}
+
 /// Serializes a parsed program or runtime snapshot to canonical OpenUI Lang
 /// source.
 ///

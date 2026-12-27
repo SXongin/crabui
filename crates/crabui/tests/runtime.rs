@@ -260,3 +260,281 @@ fn session_exposes_canonical_serialization_for_runtime_snapshots() {
     );
     assert_eq!(session.snapshot().serialize(&library), serialized);
 }
+
+fn target(path: &str) -> crabui::InstancePath {
+    path.parse().expect("valid instance path")
+}
+
+#[test]
+fn invalid_mode_transitions_are_diagnostic_noops_without_revision_changes() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+
+    let (mut ready, _) = runtime.ready(
+        "root = Stack([Text(\"ok\")])\n",
+        crabui::PersistedMessageState::default(),
+    );
+    let ready_before = ready.snapshot().clone();
+
+    let outcome = ready.push_source("ignored");
+    assert_eq!(outcome.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 0);
+    assert!(outcome.effects.is_empty());
+    assert!(outcome.events.is_empty());
+    assert_eq!(outcome.diagnostics.len(), 1);
+    assert_eq!(
+        outcome.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+    assert_eq!(ready.snapshot(), &ready_before);
+
+    let outcome = ready.finish_source();
+    assert_eq!(outcome.revision, 0);
+    assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+    assert_eq!(ready.snapshot(), &ready_before);
+
+    let (mut streaming, _) = runtime.streaming();
+    let streaming_before = streaming.snapshot().clone();
+
+    let outcome = streaming.replace_source("root = Text(\"x\")");
+    assert_eq!(outcome.mode, crabui::RuntimeMode::Streaming);
+    assert_eq!(outcome.revision, 0);
+    assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+    assert_eq!(streaming.snapshot(), &streaming_before);
+
+    let outcome = streaming.apply_edit("root = Text(\"x\")");
+    assert_eq!(outcome.revision, 0);
+    assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+    assert_eq!(streaming.snapshot(), &streaming_before);
+
+    let outcome = streaming.dispatch(crabui::Command::TriggerAction {
+        component: target("root"),
+    });
+    assert_eq!(outcome.revision, 0);
+    assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+    assert_eq!(streaming.snapshot(), &streaming_before);
+
+    let pushed = streaming.push_source("root = Text(\"a\")\n");
+    assert_eq!(pushed.revision, 1);
+    let finished = streaming.finish_source();
+    assert_eq!(finished.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(finished.revision, 2);
+    let after_finish = streaming.snapshot().clone();
+    let second_finish = streaming.finish_source();
+    assert_eq!(second_finish.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(second_finish.revision, 2);
+    assert_eq!(second_finish.diagnostics[0].code(), "runtime-error");
+    assert_eq!(streaming.snapshot(), &after_finish);
+}
+
+#[test]
+fn unknown_command_targets_are_diagnostic_noops_without_panics() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    let (mut session, _) = runtime.ready(
+        "root = Stack([Text(\"ok\")])\n",
+        crabui::PersistedMessageState::default(),
+    );
+    let before = session.snapshot().clone();
+
+    let commands = [
+        crabui::Command::FieldChange {
+            target: target("missing.field"),
+            value: crabui::Value::String("x".to_owned()),
+        },
+        crabui::Command::TriggerAction {
+            component: target("missing.button"),
+        },
+        crabui::Command::SubmitForm {
+            form: target("missing.form"),
+            patch: crabui::Object::new(),
+        },
+        crabui::Command::ResolveTool {
+            request_id: crabui::RequestId::new(42),
+            outcome: ToolOutcome::Error(crabui::ToolError::new("unknown request")),
+        },
+    ];
+    for command in commands {
+        let outcome = session.dispatch(command);
+        assert_eq!(outcome.mode, crabui::RuntimeMode::Ready);
+        assert_eq!(outcome.revision, 0);
+        assert!(outcome.effects.is_empty());
+        assert!(outcome.events.is_empty());
+        assert_eq!(outcome.diagnostics.len(), 1);
+        assert_eq!(
+            outcome.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(outcome.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &before);
+    }
+}
+
+#[test]
+fn revisions_increment_by_one_and_outcome_diagnostics_are_newly_added_deltas() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    let valid = "$v = 1\nroot = Stack([Text(\"a\")])\n";
+    let broken = "root = Missing()\n";
+    let (mut session, _) = runtime.ready(valid, crabui::PersistedMessageState::default());
+    assert_eq!(session.snapshot().revision(), 0);
+
+    let outcome = session.replace_source(broken);
+    assert_eq!(outcome.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 1);
+    assert!(outcome.effects.is_empty());
+    assert!(outcome.events.is_empty());
+    assert!(!outcome.diagnostics.is_empty());
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "unknown-component")
+    );
+    assert_eq!(session.snapshot().diagnostics(), &outcome.diagnostics);
+
+    let repeated = session.replace_source(broken);
+    assert_eq!(repeated.revision, 2);
+    assert!(repeated.diagnostics.is_empty());
+    assert_eq!(
+        session.snapshot().diagnostics().len(),
+        outcome.diagnostics.len()
+    );
+
+    let recovered = session.replace_source("root = Stack([Text(\"ok\")])\n");
+    assert_eq!(recovered.revision, 3);
+    assert!(
+        recovered.diagnostics.is_empty(),
+        "diagnostic removals must not appear in outcome deltas"
+    );
+    assert!(session.snapshot().diagnostics().is_empty());
+
+    let added_again = session.replace_source(broken);
+    assert_eq!(added_again.revision, 4);
+    assert_eq!(added_again.diagnostics, outcome.diagnostics);
+
+    let edited = session.apply_edit("root = Stack([Text(\"edited\")])\n");
+    assert_eq!(edited.revision, 5);
+    assert!(edited.diagnostics.is_empty());
+    let root = session
+        .snapshot()
+        .evaluated_tree()
+        .root()
+        .expect("edited tree");
+    let text = match root {
+        crabui::Node::Component(stack) => stack.children()[0].clone(),
+        other => panic!("expected Stack root, got {other:?}"),
+    };
+    let child = match text {
+        crabui::Node::Component(text) => text,
+        other => panic!("expected Text child, got {other:?}"),
+    };
+    assert_eq!(
+        child.props()[0].value(),
+        &crabui::Node::Value(crabui::Value::String("edited".to_owned()))
+    );
+}
+
+#[test]
+fn evaluation_step_limit_overflow_aborts_atomically_preserves_state_and_recovers() {
+    let library = load_validated_library();
+    let mut config = RuntimeConfig::default();
+    config.limits = crabui::Limits::default().with_max_eval_steps(8);
+    let runtime = Runtime::new(library, config).expect("valid runtime");
+
+    let good = "$v = 1\nroot = Stack([Text(\"ok\")])\n";
+    let expensive =
+        "$s = @Count(@Filter([1, 2, 3, 4, 5], \"\", \">\", 0))\nroot = Stack([Text(\"ok\")])\n";
+    let (mut session, open) = runtime.ready(good, crabui::PersistedMessageState::default());
+    assert!(
+        session.snapshot().evaluated_tree().root().is_some(),
+        "simple source must evaluate within the step limit: {:?}",
+        session.snapshot().diagnostics()
+    );
+    assert_eq!(session.snapshot().diagnostics(), &open.diagnostics);
+    let persisted_before = session.persisted_state();
+    assert!(persisted_before != crabui::PersistedMessageState::default());
+
+    let failed = session.replace_source(expensive);
+    assert_eq!(failed.mode, crabui::RuntimeMode::Ready);
+    assert_eq!(failed.revision, 1);
+    assert!(failed.effects.is_empty());
+    assert!(failed.events.is_empty());
+    assert_eq!(failed.diagnostics.len(), 1);
+    assert_eq!(failed.diagnostics[0].code(), "limit-exceeded");
+    assert!(session.snapshot().evaluated_tree().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 2);
+    assert!(
+        recovered.diagnostics.is_empty(),
+        "recovery diagnostics must report removal as an empty delta: {:?}",
+        recovered.diagnostics
+    );
+    assert!(recovered.effects.is_empty());
+    assert!(recovered.events.is_empty());
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert!(session.snapshot().diagnostics().is_empty());
+    assert_eq!(session.persisted_state(), persisted_before);
+}
+
+#[test]
+fn snapshot_diagnostics_order_parser_before_runtime_and_are_deterministic() {
+    let library = load_validated_library();
+    let runtime = Runtime::new(library, RuntimeConfig::default()).expect("valid runtime");
+    // Both diagnostics belong to `root`; snapshot order must still place the
+    // parser unknown-function diagnostic before the runtime no-root diagnostic
+    // regardless of code/path tie-breaks.
+    let source = "root = @NoSuch()\n";
+    let (first, first_outcome) = runtime.ready(source, crabui::PersistedMessageState::default());
+    let diagnostics = first.snapshot().diagnostics();
+    assert!(
+        diagnostics.len() >= 2,
+        "source should produce both parser and runtime diagnostics: {diagnostics:?}"
+    );
+    let first_runtime = diagnostics
+        .iter()
+        .position(|diagnostic| diagnostic.source() == crabui::DiagnosticSource::Runtime)
+        .expect("runtime no-root diagnostic");
+    let last_parser = diagnostics
+        .iter()
+        .rposition(|diagnostic| diagnostic.source() == crabui::DiagnosticSource::Parser)
+        .expect("parser unknown-function diagnostic");
+    assert!(
+        last_parser < first_runtime,
+        "parser diagnostics must precede runtime diagnostics: {diagnostics:?}"
+    );
+    assert_eq!(first_outcome.diagnostics, diagnostics);
+
+    let (second, _) = runtime.ready(source, crabui::PersistedMessageState::default());
+    assert_eq!(second.snapshot().diagnostics(), diagnostics);
+}
+
+#[test]
+fn persisted_state_is_opaque_cloneable_default_serializable_and_debuggable() {
+    fn assert_traits<T>()
+    where
+        T: Clone
+            + std::fmt::Debug
+            + Default
+            + serde::Serialize
+            + for<'de> serde::Deserialize<'de>
+            + Send
+            + Sync,
+    {
+    }
+    assert_traits::<crabui::PersistedMessageState>();
+
+    let state = crabui::PersistedMessageState::default();
+    let cloned = state.clone();
+    assert_eq!(cloned, state);
+    assert!(format!("{state:?}").contains("PersistedMessageState"));
+    let json = serde_json::to_string(&state).expect("serialize persisted state");
+    let restored: crabui::PersistedMessageState =
+        serde_json::from_str(&json).expect("deserialize persisted state");
+    assert_eq!(restored, state);
+
+    let _: fn(&crabui::RuntimeSnapshot, &crabui::ValidatedLibrary) -> String = crabui::serialize;
+}

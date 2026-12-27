@@ -15,6 +15,8 @@ mod snapshot;
 
 use crate::library::ValidatedLibrary;
 
+pub use crate::effects::Command;
+
 pub use config::{ConfigError, RuntimeConfig};
 pub use persisted::PersistedMessageState;
 pub use profile::{
