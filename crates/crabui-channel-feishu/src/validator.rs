@@ -1,12 +1,29 @@
 //! Structural validation for Feishu Card JSON 2.0 documents.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::card::FeishuCard;
 
 const MAX_BODY_ELEMENTS: usize = 200;
+const MAX_ELEMENT_ID_CHARS: usize = 20;
+const MAX_VALIDATION_DEPTH: usize = 64;
+const ALLOWED_TAGS: [&str; 12] = [
+    "markdown",
+    "div",
+    "hr",
+    "column_set",
+    "column",
+    "table",
+    "chart",
+    "form",
+    "input",
+    "select_static",
+    "date_picker",
+    "button",
+];
 
 /// One structural validation issue found in a Feishu Card JSON 2.0 document.
 ///
@@ -124,12 +141,27 @@ pub fn validate_feishu(card: &FeishuCard) -> Result<(), ValidationErrors> {
 #[derive(Default)]
 struct Validator {
     issues: Vec<ValidationIssue>,
+    names: BTreeSet<String>,
+    element_ids: BTreeSet<String>,
+    allowed_plain_text: BTreeSet<String>,
+    too_deep: bool,
 }
 
 impl Validator {
     fn push(&mut self, path: impl Into<String>, rule: &'static str, message: impl Into<String>) {
         self.issues
             .push(ValidationIssue::new(path.into(), rule, message.into()));
+    }
+
+    fn mark_too_deep(&mut self, path: &str) {
+        if !self.too_deep {
+            self.too_deep = true;
+            self.push(
+                path,
+                "depth",
+                format!("card nesting exceeds {MAX_VALIDATION_DEPTH} levels"),
+            );
+        }
     }
 
     fn validate(&mut self, value: &Value) {
@@ -178,18 +210,12 @@ impl Validator {
             match header.as_object() {
                 None => self.push("$.header", "header", "header must be a JSON object"),
                 Some(header) => {
-                    let title = header.get("title");
-                    let title_ok = title.and_then(Value::as_object).is_some_and(|title| {
-                        title.get("tag").and_then(Value::as_str) == Some("plain_text")
-                            && title.get("content").is_some_and(Value::is_string)
-                    });
-                    if !title_ok {
-                        self.push(
-                            "$.header.title",
-                            "header.title",
-                            "header.title must be a plain_text text object",
-                        );
-                    }
+                    self.validate_text(
+                        header.get("title"),
+                        "$.header.title",
+                        "header.title",
+                        "header.title",
+                    );
                     if let Some(template) = header.get("template") {
                         if !template.is_string() {
                             self.push(
@@ -219,6 +245,10 @@ impl Validator {
                                 ),
                             );
                         }
+                        for (index, element) in elements.iter().enumerate() {
+                            let path = index_path("$.body.elements", index);
+                            self.walk_element(element, &path, true, false, 0);
+                        }
                     }
                     _ => self.push(
                         "$.body.elements",
@@ -228,5 +258,318 @@ impl Validator {
                 },
             },
         }
+
+        self.scan_plain_text(value, "$", 0);
     }
+
+    fn walk_element(
+        &mut self,
+        value: &Value,
+        path: &str,
+        _top_level: bool,
+        in_form: bool,
+        depth: usize,
+    ) {
+        if depth >= MAX_VALIDATION_DEPTH {
+            self.mark_too_deep(path);
+            return;
+        }
+        let Some(element) = value.as_object() else {
+            self.push(path, "element", "element must be a JSON object");
+            return;
+        };
+        let tag = match element.get("tag") {
+            Some(Value::String(tag)) => tag.as_str(),
+            _ => {
+                self.push(
+                    field_path(path, "tag"),
+                    "tag",
+                    "element tag must be a string",
+                );
+                return;
+            }
+        };
+        if tag == "plain_text" {
+            return;
+        }
+        if !ALLOWED_TAGS.contains(&tag) {
+            self.push(
+                field_path(path, "tag"),
+                "tag",
+                format!("unknown element tag \"{tag}\""),
+            );
+            return;
+        }
+
+        if in_form && matches!(tag, "form" | "table" | "chart") {
+            let message = if tag == "form" {
+                "form cannot be nested".to_owned()
+            } else {
+                format!("form cannot contain {tag}")
+            };
+            self.push(path, "form.nested", message);
+        }
+
+        if let Some(element_id) = element.get("element_id") {
+            self.validate_element_id(element_id, path);
+        }
+
+        let requires_name = matches!(tag, "input" | "select_static" | "date_picker" | "form");
+        if requires_name || element.contains_key("name") {
+            self.validate_name(element, path);
+        }
+
+        match tag {
+            "markdown" => {
+                if !element.get("content").is_some_and(Value::is_string) {
+                    self.push(
+                        field_path(path, "content"),
+                        "markdown",
+                        "markdown.content must be a string",
+                    );
+                }
+            }
+            "div" => self.validate_text(
+                element.get("text"),
+                &field_path(path, "text"),
+                "div.text",
+                "plain_text",
+            ),
+            "hr" => {}
+            "column_set" => self.validate_column_set(element, path, in_form, depth),
+            "column" => self.validate_column_elements(element, path, in_form, depth),
+            "table" | "chart" | "form" => {}
+            "input" => self.validate_control(element, path, "input"),
+            "select_static" => {
+                self.validate_control(element, path, "select_static");
+                if let Some(options) = element.get("options") {
+                    let options_path = field_path(path, "options");
+                    match options.as_array() {
+                        None => self.push(
+                            &options_path,
+                            "select_static",
+                            "select_static.options must be an array",
+                        ),
+                        Some(options) => {
+                            for (index, option) in options.iter().enumerate() {
+                                let option_path = index_path(&options_path, index);
+                                let Some(option) = option.as_object() else {
+                                    self.push(
+                                        &option_path,
+                                        "select_static",
+                                        "select_static option must be a JSON object",
+                                    );
+                                    continue;
+                                };
+                                self.validate_text(
+                                    option.get("text"),
+                                    &field_path(&option_path, "text"),
+                                    "option text",
+                                    "plain_text",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "date_picker" => self.validate_control(element, path, "date_picker"),
+            "button" => self.validate_text(
+                element.get("text"),
+                &field_path(path, "text"),
+                "button.text",
+                "plain_text",
+            ),
+            _ => {}
+        }
+    }
+
+    fn validate_control(&mut self, element: &Map<String, Value>, path: &str, tag: &str) {
+        for field in ["label", "placeholder"] {
+            if let Some(value) = element.get(field) {
+                let field_name = if tag == "input" {
+                    format!("input.{field}")
+                } else {
+                    format!("{tag}.{field}")
+                };
+                self.validate_text(
+                    Some(value),
+                    &field_path(path, field),
+                    &field_name,
+                    "plain_text",
+                );
+            }
+        }
+    }
+
+    fn validate_column_set(
+        &mut self,
+        element: &Map<String, Value>,
+        path: &str,
+        in_form: bool,
+        depth: usize,
+    ) {
+        let columns_path = field_path(path, "columns");
+        let Some(Value::Array(columns)) = element.get("columns") else {
+            self.push(
+                &columns_path,
+                "column_set",
+                "column_set.columns must be a non-empty array",
+            );
+            return;
+        };
+        if columns.is_empty() {
+            self.push(
+                &columns_path,
+                "column_set",
+                "column_set.columns must be a non-empty array",
+            );
+            return;
+        }
+        for (index, column) in columns.iter().enumerate() {
+            let column_path = index_path(&columns_path, index);
+            let Some(column_object) = column.as_object() else {
+                self.push(
+                    &column_path,
+                    "column_set",
+                    "column_set column must be a JSON object",
+                );
+                continue;
+            };
+            if column_object.get("tag").and_then(Value::as_str) != Some("column") {
+                self.push(
+                    field_path(&column_path, "tag"),
+                    "column_set",
+                    "column_set column must have tag \"column\"",
+                );
+                continue;
+            }
+            self.walk_element(column, &column_path, false, in_form, depth + 1);
+        }
+    }
+
+    fn validate_column_elements(
+        &mut self,
+        element: &Map<String, Value>,
+        path: &str,
+        in_form: bool,
+        depth: usize,
+    ) {
+        let elements_path = field_path(path, "elements");
+        let Some(Value::Array(children)) = element.get("elements") else {
+            self.push(&elements_path, "column", "column.elements must be an array");
+            return;
+        };
+        for (index, child) in children.iter().enumerate() {
+            let child_path = index_path(&elements_path, index);
+            self.walk_element(child, &child_path, false, in_form, depth + 1);
+        }
+    }
+
+    fn validate_text(
+        &mut self,
+        value: Option<&Value>,
+        path: &str,
+        field: &str,
+        rule: &'static str,
+    ) {
+        let valid = match value.and_then(Value::as_object) {
+            Some(text) => {
+                if text.get("tag").and_then(Value::as_str) == Some("plain_text") {
+                    self.allowed_plain_text.insert(path.to_owned());
+                    text.get("content").is_some_and(Value::is_string)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !valid {
+            self.push(
+                path,
+                rule,
+                format!("{field} must be a plain_text text object"),
+            );
+        }
+    }
+
+    fn validate_name(&mut self, element: &Map<String, Value>, element_path: &str) {
+        let path = field_path(element_path, "name");
+        match element.get("name") {
+            Some(Value::String(name)) if !name.is_empty() => {
+                if !self.names.insert(name.clone()) {
+                    self.push(
+                        &path,
+                        "name.duplicate",
+                        format!("duplicate name \"{name}\""),
+                    );
+                }
+            }
+            _ => self.push(&path, "name", "name must be a non-empty string"),
+        }
+    }
+
+    fn validate_element_id(&mut self, value: &Value, element_path: &str) {
+        let path = field_path(element_path, "element_id");
+        let Some(id) = value.as_str() else {
+            self.push(&path, "element_id", "element_id must be a non-empty string");
+            return;
+        };
+        if id.is_empty() {
+            self.push(&path, "element_id", "element_id must be a non-empty string");
+            return;
+        }
+        if id.chars().count() > MAX_ELEMENT_ID_CHARS {
+            self.push(
+                &path,
+                "element_id.length",
+                format!("element_id \"{id}\" must be at most {MAX_ELEMENT_ID_CHARS} characters"),
+            );
+        }
+        if !self.element_ids.insert(id.to_owned()) {
+            self.push(
+                &path,
+                "element_id.duplicate",
+                format!("duplicate element_id \"{id}\""),
+            );
+        }
+    }
+
+    fn scan_plain_text(&mut self, value: &Value, path: &str, depth: usize) {
+        if depth >= MAX_VALIDATION_DEPTH {
+            self.mark_too_deep(path);
+            return;
+        }
+        match value {
+            Value::Object(object) => {
+                if object.get("tag").and_then(Value::as_str) == Some("plain_text")
+                    && !self.allowed_plain_text.contains(path)
+                {
+                    self.push(
+                        path,
+                        "plain_text",
+                        "plain_text is only allowed in text objects",
+                    );
+                }
+                for (key, child) in object {
+                    let child_path = field_path(path, key);
+                    self.scan_plain_text(child, &child_path, depth + 1);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    let child_path = index_path(path, index);
+                    self.scan_plain_text(child, &child_path, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn field_path(base: &str, key: &str) -> String {
+    format!("{base}.{key}")
+}
+
+fn index_path(base: &str, index: usize) -> String {
+    format!("{base}[{index}]")
 }
