@@ -318,14 +318,46 @@ impl EvalContext {
         }
     }
 
-    fn with_error_segment(&self, segment: &str) -> Self {
-        let mut error_path = self.error_path.clone();
-        error_path.push('/');
-        error_path.push_str(&escape_pointer_segment(segment));
+    fn with_object_entry(&self, index: usize) -> Self {
+        let instance_path = self
+            .instance_path
+            .as_ref()
+            .map(|base| format!("{base}.entries[{index}]"));
         Self {
             statement_id: self.statement_id.clone(),
             statement_index: self.statement_index,
-            instance_path: self.instance_path.clone(),
+            instance_path,
+            error_path: self.error_path.clone(),
+            at_statement_root: false,
+        }
+    }
+
+    fn with_argument(&self, index: usize) -> Self {
+        let instance_path = self
+            .instance_path
+            .as_ref()
+            .map(|base| format!("{base}.args[{index}]"));
+        Self {
+            statement_id: self.statement_id.clone(),
+            statement_index: self.statement_index,
+            instance_path,
+            error_path: self.error_path.clone(),
+            at_statement_root: false,
+        }
+    }
+
+    fn with_parameter(&self, index: usize, segment: &str) -> Self {
+        let mut error_path = self.error_path.clone();
+        error_path.push('/');
+        error_path.push_str(&escape_pointer_segment(segment));
+        let instance_path = self
+            .instance_path
+            .as_ref()
+            .map(|base| format!("{base}.args[{index}]"));
+        Self {
+            statement_id: self.statement_id.clone(),
+            statement_index: self.statement_index,
+            instance_path,
             error_path,
             at_statement_root: false,
         }
@@ -342,12 +374,6 @@ impl EvalContext {
             error_path,
             at_statement_root: false,
         }
-    }
-
-    fn without_origin(&self) -> Self {
-        let mut context = self.clone();
-        context.at_statement_root = false;
-        context
     }
 
     fn for_referenced_statement(&self, name: &str, index: usize) -> Self {
@@ -755,8 +781,8 @@ impl Evaluator<'_> {
             }
             Expr::Object(entries) => {
                 let mut converted = Vec::with_capacity(entries.len());
-                let entry_ctx = ctx.without_origin();
-                for (key, value) in entries {
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    let entry_ctx = ctx.with_object_entry(index);
                     let result = self.eval_expr(value, &entry_ctx);
                     converted.push((key.clone(), result.node));
                 }
@@ -980,8 +1006,8 @@ impl Evaluator<'_> {
         }
         let mut evaluated = Vec::with_capacity(args.len());
         let mut unresolved = false;
-        let argument_ctx = ctx.without_origin();
-        for argument in args {
+        for (index, argument) in args.iter().enumerate() {
+            let argument_ctx = ctx.with_argument(index);
             let result = self.eval_expr(argument, &argument_ctx);
             unresolved |= result.unresolved;
             evaluated.push(result.node);
@@ -1009,8 +1035,8 @@ impl Evaluator<'_> {
     fn eval_action_wrapper(&mut self, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
         let mut calls = Vec::new();
-        let argument_ctx = ctx.without_origin();
-        for argument in args {
+        for (index, argument) in args.iter().enumerate() {
+            let argument_ctx = ctx.with_argument(index);
             let result = self.eval_value_position(argument, &argument_ctx);
             if self.step_exceeded {
                 return EvalResult {
@@ -1036,7 +1062,6 @@ impl Evaluator<'_> {
 
     fn eval_builtin_action(&mut self, name: &str, args: &[Expr], ctx: &EvalContext) -> EvalResult {
         let mut unresolved = false;
-        let argument_ctx = ctx.without_origin();
         let call = match name {
             "Set" => {
                 let Some(target) = args.first().and_then(state_target_name) else {
@@ -1045,7 +1070,7 @@ impl Evaluator<'_> {
                 let Some(value_expr) = args.get(1) else {
                     return no_action(false);
                 };
-                let value = self.eval_value_position(value_expr, &argument_ctx);
+                let value = self.eval_value_position(value_expr, &ctx.with_argument(1));
                 unresolved |= value.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
@@ -1078,7 +1103,7 @@ impl Evaluator<'_> {
                 let Some(message_expr) = args.first() else {
                     return no_action(false);
                 };
-                let message = self.eval_value_position(message_expr, &argument_ctx);
+                let message = self.eval_value_position(message_expr, &ctx.with_argument(0));
                 unresolved |= message.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
@@ -1088,7 +1113,7 @@ impl Evaluator<'_> {
                 }
                 let mut call_args = vec![message.node];
                 if let Some(context_expr) = args.get(1) {
-                    let context = self.eval_value_position(context_expr, &argument_ctx);
+                    let context = self.eval_value_position(context_expr, &ctx.with_argument(1));
                     unresolved |= context.unresolved;
                     if self.step_exceeded {
                         return step_exceeded_action();
@@ -1103,7 +1128,7 @@ impl Evaluator<'_> {
                 let Some(url_expr) = args.first() else {
                     return no_action(false);
                 };
-                let url = self.eval_value_position(url_expr, &argument_ctx);
+                let url = self.eval_value_position(url_expr, &ctx.with_argument(0));
                 unresolved |= url.unresolved;
                 if self.step_exceeded {
                     return step_exceeded_action();
@@ -1135,7 +1160,7 @@ impl Evaluator<'_> {
         let mut call_valid = true;
 
         for (index, param) in action.params.iter().enumerate() {
-            let param_ctx = ctx.with_error_segment(&param.name);
+            let param_ctx = ctx.with_parameter(index, &param.name);
             let default = function_param_default(param);
             let slot = match args.get(index) {
                 None => {
@@ -1344,7 +1369,7 @@ impl Evaluator<'_> {
         let mut call_valid = true;
 
         for (index, param) in function.params.iter().enumerate() {
-            let param_ctx = ctx.with_error_segment(&param.name);
+            let param_ctx = ctx.with_parameter(index, &param.name);
             let resolution = match args.get(index) {
                 None => self.resolve_missing_function_arg(function, param, &hint, &param_ctx),
                 Some(argument) => {
@@ -1664,7 +1689,7 @@ impl Evaluator<'_> {
                 unknown_component: false,
             };
         }
-        let arg_ctx = ctx.without_origin();
+        let arg_ctx = ctx.with_argument(0);
         let array_result = self.eval_expr(&args[0], &arg_ctx);
         let unresolved = array_result.unresolved;
         let Some(items) = ops::array_items(&array_result.node) else {

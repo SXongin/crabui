@@ -22,6 +22,50 @@ fn statement_names(snapshot: &crabui::ProgramSnapshot) -> Vec<&str> {
         .collect()
 }
 
+fn collect_component_paths(node: &Node, paths: &mut Vec<String>) {
+    match node {
+        Node::Component(component) => {
+            paths.push(component.path().as_str().to_owned());
+            for prop in component.props() {
+                collect_component_paths(prop.value(), paths);
+            }
+        }
+        Node::Array(items) => {
+            for item in items {
+                collect_component_paths(item, paths);
+            }
+        }
+        Node::Object(entries) => {
+            for (_, value) in entries {
+                collect_component_paths(value, paths);
+            }
+        }
+        Node::Action(action) => {
+            for call in action.calls() {
+                for argument in call.args() {
+                    collect_component_paths(argument, paths);
+                }
+            }
+        }
+        Node::Value(_) | Node::Binding(_) => {}
+        _ => {}
+    }
+}
+
+fn assert_unique_component_paths(snapshot: &crabui::ProgramSnapshot) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(root) = snapshot.evaluated_tree().root() {
+        collect_component_paths(root, &mut paths);
+    }
+    let unique: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    assert_eq!(
+        paths.len(),
+        unique.len(),
+        "duplicate instance paths: {paths:?}"
+    );
+    paths
+}
+
 #[test]
 fn roundtrip_tree_emits_entry_first_and_children_before_parents() {
     let library = load_validated_library();
@@ -464,5 +508,88 @@ root = Stack([holder, card_2])
             .iter()
             .any(|name| name.starts_with("card_") && *name != "card_2"),
         "distinct instance must get a fresh non-colliding name: {serialized}"
+    );
+}
+
+#[test]
+fn object_entries_with_distinct_named_components_preserve_paths_origins_and_roundtrip() {
+    let library = load_validated_library();
+    let source = "left = Text(\"L\")\nright = Text(\"R\")\nroot = Table([Col(\"h\", [{a: left, b: right}])])\n";
+    let snapshot = parse(source, &library);
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let columns = match root.prop("columns").expect("columns prop") {
+        Node::Array(columns) => columns,
+        other => panic!("expected columns array, got {other:?}"),
+    };
+    let col = as_component(&columns[0]);
+    let data = match col.prop("data").expect("data prop") {
+        Node::Array(data) => data,
+        other => panic!("expected data array, got {other:?}"),
+    };
+    let entries = match &data[0] {
+        Node::Object(entries) => entries,
+        other => panic!("expected object entry, got {other:?}"),
+    };
+    let left = as_component(&entries[0].1);
+    let right = as_component(&entries[1].1);
+    assert_eq!(left.path().as_str(), "root.columns[0].data[0].entries[0]");
+    assert_eq!(right.path().as_str(), "root.columns[0].data[0].entries[1]");
+    assert_ne!(left.path(), right.path());
+
+    let serialized = serialize(&snapshot, &library);
+    assert!(
+        serialized.contains("{a: left, b: right}"),
+        "object entries must keep their distinct statement references: {serialized}"
+    );
+    assert!(!serialized.contains("right_2"), "{serialized}");
+    let reparsed = parse(&serialized, &library);
+    assert_eq!(
+        statement_names(&reparsed),
+        ["root", "left", "right"],
+        "serialized source: {serialized}"
+    );
+    assert_eq!(
+        reparsed.evaluated_tree().root(),
+        snapshot.evaluated_tree().root(),
+        "serialized source: {serialized}"
+    );
+}
+
+#[test]
+fn nested_objects_arrays_and_each_keep_component_paths_unique_and_roundtrip() {
+    let library = load_validated_library();
+    let source = r#"items = [1, 2]
+left = Text("L")
+right = Text("R")
+top = Text("T")
+card = Text("Card")
+root = Table([Col("mixed", [{outer: {a: left, b: right}, list: [top, left]}, @Each(items, "item", {card: card, right: right})])])
+"#;
+    let snapshot = parse(source, &library);
+    let paths = assert_unique_component_paths(&snapshot);
+    assert_eq!(paths.len(), 10, "component instances: {paths:?}");
+    for path in &paths {
+        assert!(path.starts_with("root"), "non-root path: {path}");
+    }
+
+    let serialized = serialize(&snapshot, &library);
+    assert!(
+        !serialized.contains("left_2")
+            && !serialized.contains("right_2")
+            && !serialized.contains("top_2")
+            && !serialized.contains("card_2"),
+        "repeated identical named components must share their statement: {serialized}"
+    );
+    let reparsed = parse(&serialized, &library);
+    assert_eq!(
+        reparsed.evaluated_tree().root(),
+        snapshot.evaluated_tree().root(),
+        "serialized source: {serialized}"
+    );
+    assert_unique_component_paths(&reparsed);
+    assert_eq!(
+        statement_names(&reparsed),
+        ["root", "left", "right", "top", "card"],
+        "serialized source: {serialized}"
     );
 }

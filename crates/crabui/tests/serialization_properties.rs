@@ -243,3 +243,83 @@ proptest! {
         prop_assert_eq!(reparsed.state_defaults(), snapshot.state_defaults());
     }
 }
+
+fn collect_component_paths(node: &Node, paths: &mut Vec<String>) {
+    match node {
+        Node::Component(component) => {
+            paths.push(component.path().as_str().to_owned());
+            for prop in component.props() {
+                collect_component_paths(prop.value(), paths);
+            }
+        }
+        Node::Array(items) => {
+            for item in items {
+                collect_component_paths(item, paths);
+            }
+        }
+        Node::Object(entries) => {
+            for (_, value) in entries {
+                collect_component_paths(value, paths);
+            }
+        }
+        Node::Action(action) => {
+            for call in action.calls() {
+                for argument in call.args() {
+                    collect_component_paths(argument, paths);
+                }
+            }
+        }
+        Node::Value(_) | Node::Binding(_) => {}
+        _ => {}
+    }
+}
+
+proptest! {
+    #[test]
+    fn named_components_in_object_entries_roundtrip_with_unique_paths(
+        left_text in any::<String>(),
+        right_text in any::<String>(),
+        top_text in any::<String>(),
+        nested in any::<bool>(),
+        each_len in 0usize..4,
+    ) {
+        let library = load_validated_library();
+        let left_literal = serde_json::to_string(&left_text).expect("JSON string literal");
+        let right_literal = serde_json::to_string(&right_text).expect("JSON string literal");
+        let top_literal = serde_json::to_string(&top_text).expect("JSON string literal");
+        let data = if nested {
+            "{outer: {a: left, b: right}, list: [top, left]}".to_owned()
+        } else {
+            "{a: left, b: right}".to_owned()
+        };
+        let items = (0..each_len)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            "items = [{items}]\nleft = Text({left_literal})\nright = Text({right_literal})\ntop = Text({top_literal})\ncard = Text(\"card\")\nroot = Table([Col(\"h\", [{data}, @Each(items, \"item\", {{card: card, right: right}})])])\n"
+        );
+        let snapshot = parse(&source, &library);
+        let mut paths = Vec::new();
+        if let Some(root) = snapshot.evaluated_tree().root() {
+            collect_component_paths(root, &mut paths);
+        }
+        let unique: std::collections::HashSet<&str> =
+            paths.iter().map(String::as_str).collect();
+        prop_assert_eq!(paths.len(), unique.len(), "duplicate paths: {:?}", paths);
+
+        let serialized = serialize(&snapshot, &library);
+        prop_assert_eq!(&serialized, &serialize(&snapshot, &library));
+        let reparsed = parse(&serialized, &library);
+        prop_assert_eq!(canonical_root(&reparsed), canonical_root(&snapshot));
+        prop_assert_eq!(reparsed.evaluated_tree().root(), snapshot.evaluated_tree().root());
+        prop_assert_eq!(reparsed.state_defaults(), snapshot.state_defaults());
+        let names: Vec<&str> = reparsed
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect();
+        let unique_names: std::collections::HashSet<&str> = names.iter().copied().collect();
+        prop_assert_eq!(unique_names.len(), names.len());
+    }
+}
