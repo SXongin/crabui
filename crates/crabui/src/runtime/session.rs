@@ -779,16 +779,10 @@ impl Session {
         mut next_request_id: u64,
     ) -> RuntimeOutcome {
         let program = Arc::clone(&self.runtime_program);
+        let form_path = form_index.map(|index| analysis.forms[index].instance_path.clone());
         let mut effects = Vec::new();
         let mut events = Vec::new();
         let mut diagnostics = Vec::new();
-        let event_context = |working: &PersistedMessageState| match form_index {
-            Some(index) => (
-                analysis.forms[index].name.clone(),
-                analysis.form_event_state(index, working),
-            ),
-            None => (None, analysis.page_event_state(working)),
-        };
         for (index, step) in steps.iter().enumerate() {
             match step {
                 ActionStep::Set(step) => {
@@ -920,7 +914,13 @@ impl Session {
                     }
                 }
                 ActionStep::ContinueConversation { message, context } => {
-                    let (form_name, form_state) = event_context(&working);
+                    let (form_name, form_state) = self.event_context(
+                        location,
+                        form_path.as_ref(),
+                        &working,
+                        &working_queries,
+                        &working_mutations,
+                    );
                     events.push(HostEvent::new(
                         HostEventKind::ContinueConversation {
                             message: message.clone(),
@@ -931,7 +931,13 @@ impl Session {
                     ));
                 }
                 ActionStep::OpenUrl { url } => {
-                    let (form_name, form_state) = event_context(&working);
+                    let (form_name, form_state) = self.event_context(
+                        location,
+                        form_path.as_ref(),
+                        &working,
+                        &working_queries,
+                        &working_mutations,
+                    );
                     events.push(HostEvent::new(
                         HostEventKind::OpenUrl { url: url.clone() },
                         form_name,
@@ -939,7 +945,13 @@ impl Session {
                     ));
                 }
                 ActionStep::CustomAction { name, params } => {
-                    let (form_name, form_state) = event_context(&working);
+                    let (form_name, form_state) = self.event_context(
+                        location,
+                        form_path.as_ref(),
+                        &working,
+                        &working_queries,
+                        &working_mutations,
+                    );
                     events.push(HostEvent::new(
                         HostEventKind::CustomAction {
                             name: name.clone(),
@@ -1028,6 +1040,34 @@ impl Session {
         seed.query_results = queries.latest_results();
         seed.mutation_results = mutations.latest_results();
         seed
+    }
+
+    /// Projects the form name and state snapshot for one host event from the
+    /// evaluated tree as of the current action step, so earlier writes in the
+    /// same plan are reflected in conditional fields, bindings, and values.
+    fn event_context(
+        &self,
+        location: &InstancePath,
+        form_path: Option<&InstancePath>,
+        working: &PersistedMessageState,
+        working_queries: &QueryRuntime,
+        working_mutations: &MutationRuntime,
+    ) -> (Option<String>, Object) {
+        let seed = self.eval_seed(working, working_queries, working_mutations);
+        let program = parse_program(&self.library, &self.config, &self.source, &seed);
+        let analysis = Analysis::new(program.evaluated_tree(), &self.config.profile);
+        let form_index = form_path.and_then(|path| {
+            analysis
+                .form_index(path)
+                .or_else(|| analysis.nearest_form_for(location))
+        });
+        match form_index {
+            Some(index) => (
+                analysis.forms[index].name.clone(),
+                analysis.form_event_state(index, working),
+            ),
+            None => (None, analysis.page_event_state(working)),
+        }
     }
 
     fn commit_streaming(&mut self, program: ProgramSnapshot) -> RuntimeOutcome {

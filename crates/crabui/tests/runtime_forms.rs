@@ -429,6 +429,82 @@ pageSend = Button("Page", @ToAssistant("Page"))
     assert_eq!(note_entry.get("componentType"), Some(&string("input")));
 }
 
+#[test]
+fn form_events_project_conditional_fields_and_names_after_set_and_reset_in_plan() {
+    let runtime = reference_runtime();
+    let source = r#"$show = true
+$old = "old value"
+$new = ""
+root = Stack([ticket])
+ticket = Form($show ? "oldForm" : "newForm", [$show ? oldField : newField, send])
+oldField = Input("oldField", "Old", $old)
+newField = Input("newField", "New", $new)
+send = Button("Send", Action([@Set($show, false), @Set($new, "fresh"), @ToAssistant("after set"), @Reset($show), @ToAssistant("after reset")]))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let send = button_path_by_label(&session, "Send");
+    let outcome = session.dispatch(Command::TriggerAction { component: send });
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.events.len(), 2);
+
+    let after_set = &outcome.events[0];
+    assert_eq!(after_set.form_name(), Some("newForm"));
+    assert_eq!(
+        after_set.form_state().keys().collect::<Vec<_>>(),
+        ["newField"]
+    );
+    let new_entry = match after_set.form_state().get("newField") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected field entry, got {other:?}"),
+    };
+    assert_eq!(new_entry.get("value"), Some(&string("fresh")));
+    assert_eq!(new_entry.get("componentType"), Some(&string("input")));
+
+    let after_reset = &outcome.events[1];
+    assert_eq!(after_reset.form_name(), Some("oldForm"));
+    assert_eq!(
+        after_reset.form_state().keys().collect::<Vec<_>>(),
+        ["oldField"]
+    );
+    let old_entry = match after_reset.form_state().get("oldField") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected field entry, got {other:?}"),
+    };
+    assert_eq!(old_entry.get("value"), Some(&string("old value")));
+    assert_eq!(old_entry.get("componentType"), Some(&string("input")));
+}
+
+#[test]
+fn page_events_project_conditional_fields_after_set_in_plan() {
+    let runtime = reference_runtime();
+    let source = r#"$show = true
+$old = "old value"
+$new = ""
+root = Stack([$show ? oldField : newField, send])
+oldField = Input("oldField", "Old", $old)
+newField = Input("newField", "New", $new)
+send = Button("Send", Action([@Set($show, false), @Set($new, "fresh"), @ToAssistant("after set")]))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let send = button_path_by_label(&session, "Send");
+    let outcome = session.dispatch(Command::TriggerAction { component: send });
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.events.len(), 1);
+    let event = &outcome.events[0];
+    assert_eq!(event.form_name(), None);
+    assert_eq!(
+        event.form_state().keys().collect::<Vec<_>>(),
+        ["$show", "$old", "$new", "newField"]
+    );
+    let new_entry = match event.form_state().get("newField") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected field entry, got {other:?}"),
+    };
+    assert_eq!(new_entry.get("value"), Some(&string("fresh")));
+}
+
 fn form_action_runtime_with_descriptor() -> Runtime {
     let profile = RuntimeProfile::new()
         .with_form_component_action("Form", "name", "action")
