@@ -64,18 +64,18 @@ fn lines_of(text: &str) -> Vec<Line> {
     lines
 }
 
-fn update_double_string(byte: u8, in_double: &mut bool, escaped: &mut bool) {
-    if !*in_double {
-        if byte == b'"' {
-            *in_double = true;
+fn update_quote_state(byte: u8, active_quote: &mut Option<u8>, escaped: &mut bool) {
+    if let Some(active) = *active_quote {
+        if *escaped {
             *escaped = false;
+        } else if byte == b'\\' {
+            *escaped = true;
+        } else if byte == active {
+            *active_quote = None;
         }
-    } else if *escaped {
+    } else if byte == b'"' || byte == b'\'' {
+        *active_quote = Some(byte);
         *escaped = false;
-    } else if byte == b'\\' {
-        *escaped = true;
-    } else if byte == b'"' {
-        *in_double = false;
     }
 }
 
@@ -95,7 +95,7 @@ fn extract_fences(text: &str, map: &[usize]) -> (String, Vec<usize>) {
 
     let mut fences: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut current: Option<Vec<(usize, usize)>> = None;
-    let mut in_double = false;
+    let mut active_quote: Option<u8> = None;
     let mut escaped = false;
 
     for line in &lines {
@@ -103,16 +103,17 @@ fn extract_fences(text: &str, map: &[usize]) -> (String, Vec<usize>) {
         if current.is_none() {
             if content.starts_with("```") {
                 current = Some(Vec::new());
-                in_double = false;
+                active_quote = None;
                 escaped = false;
             }
             continue;
         }
-        if !in_double && content.starts_with("```") {
+        // language.md §1.2: only double-quoted strings shield fence lines.
+        if active_quote != Some(b'"') && content.starts_with("```") {
             if let Some(contents) = current.take() {
                 fences.push(contents);
             }
-            in_double = false;
+            active_quote = None;
             escaped = false;
             continue;
         }
@@ -120,10 +121,10 @@ fn extract_fences(text: &str, map: &[usize]) -> (String, Vec<usize>) {
             contents.push((line.start, line.end));
         }
         for &byte in content.as_bytes() {
-            update_double_string(byte, &mut in_double, &mut escaped);
+            update_quote_state(byte, &mut active_quote, &mut escaped);
         }
         for &byte in text.as_bytes()[line.end..line.newline_end].iter() {
-            update_double_string(byte, &mut in_double, &mut escaped);
+            update_quote_state(byte, &mut active_quote, &mut escaped);
         }
     }
     if let Some(contents) = current {

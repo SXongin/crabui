@@ -96,6 +96,99 @@ fn single_quoted_strings_do_not_shield_fence_lines_per_language_md() {
 }
 
 #[test]
+fn double_quote_inside_single_quoted_string_does_not_shield_closing_fence() {
+    let library = load_validated_library();
+    let source = r#"```openui
+root = Stack([Text('say "')])
+```
+noise = 1
+"#;
+    let snapshot = parse(source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"],
+        "only the fenced program should be parsed"
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("say \"".to_owned())))
+    );
+}
+
+#[test]
+fn fence_scanner_tracks_both_quote_kinds_and_escapes() {
+    let library = load_validated_library();
+
+    let double_with_single =
+        "```openui\nroot = Stack([Text(\"it's\n```\nstill text\")])\n```\nnoise = 1\n";
+    let snapshot = parse(double_with_single, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String(
+            "it's\n```\nstill text".to_owned()
+        )))
+    );
+
+    let escaped_single = r#"```openui
+root = Stack([Text('it\'s "ok"')])
+```
+noise = 1
+"#;
+    let snapshot = parse(escaped_single, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("it's \"ok\"".to_owned())))
+    );
+
+    let escaped_double = r#"```openui
+root = Stack([Text("it's \"quoted\"")])
+```
+noise = 1
+"#;
+    let snapshot = parse(escaped_double, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("it's \"quoted\"".to_owned())))
+    );
+}
+
+#[test]
 fn multiline_double_quoted_strings_shield_fence_lines() {
     let library = load_validated_library();
     let source = "```openui\nroot = Stack([Text(\"before\n```\nafter\")])\n```\n";
