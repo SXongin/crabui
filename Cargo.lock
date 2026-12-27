@@ -64,6 +64,10 @@ version = "0.0.1"
 [[package]]
 name = "crabui-channel-feishu"
 version = "0.0.1"
+dependencies = [
+ "crabui",
+ "serde_json",
+]
 
 [[package]]
 name = "crabui-cli"
