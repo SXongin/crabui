@@ -67,7 +67,8 @@ fn feishu_profile_maps_form_and_all_five_field_components() {
         assert_eq!(field.rules_prop(), None, "{}", field.component());
         assert_eq!(field.name_prop(), "", "{}", field.component());
     }
-    assert!(profile.triggers().is_empty());
+    assert_eq!(profile.triggers().len(), 1);
+    assert_eq!(profile.trigger_action("Button"), Some("action"));
     assert_eq!(profile, feishu_profile());
     assert_eq!(RuntimeProfile::default(), RuntimeProfile::new());
 }

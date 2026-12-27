@@ -12,9 +12,10 @@ use crabui::{FieldComponentProfile, FormComponentProfile, RuntimeProfile};
 /// derives its name from its bound `$variable` without the leading `$`, with
 /// `value` as the reactive prop, no validation-rule prop, `label` as its label
 /// prop (or `name` for `Select`), and `options` as the selectable options
-/// metadata for `Select`.
+/// metadata for `Select`. `Button` maps its `action` prop as a trigger action.
 pub fn feishu_profile() -> RuntimeProfile {
     RuntimeProfile::new()
+        .with_trigger_action("Button", "action")
         .with_form(
             FormComponentProfile::new("Form", "title")
                 .with_action_prop("action")
