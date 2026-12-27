@@ -283,9 +283,11 @@ pub(crate) enum Resolution {
 ///
 /// Superseded query requests are classified from the id itself: a query id
 /// encodes its owning state serial and request generation, while bookkeeping
-/// holds only the live states and the highest allocated serial. That makes
-/// stale discard bounded by live query-state count without ever evicting an
-/// old request id into the unknown diagnostic path.
+/// holds the live states, the highest allocated serial, and each retired
+/// serial's highest issued generation. That makes stale discard bounded by
+/// live plus retired query-state history without ever evicting an issued
+/// request id into the unknown diagnostic path or accepting a forged future
+/// generation as stale.
 #[derive(Debug, Clone)]
 pub(crate) struct QueryRuntime {
     states: Vec<QueryRuntimeState>,
@@ -293,6 +295,9 @@ pub(crate) struct QueryRuntime {
     /// Highest query-state serial ever allocated in this session, including
     /// states retired by source edits or aborts.
     last_serial: u64,
+    /// Highest issued request generation for each retired query-state serial,
+    /// bounded by retired query states rather than by request or refresh count.
+    retired_generations: BTreeMap<u64, u64>,
 }
 
 impl QueryRuntime {
@@ -301,16 +306,26 @@ impl QueryRuntime {
             states: Vec::new(),
             pending: BTreeMap::new(),
             last_serial: 0,
+            retired_generations: BTreeMap::new(),
         }
     }
 
     /// Resets live query states after an abort while keeping the serial
     /// high-watermark so previously emitted request ids stay stale forever.
     pub(crate) fn reset_preserving_serials(&self) -> Self {
+        let mut retired_generations = self.retired_generations.clone();
+        for state in &self.states {
+            record_retired_generation(
+                &mut retired_generations,
+                state.serial,
+                state.request_generation,
+            );
+        }
         Self {
             states: Vec::new(),
             pending: BTreeMap::new(),
             last_serial: self.last_serial,
+            retired_generations,
         }
     }
 
@@ -390,6 +405,11 @@ impl QueryRuntime {
             if let Some(request_id) = disposed.pending_request {
                 self.pending.remove(&request_id);
             }
+            record_retired_generation(
+                &mut self.retired_generations,
+                disposed.serial,
+                disposed.request_generation,
+            );
         }
         self.states = states;
 
@@ -481,10 +501,9 @@ impl QueryRuntime {
             .iter()
             .position(|state| state.serial == decoded.serial)
         else {
-            return if decoded.serial <= self.last_serial {
-                Resolution::Stale
-            } else {
-                Resolution::Unknown
+            return match self.retired_generations.get(&decoded.serial) {
+                Some(&issued) if decoded.generation <= issued => Resolution::Stale,
+                _ => Resolution::Unknown,
             };
         };
         let state = &self.states[index];
@@ -587,6 +606,11 @@ impl QueryRuntime {
             self.pending.remove(&old_request);
         }
         if self.states[index].request_generation >= MAX_ENCODED_GENERATION {
+            record_retired_generation(
+                &mut self.retired_generations,
+                self.states[index].serial,
+                self.states[index].request_generation,
+            );
             let serial = self.allocate_serial();
             self.states[index].serial = serial;
             self.states[index].request_generation = 0;
@@ -695,6 +719,15 @@ pub(crate) fn query_limit_diagnostics(
         );
     }
     deduplicated
+}
+
+fn record_retired_generation(
+    retired_generations: &mut BTreeMap<u64, u64>,
+    serial: u64,
+    generation: u64,
+) {
+    let issued = retired_generations.entry(serial).or_insert(0);
+    *issued = (*issued).max(generation);
 }
 
 fn dependency_snapshot(dependencies: &[String], values: &Object) -> Object {

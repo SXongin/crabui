@@ -36,6 +36,10 @@ fn object(entries: Vec<(&str, Value)>) -> Object {
     object
 }
 
+fn query_request_id(serial: u64, generation: u64) -> RequestId {
+    RequestId::new((1u64 << 63) | (serial << 32) | generation)
+}
+
 fn tool_calls(outcome: &crabui::RuntimeOutcome) -> Vec<&ToolRequest> {
     outcome
         .effects
@@ -1586,6 +1590,97 @@ fn unresolved_repeated_refreshes_keep_old_stale_ids_silent_without_eviction() {
     assert_eq!(repeated_live.diagnostics[0].code(), "runtime-error");
     assert_eq!(session.snapshot(), &after_live);
     assert_eq!(session.persisted_state(), persisted_before);
+}
+
+#[test]
+fn retired_query_serial_forged_future_generation_is_unknown_while_issued_stays_stale() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listTickets\", {}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let issued_id = tool_calls(&open)[0].request_id();
+    assert_eq!(issued_id, query_request_id(1, 1));
+
+    let removed = session.replace_source("root = Stack([Text(\"gone\")])\n");
+    let after_removed = session.snapshot().clone();
+
+    // A never-issued future generation for the retired serial is a forged id,
+    // not a stale request, even though its serial is below the high-watermark.
+    let forged = session.dispatch(Command::ResolveTool {
+        request_id: query_request_id(1, 2),
+        outcome: ToolOutcome::Success(error_row(b"ForgedRetired")),
+    });
+    assert_eq!(forged.revision, removed.revision);
+    assert!(forged.effects.is_empty());
+    assert!(forged.events.is_empty());
+    assert_eq!(forged.diagnostics.len(), 1);
+    assert_eq!(
+        forged.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(forged.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &after_removed);
+
+    // The generation that was actually issued stays a silent stale discard
+    // forever after the query is removed.
+    for body in [b"StaleRetired".as_slice(), b"Again".as_slice()] {
+        let stale = session.dispatch(Command::ResolveTool {
+            request_id: issued_id,
+            outcome: ToolOutcome::Success(error_row(body)),
+        });
+        assert_eq!(stale.revision, removed.revision);
+        assert!(stale.effects.is_empty());
+        assert!(stale.events.is_empty());
+        assert!(stale.diagnostics.is_empty(), "{:?}", stale.diagnostics);
+        assert_eq!(session.snapshot(), &after_removed);
+    }
+
+    // Re-adding the query allocates a fresh serial and a new live request.
+    let readded = session.replace_source(source);
+    let fresh_id = tool_calls(&readded)[0].request_id();
+    assert_eq!(fresh_id, query_request_id(2, 1));
+    let after_readd = session.snapshot().clone();
+
+    // Both the retired serial's future generation and the live serial's
+    // future generation remain diagnostic no-ops.
+    for forged_id in [query_request_id(1, 2), query_request_id(2, 2)] {
+        let forged = session.dispatch(Command::ResolveTool {
+            request_id: forged_id,
+            outcome: ToolOutcome::Success(error_row(b"ForgedFuture")),
+        });
+        assert_eq!(forged.revision, readded.revision);
+        assert!(forged.effects.is_empty());
+        assert!(forged.events.is_empty());
+        assert_eq!(forged.diagnostics.len(), 1);
+        assert_eq!(
+            forged.diagnostics[0].source(),
+            crabui::DiagnosticSource::Runtime
+        );
+        assert_eq!(forged.diagnostics[0].code(), "runtime-error");
+        assert_eq!(session.snapshot(), &after_readd);
+    }
+
+    // The retired serial's issued generation is still silent stale.
+    let stale_after_readd = session.dispatch(Command::ResolveTool {
+        request_id: issued_id,
+        outcome: ToolOutcome::Success(error_row(b"StaleReadded")),
+    });
+    assert_eq!(stale_after_readd.revision, readded.revision);
+    assert!(stale_after_readd.effects.is_empty());
+    assert!(stale_after_readd.events.is_empty());
+    assert!(
+        stale_after_readd.diagnostics.is_empty(),
+        "{:?}",
+        stale_after_readd.diagnostics
+    );
+    assert_eq!(session.snapshot(), &after_readd);
+
+    let live = session.dispatch(Command::ResolveTool {
+        request_id: fresh_id,
+        outcome: ToolOutcome::Success(error_row(b"Fresh")),
+    });
+    assert_eq!(live.revision, readded.revision + 1);
+    assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+    assert_eq!(text_at(&session, "root.children[0]"), Some(string("Fresh")));
 }
 
 #[test]
