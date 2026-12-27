@@ -7,7 +7,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticSource, codes};
 use crate::library::{
     ValidatedAction, ValidatedComponent, ValidatedFunction, ValidatedLibrary, ValidatedProp,
 };
-use crate::value::{Object, Value};
+use crate::value::{MAX_JSON_NESTING_DEPTH, Object, Value};
 
 use super::builtins;
 use super::custom::CustomFunctions;
@@ -1622,7 +1622,21 @@ impl Evaluator<'_> {
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| implementation.call(&evaluated)));
         let node = match outcome {
             Ok(Ok(value)) => {
-                if value_matches_schema(self.library, &function.returns_schema, &value) {
+                if !value_within_nesting_depth(&value) {
+                    drop_value_iteratively(value);
+                    self.push_deferred_diagnostic(
+                        ctx,
+                        Diagnostic::new(
+                            DiagnosticSource::Runtime,
+                            codes::RUNTIME_ERROR,
+                            format!(
+                                "custom function @{} returned a value nested deeper than the supported limit",
+                                function.name
+                            ),
+                        ),
+                    );
+                    ops::null_value()
+                } else if value_matches_schema(self.library, &function.returns_schema, &value) {
                     Node::Value(value)
                 } else {
                     self.push_deferred_diagnostic(
@@ -2478,6 +2492,49 @@ fn binding_target(expr: &Expr) -> Option<&str> {
         Expr::Binding { name, .. } => Some(name.as_str()),
         Expr::Group(inner) => binding_target(inner),
         _ => None,
+    }
+}
+
+fn value_within_nesting_depth(value: &Value) -> bool {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((value, depth)) = stack.pop() {
+        match value {
+            Value::Array(items) => {
+                if depth >= MAX_JSON_NESTING_DEPTH {
+                    return false;
+                }
+                let child_depth = depth + 1;
+                for item in items {
+                    stack.push((item, child_depth));
+                }
+            }
+            Value::Object(object) => {
+                if depth >= MAX_JSON_NESTING_DEPTH {
+                    return false;
+                }
+                let child_depth = depth + 1;
+                for (_, child) in object {
+                    stack.push((child, child_depth));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn drop_value_iteratively(value: Value) {
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(object) => {
+                for (_, child) in object {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

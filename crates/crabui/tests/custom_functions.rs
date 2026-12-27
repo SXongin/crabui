@@ -820,6 +820,12 @@ fn library_with_constrained_return_schemas() -> crabui::ValidatedLibrary {
                 "type": "integer"
             }),
         ),
+        (
+            "DeepArray",
+            serde_json::json!({
+                "type": "array"
+            }),
+        ),
     ];
     for (name, returns) in functions {
         value["schema"]["functions"][name] = serde_json::json!({
@@ -1167,4 +1173,69 @@ fn custom_function_return_schema_integer_requires_integral_values() {
             .iter()
             .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
     );
+}
+
+#[test]
+fn custom_function_deep_returns_are_bounded_before_builtins() {
+    let library = library_with_constrained_return_schemas();
+    let source = "$deep = @DeepArray()\n$rounded = @Round(@DeepArray())\n$each = @Each(@DeepArray(), \"t\", t)\n$filtered = @Filter(@DeepArray(), \"\", \"==\")\nroot = Stack([Text(\"ok\")])\n";
+
+    let mut too_deep = CustomFunctions::new();
+    too_deep.insert("DeepArray", |_args: &[Value]| {
+        let mut value = Value::Null;
+        for _ in 0..10_000 {
+            value = Value::Array(vec![value]);
+        }
+        Ok(value)
+    });
+    let snapshot = parse_with_functions(source, &library, &too_deep);
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION),
+        "deep return must not abort evaluation: {:?}",
+        snapshot.diagnostics()
+    );
+    let runtime_error = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .expect("deep custom-function return reports runtime-error");
+    assert_eq!(runtime_error.source(), DiagnosticSource::Runtime);
+    assert_eq!(snapshot.state_defaults().get("$deep"), Some(&Value::Null));
+    assert_eq!(
+        snapshot.state_defaults().get("$each"),
+        Some(&Value::Array(Vec::new()))
+    );
+    assert_eq!(
+        snapshot.state_defaults().get("$filtered"),
+        Some(&Value::Array(Vec::new()))
+    );
+    let repeat = parse_with_functions(source, &library, &too_deep);
+    assert_eq!(snapshot, repeat);
+    let serialized = crabui::serialize(&snapshot, &library);
+    assert!(serialized.contains("$deep = null"), "{serialized}");
+
+    let depth = crabui::value::MAX_JSON_NESTING_DEPTH;
+    let mut bounded = CustomFunctions::new();
+    bounded.insert("DeepArray", move |_args: &[Value]| {
+        let mut value = Value::from_f64(1.5);
+        for _ in 0..depth {
+            value = Value::Array(vec![value]);
+        }
+        Ok(value)
+    });
+    let bounded_source = "$v = @Round(@DeepArray())\nroot = Stack([Text(\"ok\")])\n";
+    let bounded_snapshot = parse_with_functions(bounded_source, &library, &bounded);
+    assert!(
+        bounded_snapshot.diagnostics().is_empty(),
+        "depth at bound must be accepted: {:?}",
+        bounded_snapshot.diagnostics()
+    );
+    let mut expected = Value::from_f64(2.0);
+    for _ in 0..depth {
+        expected = Value::Array(vec![expected]);
+    }
+    assert_eq!(bounded_snapshot.state_defaults().get("$v"), Some(&expected));
 }
