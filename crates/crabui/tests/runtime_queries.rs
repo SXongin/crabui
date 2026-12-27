@@ -127,3 +127,313 @@ fn ready_emits_query_tool_calls_in_source_order_and_resolves_success() {
     let _ = number(0.0);
     let _: RequestId = requests[0].request_id();
 }
+
+#[test]
+fn missing_query_tool_fails_immediately_with_ordered_catalog_hint_and_defaults() {
+    let runtime = runtime_with_tools(&["Search", "listTickets", "summarize"]);
+    let source = "root = Stack([Text(tickets.rows[0].title)])\ntickets = Query(\"listtickets\", {status: \"open\"}, {rows: [{title: \"default\"}]})\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.revision, 0);
+    assert!(tool_calls(&open).is_empty());
+    assert_eq!(open.effects.len(), 0);
+    assert_eq!(session.snapshot().diagnostics(), &open.diagnostics);
+    let diagnostic = &open.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Query);
+    assert_eq!(diagnostic.code(), "tool-not-found");
+    assert_eq!(diagnostic.statement_id(), Some("tickets"));
+    assert_eq!(diagnostic.tool_name(), Some("listtickets"));
+    let hint = diagnostic.hint().expect("hint");
+    let search = hint.find("Search").expect("Search in hint");
+    let list = hint.find("listTickets").expect("listTickets in hint");
+    let summarize = hint.find("summarize").expect("summarize in hint");
+    assert!(search < list && list < summarize, "hint must keep catalog order: {hint}");
+
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(!status.loading());
+    assert!(!status.refetching());
+    assert_eq!(status.errors(), &open.diagnostics);
+    let Value::Object(data) = status.data() else {
+        panic!("expected defaults, got {:?}", status.data());
+    };
+    assert_eq!(
+        data.get("rows"),
+        Some(&Value::Array(vec![Value::Object(object(vec![
+            ("title", string("default"))
+        ]))]))
+    );
+}
+
+#[test]
+fn resolving_unknown_or_already_resolved_request_ids_is_a_diagnostic_noop() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "root = Stack([Text(\"ok\")])\ntickets = Query(\"listTickets\", {}, {})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let request_id = tool_calls(&open)[0].request_id();
+
+    let unknown = session.dispatch(Command::ResolveTool {
+        request_id: RequestId::new(999),
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(unknown.revision, 0);
+    assert_eq!(unknown.diagnostics.len(), 1);
+    assert_eq!(unknown.diagnostics[0].source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(unknown.diagnostics[0].code(), "runtime-error");
+
+    let before = session.snapshot().clone();
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("rows", Value::Array(vec![]))]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert!(resolved.diagnostics.is_empty(), "{:?}", resolved.diagnostics);
+
+    let repeated = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("rows", Value::Array(vec![]))]))),
+    });
+    assert_eq!(repeated.revision, 1);
+    assert_eq!(repeated.diagnostics.len(), 1);
+    assert_eq!(repeated.diagnostics[0].source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
+    assert_ne!(session.snapshot(), &before);
+    assert_eq!(session.snapshot().revision(), 1);
+}
+
+fn text_at(session: &crabui::Session, path: &str) -> Option<Value> {
+    fn walk(node: &crabui::Node, path: &str) -> Option<Value> {
+        match node {
+            crabui::Node::Component(component) => {
+                if component.path().as_str() == path {
+                    return match component.prop("text") {
+                        Some(crabui::Node::Value(value)) => Some(value.clone()),
+                        _ => None,
+                    };
+                }
+                component
+                    .props()
+                    .iter()
+                    .find_map(|prop| walk(prop.value(), path))
+            }
+            crabui::Node::Array(items) => items.iter().find_map(|item| walk(item, path)),
+            crabui::Node::Object(entries) => entries.iter().find_map(|(_, value)| walk(value, path)),
+            _ => None,
+        }
+    }
+    session
+        .snapshot()
+        .evaluated_tree()
+        .root()
+        .and_then(|root| walk(root, path))
+}
+
+#[test]
+fn literal_query_dependencies_refetch_and_referenced_state_does_not() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "$status = \"open\"\n$other = \"a\"\nroot = Stack([statusField, otherField, go, Text(tickets.rows[0].title)])\nstatusField = Input(\"status\", \"Status\", $status)\notherField = Input(\"other\", \"Other\", $other)\ngo = Button(\"Go\", Action([@Run(tickets), @ToAssistant(\"after\")]))\ntickets = Query(\"listTickets\", {status: $status, filter: helper}, {rows: [{title: \"default\"}]})\nhelper = $other\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let first = tool_calls(&open);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].arguments().get("status"), Some(&string("open")));
+    assert_eq!(first[0].arguments().get("filter"), Some(&string("a")));
+    let first_id = first[0].request_id();
+    assert_eq!(text_at(&session, "root.children[3]"), Some(string("default")));
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id: first_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![(
+            "rows",
+            Value::Array(vec![Value::Object(object(vec![("title", string("One"))]))]),
+        )]))),
+    });
+    assert_eq!(resolved.revision, 1);
+    assert_eq!(text_at(&session, "root.children[3]"), Some(string("One")));
+
+    // `$other` is reached through the `helper` statement, not written
+    // literally in the Query args, so it must not refetch.
+    let other_changed = session.dispatch(Command::FieldChange {
+        target: "root.children[1]".parse().expect("path"),
+        value: string("b"),
+    });
+    assert_eq!(other_changed.revision, 2);
+    assert!(other_changed.effects.is_empty(), "{:?}", other_changed.effects);
+    assert_eq!(session.snapshot().query_status("tickets").expect("status").generation(), 1);
+
+    // `@Run(tickets)` forces a fetch with current state and the remaining
+    // action step still runs in the same outcome.
+    let ran = session.dispatch(Command::TriggerAction {
+        component: "root.children[2]".parse().expect("path"),
+    });
+    assert_eq!(ran.revision, 3);
+    let ran_calls = tool_calls(&ran);
+    assert_eq!(ran_calls.len(), 1);
+    assert_eq!(ran_calls[0].arguments().get("status"), Some(&string("open")));
+    assert_eq!(ran_calls[0].arguments().get("filter"), Some(&string("b")));
+    assert_eq!(ran.events.len(), 1);
+    assert_eq!(
+        ran.events[0].kind(),
+        &crabui::HostEventKind::ContinueConversation {
+            message: "after".to_owned(),
+            context: None,
+        }
+    );
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(status.loading());
+    assert!(status.refetching());
+    assert_eq!(status.data().clone(), Value::Object(object(vec![(
+        "rows",
+        Value::Array(vec![Value::Object(object(vec![("title", string("One"))]))]),
+    )])));
+    assert_eq!(text_at(&session, "root.children[3]"), Some(string("One")));
+
+    // Changing a literal dependency refetches in that revision.
+    let status_changed = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("closed"),
+    });
+    assert_eq!(status_changed.revision, 4);
+    let refetch = tool_calls(&status_changed);
+    assert_eq!(refetch.len(), 1);
+    assert_eq!(refetch[0].arguments().get("status"), Some(&string("closed")));
+    assert_eq!(refetch[0].arguments().get("filter"), Some(&string("b")));
+    assert_eq!(text_at(&session, "root.children[3]"), Some(string("One")));
+    assert!(session.snapshot().query_status("tickets").expect("status").refetching());
+}
+
+#[test]
+fn reserved_query_metadata_keys_are_unreadable_from_expressions() {
+    let runtime = reference_runtime();
+    let source = "root = Stack([Text(tickets.__openui_loading == null ? \"blocked\" : \"leaked\"), Text(tickets.__openui_refetching == null ? \"blocked\" : \"leaked\"), Text(tickets.__openui_errors == null ? \"blocked\" : \"leaked\")])\ntickets = Query(\"listTickets\", {}, {rows: []})\n";
+    let (session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert_eq!(open.diagnostics.len(), 1);
+    assert_eq!(
+        text_at(&session, "root.children[0]"),
+        Some(string("blocked"))
+    );
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("blocked"))
+    );
+    assert_eq!(
+        text_at(&session, "root.children[2]"),
+        Some(string("blocked"))
+    );
+}
+
+fn error_row(body: &[u8]) -> Value {
+    Value::Object(object(vec![(
+        "rows",
+        Value::Array(vec![Value::Object(object(vec![(
+            "title",
+            string(std::str::from_utf8(body).unwrap_or("bad")),
+        )]))]),
+    )]))
+}
+
+#[test]
+fn stale_generations_are_discarded_and_tool_errors_keep_last_good_data() {
+    let runtime = runtime_with_tools(&["listTickets"]);
+    let source = "$status = \"open\"\nroot = Stack([statusField, Text(tickets.rows[0].title)])\nstatusField = Input(\"status\", \"Status\", $status)\ntickets = Query(\"listTickets\", {status: $status}, {rows: [{title: \"default\"}]})\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let first = tool_calls(&open)[0].request_id();
+    let loaded = session.dispatch(Command::ResolveTool {
+        request_id: first,
+        outcome: ToolOutcome::Success(error_row(b"One")),
+    });
+    assert_eq!(loaded.revision, 1);
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("One")));
+
+    let second_outcome = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("closed"),
+    });
+    let second = tool_calls(&second_outcome)[0].request_id();
+    assert_eq!(second_outcome.revision, 2);
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("One")));
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(status.loading());
+    assert!(status.refetching());
+
+    let third_outcome = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("archived"),
+    });
+    let third = tool_calls(&third_outcome)[0].request_id();
+    assert_eq!(third_outcome.revision, 3);
+    assert_ne!(second, third);
+
+    let before_stale = session.snapshot().clone();
+    let stale = session.dispatch(Command::ResolveTool {
+        request_id: second,
+        outcome: ToolOutcome::Success(error_row(b"Stale")),
+    });
+    assert_eq!(stale.revision, 3);
+    assert!(stale.effects.is_empty());
+    assert!(stale.events.is_empty());
+    assert!(stale.diagnostics.is_empty());
+    assert_eq!(session.snapshot(), &before_stale);
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("One")));
+
+    let failed = session.dispatch(Command::ResolveTool {
+        request_id: third,
+        outcome: ToolOutcome::Error(crabui::ToolError {
+            code: Some("mcp-error".to_owned()),
+            message: "upstream down".to_owned(),
+        }),
+    });
+    assert_eq!(failed.revision, 4);
+    assert!(failed.effects.is_empty());
+    assert!(failed.events.is_empty());
+    assert_eq!(failed.diagnostics.len(), 1);
+    let diagnostic = &failed.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Query);
+    assert_eq!(diagnostic.code(), "mcp-error");
+    assert_eq!(diagnostic.statement_id(), Some("tickets"));
+    assert_eq!(diagnostic.tool_name(), Some("listTickets"));
+    assert_eq!(diagnostic.message(), "upstream down");
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(!status.loading());
+    assert!(!status.refetching());
+    assert_eq!(status.errors().len(), 1);
+    assert_eq!(status.errors()[0], *diagnostic);
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("One")));
+    assert_eq!(
+        session.snapshot().query_status("tickets").expect("status").data(),
+        &error_row(b"One")
+    );
+
+    let retry = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("open"),
+    });
+    let retry_id = tool_calls(&retry)[0].request_id();
+    assert_eq!(retry.revision, 5);
+    assert_eq!(session.snapshot().query_status("tickets").expect("status").errors().len(), 1);
+    let failed_again = session.dispatch(Command::ResolveTool {
+        request_id: retry_id,
+        outcome: ToolOutcome::Error(crabui::ToolError::new("plain failure")),
+    });
+    assert_eq!(failed_again.revision, 6);
+    assert_eq!(failed_again.diagnostics.len(), 1);
+    let diagnostic = &failed_again.diagnostics[0];
+    assert_eq!(diagnostic.code(), "tool-error");
+    assert_eq!(diagnostic.message(), "plain failure");
+    assert_eq!(diagnostic.tool_name(), Some("listTickets"));
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("One")));
+
+    let refresh = session.dispatch(Command::FieldChange {
+        target: "root.children[0]".parse().expect("path"),
+        value: string("closed"),
+    });
+    let refresh_id = tool_calls(&refresh)[0].request_id();
+    let success = session.dispatch(Command::ResolveTool {
+        request_id: refresh_id,
+        outcome: ToolOutcome::Success(error_row(b"Two")),
+    });
+    assert_eq!(success.revision, 8);
+    assert!(success.diagnostics.is_empty());
+    let status = session.snapshot().query_status("tickets").expect("status");
+    assert!(status.errors().is_empty());
+    assert_eq!(status.data(), &error_row(b"Two"));
+    assert_eq!(text_at(&session, "root.children[1]"), Some(string("Two")));
+}
