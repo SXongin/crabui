@@ -424,7 +424,6 @@ impl MutationRuntime {
         let mut diagnostics = Vec::new();
         diagnostics.extend(tool_eval.diagnostics);
         diagnostics.extend(args_eval.diagnostics);
-        persisted.update_from_evaluated(&args_eval.state.values);
 
         if tool_eval.limit_exceeded || args_eval.limit_exceeded {
             let message = format!("mutation \"{name}\" evaluation exceeds the step limit");
@@ -444,6 +443,8 @@ impl MutationRuntime {
             self.states[index].set_error(codes::LIMIT_EXCEEDED, message, diagnostics.clone());
             return Some(MutationStart::failed(diagnostics));
         }
+        persisted.merge_from_eval_state(&tool_eval.state);
+        persisted.merge_from_eval_state(&args_eval.state);
 
         let tool_name = match tool_eval.value {
             Value::String(tool) => Some(tool),

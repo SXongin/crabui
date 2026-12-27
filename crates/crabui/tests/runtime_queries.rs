@@ -1227,3 +1227,119 @@ fn query_default_evaluation_step_overflow_aborts_atomically() {
     assert_eq!(recovered.revision, 1);
     assert!(session.snapshot().evaluated_tree().root().is_some());
 }
+
+#[test]
+fn query_expressions_auto_declare_undeclared_reads_into_state_and_persistence() {
+    let runtime = runtime_with_tools(&["get"]);
+    let source = r#"$keep = "kept"
+root = Stack([setKeep, Text("ok")])
+setKeep = Button("Set", Action([@Set($keep, "user")]))
+qTool = Query($toolRead == null ? "get" : "get", {}, {})
+qArgs = Query("get", { marker: $argsRead }, {})
+qRefresh = Query("get", {}, {}, $refreshRead == null ? 5 : 5)
+qDefaults = Query("get", {}, { value: $defaultRead })
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let auto_keys = ["$toolRead", "$argsRead", "$refreshRead", "$defaultRead"];
+    for key in auto_keys {
+        assert_eq!(
+            session.snapshot().state().get(key),
+            Some(&Value::Null),
+            "missing auto-declared {key} in snapshot state"
+        );
+        assert_eq!(
+            session.snapshot().state_defaults().get(key),
+            Some(&Value::Null),
+            "missing auto-declared {key} in snapshot state defaults"
+        );
+    }
+    assert_eq!(
+        session.snapshot().state().get("$keep"),
+        Some(&string("kept"))
+    );
+
+    let persisted_after_open = session.persisted_state();
+    let persisted_json = serde_json::to_string(&persisted_after_open).expect("serialize persisted");
+    let restored: PersistedMessageState =
+        serde_json::from_str(&persisted_json).expect("deserialize persisted");
+    assert_eq!(restored, persisted_after_open);
+    let declared_on_reopen = r#"$keep = "declared"
+$toolRead = "tool"
+$argsRead = "args"
+$refreshRead = "refresh"
+$defaultRead = "default"
+root = Text("ok")
+"#;
+    let (reopened, _) = runtime.ready(declared_on_reopen, restored);
+    for key in auto_keys {
+        assert_eq!(
+            reopened.snapshot().state().get(key),
+            Some(&Value::Null),
+            "persisted auto-declared {key} must survive reopen as loaded state"
+        );
+    }
+    assert_eq!(
+        reopened.snapshot().state().get("$keep"),
+        Some(&string("kept"))
+    );
+
+    let set_keep = session.dispatch(Command::TriggerAction {
+        component: "root.children[0]".parse().expect("path"),
+    });
+    assert_eq!(set_keep.revision, 1);
+    assert!(
+        set_keep.diagnostics.is_empty(),
+        "{:?}",
+        set_keep.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$keep"),
+        Some(&string("user"))
+    );
+    let refreshed = session.dispatch(Command::Refresh {
+        query: "qRefresh".to_owned(),
+    });
+    assert_eq!(refreshed.revision, 2);
+    assert!(
+        refreshed.diagnostics.is_empty(),
+        "{:?}",
+        refreshed.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$keep"),
+        Some(&string("user")),
+        "query evaluation merge must not lose existing user state"
+    );
+    for key in auto_keys {
+        assert_eq!(
+            session.snapshot().state().get(key),
+            Some(&Value::Null),
+            "refresh must not lose auto-declared {key}"
+        );
+    }
+
+    let declared = session.replace_source(declared_on_reopen);
+    assert!(
+        declared.diagnostics.is_empty(),
+        "{:?}",
+        declared.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$keep"),
+        Some(&string("user")),
+        "non-pristine state must survive source replacement"
+    );
+    for (key, expected) in [
+        ("$toolRead", "tool"),
+        ("$argsRead", "args"),
+        ("$refreshRead", "refresh"),
+        ("$defaultRead", "default"),
+    ] {
+        assert_eq!(
+            session.snapshot().state().get(key),
+            Some(&string(expected)),
+            "auto-declared {key} must stay pristine so a later declaration applies"
+        );
+    }
+}

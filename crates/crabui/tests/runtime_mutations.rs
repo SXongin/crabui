@@ -1127,3 +1127,68 @@ fn query_limit_abort_while_suspended_via_query_resolution_clears_plan_and_recove
         MutationState::Idle
     );
 }
+
+#[test]
+fn mutation_expressions_auto_declare_undeclared_reads_into_state_and_persistence() {
+    let runtime = runtime_with_tools(&["save"]);
+    let source = r#"$keep = "kept"
+root = Stack([go])
+go = Button("Go", Action([@Run(save)]))
+save = Mutation($toolRead == null ? "save" : "save", { title: $argsRead })
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    let request_id = tool_calls(&triggered)[0].request_id();
+    for key in ["$toolRead", "$argsRead"] {
+        assert_eq!(
+            session.snapshot().state().get(key),
+            Some(&Value::Null),
+            "missing auto-declared {key} in snapshot state"
+        );
+        assert_eq!(
+            session.snapshot().state_defaults().get(key),
+            Some(&Value::Null),
+            "missing auto-declared {key} in snapshot state defaults"
+        );
+    }
+
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Null),
+    });
+    assert_eq!(resolved.revision, 2);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    let declared = session.replace_source(
+        r#"$keep = "kept"
+$toolRead = "tool"
+$argsRead = "args"
+root = Stack([Text($toolRead + $argsRead)])
+"#,
+    );
+    assert!(
+        declared.diagnostics.is_empty(),
+        "{:?}",
+        declared.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$toolRead"),
+        Some(&string("tool"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$argsRead"),
+        Some(&string("args"))
+    );
+}

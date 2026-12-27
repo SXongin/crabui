@@ -58,6 +58,19 @@ impl PersistedMessageState {
         self.state = evaluated.clone();
     }
 
+    /// Merges keys and values produced by one evaluation without deleting
+    /// existing keys or changing their pristine markers. Newly introduced keys
+    /// inherit the evaluation's pristine marker (undeclared reads auto-declare
+    /// pristine nulls, so later declarations may still replace them).
+    pub(crate) fn merge_from_eval_state(&mut self, state: &EvalState) {
+        for (name, value) in state.values.iter() {
+            if !self.state.contains_key(name) && state.pristine.contains(name) {
+                self.pristine.insert(name.to_owned());
+            }
+            self.state.insert(name.to_owned(), value.clone());
+        }
+    }
+
     /// Writes one state variable explicitly, clearing its pristine marker even
     /// when the written value equals the current default.
     pub(crate) fn write_state(&mut self, name: &str, value: Value) {
