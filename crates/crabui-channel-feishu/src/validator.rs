@@ -266,7 +266,7 @@ impl Validator {
         &mut self,
         value: &Value,
         path: &str,
-        _top_level: bool,
+        top_level: bool,
         in_form: bool,
         depth: usize,
     ) {
@@ -338,7 +338,8 @@ impl Validator {
             "hr" => {}
             "column_set" => self.validate_column_set(element, path, in_form, depth),
             "column" => self.validate_column_elements(element, path, in_form, depth),
-            "table" | "chart" | "form" => {}
+            "table" | "chart" => {}
+            "form" => self.validate_form(element, path, top_level, in_form, depth),
             "input" => self.validate_control(element, path, "input"),
             "select_static" => {
                 self.validate_control(element, path, "select_static");
@@ -462,6 +463,112 @@ impl Validator {
         for (index, child) in children.iter().enumerate() {
             let child_path = index_path(&elements_path, index);
             self.walk_element(child, &child_path, false, in_form, depth + 1);
+        }
+    }
+
+    fn validate_form(
+        &mut self,
+        element: &Map<String, Value>,
+        path: &str,
+        top_level: bool,
+        in_form: bool,
+        depth: usize,
+    ) {
+        if !top_level && !in_form {
+            self.push(
+                path,
+                "form.top_level",
+                "form must be at the top level of the card",
+            );
+        }
+
+        let form_id = match element.get("name") {
+            Some(Value::String(name)) if !name.is_empty() => match name.strip_prefix("f_") {
+                Some(id) if !id.is_empty() => Some(id.to_owned()),
+                _ => {
+                    self.push(
+                        field_path(path, "name"),
+                        "form.name",
+                        "form name must be \"f_<form_id>\"",
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+
+        let elements_path = field_path(path, "elements");
+        let Some(Value::Array(elements)) = element.get("elements") else {
+            self.push(
+                &elements_path,
+                "form.elements",
+                "form.elements must be an array",
+            );
+            return;
+        };
+
+        let mut button_indices = Vec::new();
+        for (index, child) in elements.iter().enumerate() {
+            let child_path = index_path(&elements_path, index);
+            if let Some(child_object) = child.as_object() {
+                match child_object.get("tag").and_then(Value::as_str) {
+                    Some("input" | "select_static" | "date_picker") => {}
+                    Some("button") => button_indices.push(index),
+                    Some("form" | "table" | "chart") => {}
+                    Some(tag) => self.push(
+                        &child_path,
+                        "form.field_tag",
+                        format!(
+                            "form field children must be input, select_static, date_picker, or the submit button (found \"{tag}\")"
+                        ),
+                    ),
+                    None => {}
+                }
+            }
+            self.walk_element(child, &child_path, false, true, depth + 1);
+        }
+
+        if button_indices.len() != 1 {
+            self.push(
+                path,
+                "form.submit",
+                format!(
+                    "form must have exactly one submit button (found {})",
+                    button_indices.len()
+                ),
+            );
+        } else {
+            let index = button_indices[0];
+            let button_path = index_path(&elements_path, index);
+            let button = elements[index].as_object().expect("button is an object");
+            if let Some(form_id) = form_id.as_deref() {
+                if button.get("name").and_then(Value::as_str) != Some(form_id) {
+                    self.push(
+                        field_path(&button_path, "name"),
+                        "form.submit.name",
+                        format!("form submit button name must be \"{form_id}\""),
+                    );
+                }
+                let action_id = button
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .and_then(|value| value.get("actionId"))
+                    .and_then(Value::as_str);
+                if action_id != Some(form_id) {
+                    self.push(
+                        field_path(&field_path(&button_path, "value"), "actionId"),
+                        "form.submit.action",
+                        format!("form submit button action id must be \"{form_id}\""),
+                    );
+                }
+            }
+            if button.get("form_action_type").and_then(Value::as_str) != Some("submit") {
+                self.push(
+                    field_path(&button_path, "form_action_type"),
+                    "form.submit.action_type",
+                    "form submit button form_action_type must be \"submit\"",
+                );
+            }
         }
     }
 

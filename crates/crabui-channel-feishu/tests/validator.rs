@@ -580,3 +580,252 @@ fn body_element_cap_is_two_hundred() {
         "body must contain at most 200 elements (found 201)",
     );
 }
+
+fn valid_form() -> Value {
+    json!({
+        "tag": "form",
+        "name": "f_root.children[0]",
+        "elements": [
+            {"tag": "input", "name": "title"},
+            {"tag": "select_static", "name": "team", "options": [{"text": plain_text("Core"), "value": "core"}]},
+            {"tag": "date_picker", "name": "due"},
+            {
+                "tag": "button",
+                "name": "root.children[0]",
+                "text": plain_text("Submit"),
+                "form_action_type": "submit",
+                "value": {"actionId": "root.children[0]"}
+            }
+        ]
+    })
+}
+
+fn valid_table() -> Value {
+    json!({
+        "tag": "table",
+        "page_size": 1,
+        "columns": [{"name": "c0", "display_name": "Task", "data_type": "text"}],
+        "rows": [{"c0": "Login fix"}]
+    })
+}
+
+fn valid_chart() -> Value {
+    json!({
+        "tag": "chart",
+        "element_id": "chart_id",
+        "chart_spec": {"type": "bar", "data": []}
+    })
+}
+
+#[test]
+fn valid_form_passes() {
+    let value = body_card(valid_form());
+    assert!(validate_feishu(&card(value)).is_ok());
+}
+
+#[test]
+fn form_must_be_top_level() {
+    let nested = json!({
+        "tag": "column_set",
+        "columns": [{"tag": "column", "elements": [valid_form()]}]
+    });
+    assert_single_issue(
+        body_card(nested),
+        "$.body.elements[0].columns[0].elements[0]",
+        "form.top_level",
+        "form must be at the top level of the card",
+    );
+}
+
+#[test]
+fn form_container_name_must_be_f_prefixed_form_id() {
+    let mut form = valid_form();
+    form["name"] = json!("bad_form");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].name",
+        "form.name",
+        "form name must be \"f_<form_id>\"",
+    );
+
+    let mut form = valid_form();
+    form["name"] = json!("f_");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].name",
+        "form.name",
+        "form name must be \"f_<form_id>\"",
+    );
+
+    let mut form = valid_form();
+    form.as_object_mut().expect("object").remove("name");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].name",
+        "name",
+        "name must be a non-empty string",
+    );
+}
+
+#[test]
+fn form_elements_must_be_an_array() {
+    let mut form = valid_form();
+    form["elements"] = json!("bad");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements",
+        "form.elements",
+        "form.elements must be an array",
+    );
+}
+
+#[test]
+fn form_requires_exactly_one_submit_button() {
+    let mut form = valid_form();
+    let elements = form["elements"].as_array_mut().expect("elements");
+    elements.pop();
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0]",
+        "form.submit",
+        "form must have exactly one submit button (found 0)",
+    );
+
+    let mut form = valid_form();
+    let elements = form["elements"].as_array_mut().expect("elements");
+    elements.push(json!({
+        "tag": "button",
+        "name": "second",
+        "text": plain_text("Other"),
+        "form_action_type": "submit",
+        "value": {"actionId": "second"}
+    }));
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0]",
+        "form.submit",
+        "form must have exactly one submit button (found 2)",
+    );
+}
+
+#[test]
+fn form_submit_name_action_id_and_action_type_must_match_form_id() {
+    let mut form = valid_form();
+    form["elements"][3]["name"] = json!("wrong");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[3].name",
+        "form.submit.name",
+        "form submit button name must be \"root.children[0]\"",
+    );
+
+    let mut form = valid_form();
+    form["elements"][3]["value"] = json!({"actionId": "wrong"});
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[3].value.actionId",
+        "form.submit.action",
+        "form submit button action id must be \"root.children[0]\"",
+    );
+
+    let mut form = valid_form();
+    form["elements"][3]
+        .as_object_mut()
+        .expect("object")
+        .remove("value");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[3].value.actionId",
+        "form.submit.action",
+        "form submit button action id must be \"root.children[0]\"",
+    );
+
+    let mut form = valid_form();
+    form["elements"][3]["form_action_type"] = json!("reset");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[3].form_action_type",
+        "form.submit.action_type",
+        "form submit button form_action_type must be \"submit\"",
+    );
+
+    let mut form = valid_form();
+    form["elements"][3]
+        .as_object_mut()
+        .expect("object")
+        .remove("form_action_type");
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[3].form_action_type",
+        "form.submit.action_type",
+        "form submit button form_action_type must be \"submit\"",
+    );
+}
+
+#[test]
+fn form_field_children_are_limited_to_field_controls_and_submit() {
+    let mut form = valid_form();
+    form["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .insert(0, json!({"tag": "markdown", "content": "not a field"}));
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[0]",
+        "form.field_tag",
+        "form field children must be input, select_static, date_picker, or the submit button (found \"markdown\")",
+    );
+}
+
+#[test]
+fn forms_cannot_contain_forms_tables_or_charts() {
+    let mut form = valid_form();
+    form["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .insert(0, valid_table());
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[0]",
+        "form.nested",
+        "form cannot contain table",
+    );
+
+    let mut form = valid_form();
+    form["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .insert(0, valid_chart());
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[0]",
+        "form.nested",
+        "form cannot contain chart",
+    );
+
+    let inner = json!({
+        "tag": "form",
+        "name": "f_inner",
+        "elements": [
+            {"tag": "input", "name": "inner_field"},
+            {
+                "tag": "button",
+                "name": "inner",
+                "text": plain_text("Submit"),
+                "form_action_type": "submit",
+                "value": {"actionId": "inner"}
+            }
+        ]
+    });
+    let mut form = valid_form();
+    form["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .insert(0, inner);
+    assert_single_issue(
+        body_card(form),
+        "$.body.elements[0].elements[0]",
+        "form.nested",
+        "form cannot be nested",
+    );
+}
