@@ -15,25 +15,15 @@ impl PreparedSource {
 }
 
 pub(super) fn prepare(source: &str) -> PreparedSource {
-    let content = crate::message::parse_message(source).content;
-    let (text, map) = if content == source {
+    let parsed = crate::message::parse_message_with_map(source);
+    let (text, map) = if parsed.content == source {
         (source.to_owned(), (0..=source.len()).collect())
     } else {
-        map_content(source, &content)
+        (parsed.content, parsed.content_map)
     };
     let (text, map) = extract_fences(&text, &map);
     let (text, map) = strip_comments(&text, &map);
     trim(&text, &map)
-}
-
-fn map_content(source: &str, content: &str) -> (String, Vec<usize>) {
-    if content.is_empty() {
-        let offset = source.len();
-        return (String::new(), vec![offset]);
-    }
-    let base = source.rfind(content).unwrap_or(0);
-    let map = (base..=base + content.len()).collect();
-    (content.to_owned(), map)
 }
 
 struct Line {

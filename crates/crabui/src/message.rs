@@ -32,10 +32,16 @@ pub struct Message {
     pub ended: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SectionLine<'a> {
+    text: &'a str,
+    start: usize,
+}
+
 struct Section<'a> {
     kind: Option<&'a str>,
     query: &'a str,
-    lines: Vec<&'a str>,
+    lines: Vec<SectionLine<'a>>,
 }
 
 impl<'a> Section<'a> {
@@ -46,6 +52,15 @@ impl<'a> Section<'a> {
             lines: Vec::new(),
         }
     }
+}
+
+/// Internal parse result retaining the winning content's original byte map.
+pub(crate) struct ParsedMessage {
+    pub(crate) content: String,
+    pub(crate) content_map: Vec<usize>,
+    context: Option<String>,
+    attributes: Vec<(String, String)>,
+    ended: bool,
 }
 
 /// Parses one stored OpenUI message with the `prompt.md` §7 marker rules.
@@ -66,13 +81,27 @@ impl<'a> Section<'a> {
 /// bytes become `U+FFFD`). Missing or empty input yields an empty message with
 /// `ended = false`.
 pub fn parse_message(input: &str) -> Message {
+    let parsed = parse_message_with_map(input);
+    Message {
+        content: parsed.content,
+        context: parsed.context,
+        attributes: parsed.attributes,
+        ended: parsed.ended,
+    }
+}
+
+pub(crate) fn parse_message_with_map(input: &str) -> ParsedMessage {
     let mut sections = vec![Section::new()];
     let mut end_section = None;
     let mut previous_line_was_marker = false;
     let mut segments = input.split('\n').peekable();
+    let mut line_start = 0usize;
 
     while let Some(raw_line) = segments.next() {
         let has_newline = segments.peek().is_some();
+        let start = line_start;
+        let end = start + raw_line.len();
+        line_start = end + usize::from(has_newline);
         let marker_view = if has_newline {
             raw_line.strip_suffix('\r').unwrap_or(raw_line)
         } else {
@@ -94,7 +123,10 @@ pub fn parse_message(input: &str) -> Message {
 
         if let Some(position) = find_midline_content_marker(marker_view) {
             if let Some(current) = sections.last_mut() {
-                current.lines.push(&raw_line[..position]);
+                current.lines.push(SectionLine {
+                    text: &raw_line[..position],
+                    start,
+                });
             }
             if let Some((_, query)) = marker_parts(&marker_view[position..]) {
                 push_marker(&mut sections, &mut end_section, CONTENT_KIND, query);
@@ -104,7 +136,10 @@ pub fn parse_message(input: &str) -> Message {
         }
 
         if let Some(current) = sections.last_mut() {
-            current.lines.push(raw_line);
+            current.lines.push(SectionLine {
+                text: raw_line,
+                start,
+            });
         }
         previous_line_was_marker = false;
     }
@@ -114,10 +149,16 @@ pub fn parse_message(input: &str) -> Message {
         .rposition(|section| section.kind == Some(CONTENT_KIND));
     let winning_index = winning_content_index.unwrap_or(0);
     let Some(winning) = sections.get(winning_index) else {
-        return Message::default();
+        return ParsedMessage {
+            content: String::new(),
+            content_map: vec![input.len()],
+            context: None,
+            attributes: Vec::new(),
+            ended: false,
+        };
     };
 
-    let content = winning.lines.join("\n");
+    let (content, content_map) = build_content(&winning.lines, input.len());
     let attributes = if winning.kind == Some(CONTENT_KIND) {
         parse_attributes(winning.query)
     } else {
@@ -128,18 +169,50 @@ pub fn parse_message(input: &str) -> Message {
         .enumerate()
         .rev()
         .find(|(index, section)| *index > winning_index && section.kind == Some(CONTEXT_KIND))
-        .map(|(_, section)| section.lines.join("\n"));
+        .map(|(_, section)| join_lines(&section.lines));
     let ended = match (winning_content_index, end_section) {
         (Some(content_index), Some(end_index)) => end_index >= content_index,
         _ => false,
     };
 
-    Message {
+    ParsedMessage {
         content,
+        content_map,
         context,
         attributes,
         ended,
     }
+}
+
+fn build_content(lines: &[SectionLine<'_>], empty_offset: usize) -> (String, Vec<usize>) {
+    let Some(first) = lines.first() else {
+        return (String::new(), vec![empty_offset]);
+    };
+    let mut text = String::new();
+    let mut map = vec![first.start];
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+            map.push(line.start);
+        }
+        text.push_str(line.text);
+        for offset in (line.start + 1)..=(line.start + line.text.len()) {
+            map.push(offset);
+        }
+    }
+    debug_assert_eq!(map.len(), text.len() + 1);
+    (text, map)
+}
+
+fn join_lines(lines: &[SectionLine<'_>]) -> String {
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        text.push_str(line.text);
+    }
+    text
 }
 
 /// Writes one stored OpenUI message with its `prompt.md` §7 marker lines.
@@ -234,8 +307,8 @@ fn close_current_section(sections: &mut [Section<'_>]) {
     let Some(last_line) = section.lines.last_mut() else {
         return;
     };
-    if let Some(stripped) = last_line.strip_suffix('\r') {
-        *last_line = stripped;
+    if let Some(stripped) = last_line.text.strip_suffix('\r') {
+        last_line.text = stripped;
     }
 }
 

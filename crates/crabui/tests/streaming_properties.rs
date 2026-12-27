@@ -76,12 +76,26 @@ proptest! {
             .with_max_source_bytes(max_source_bytes)
             .with_max_statements(max_statements);
         let mut parser = StreamParser::with_limits(&library, &limits);
+        let mut batch_source = String::new();
         let mut expected_source = String::new();
         let mut latched_source: Option<String> = None;
+        let mut source_limit_exceeded = false;
         for chunk in &chunks {
+            batch_source.push_str(chunk);
+            let exceeds_source_limit = max_source_bytes > 0
+                && parser
+                    .source()
+                    .len()
+                    .saturating_add(chunk.len())
+                    > max_source_bytes;
             let snapshot = parser.push(chunk);
             if let Some(latched) = &latched_source {
                 prop_assert_eq!(parser.source(), latched.as_str());
+            } else if exceeds_source_limit {
+                prop_assert_eq!(parser.source(), expected_source.as_str());
+                prop_assert!(parser.source().len() <= max_source_bytes);
+                source_limit_exceeded = true;
+                latched_source = Some(parser.source().to_owned());
             } else {
                 expected_source.push_str(chunk);
                 prop_assert_eq!(parser.source(), expected_source.as_str());
@@ -98,6 +112,11 @@ proptest! {
         }
         let final_source = parser.source().to_owned();
         let finished = parser.finish();
-        prop_assert_eq!(&finished, &parse_with(&final_source, &library, &limits));
+        let batch = if source_limit_exceeded {
+            parse_with(&batch_source, &library, &limits)
+        } else {
+            parse_with(&final_source, &library, &limits)
+        };
+        prop_assert_eq!(&finished, &batch);
     }
 }

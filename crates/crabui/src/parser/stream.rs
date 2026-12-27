@@ -93,9 +93,9 @@ impl StreamParser {
         if let Some(snapshot) = &self.latched {
             return snapshot.clone();
         }
-        self.source.push_str(chunk);
         let max_source_bytes = self.limits.max_source_bytes();
-        if max_source_bytes > 0 && self.source.len() > max_source_bytes {
+        if max_source_bytes > 0 && self.source.len().saturating_add(chunk.len()) > max_source_bytes
+        {
             let snapshot = StreamSnapshot {
                 program: super::fatal_limit_snapshot(
                     format!("source exceeds limit of {max_source_bytes} bytes"),
@@ -107,6 +107,7 @@ impl StreamParser {
             self.latched = Some(snapshot.clone());
             return snapshot;
         }
+        self.source.push_str(chunk);
         self.snapshot()
     }
 
