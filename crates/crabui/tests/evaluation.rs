@@ -91,48 +91,46 @@ fn operator_precedence_associativity_and_grouping_match_openui() {
 }
 
 #[test]
-fn subtraction_after_object_and_array_literals_parses_and_evaluates() {
+fn minus_after_brace_and_value_boundaries_follow_language_number_rules() {
+    // language.md §1.3: "A `-` starts a number only when a digit follows and
+    // the previous token is not a value (a literal, reference, call, `)`, or
+    // `]`, but not `}`)." So `}` does not make `-2` subtraction, while `]`
+    // and `)` do.
     let library = load_validated_library();
-    let values = eval_expressions(
-        &[
-            "{a: 1} - 2",
-            "{a: 1}-2",
-            "{a: 1} -2",
-            "{a: 1} - -2",
-            "[1, 2]-2",
-        ],
-        &library,
-    );
+
     assert_eq!(
-        values,
-        vec![
-            number(-2.0),
-            number(-2.0),
-            number(-2.0),
-            number(2.0),
-            number(-2.0),
-        ]
+        eval_value("@Count([{a: 1}-2])", &library),
+        number(2.0),
+        "a closing brace is not a value, so -2 is a second negative number"
+    );
+    assert_eq!(eval_value("@Last([{a: 1}-2])", &library), number(-2.0));
+    assert_eq!(eval_value("@Count([{a:1}-5])", &library), number(2.0));
+    assert_eq!(eval_value("@Last([{a:1}-5])", &library), number(-5.0));
+    assert_eq!(
+        eval_value("@Count([{a: 1} - 2])", &library),
+        number(1.0),
+        "a spaced minus is subtraction, yielding one array element"
     );
 
-    let source = "x = {a: 1} - 2\ntight = {a:1}-2\narr = [1, 2]-2\nroot = Stack([Table([Col(\"d\", [x, tight, arr])])])\n";
+    let source = "root = Stack([Text(\"count=\" + @Count([{a: 1}-2]))])\n";
     let snapshot = parse(source, &library);
-    let names: Vec<&str> = snapshot
-        .statements()
-        .iter()
-        .map(|statement| statement.name())
-        .collect();
-    assert_eq!(names, ["x", "tight", "arr", "root"]);
-    assert!(
-        snapshot
-            .diagnostics()
-            .iter()
-            .all(|diagnostic| diagnostic.code() != codes::PARSE_FAILED)
-    );
-    let columns = table_columns(&snapshot);
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let text = as_component(&root.children()[0]);
     assert_eq!(
-        col_data(&columns[0]),
-        vec![number(-2.0), number(-2.0), number(-2.0)]
+        text.prop("text"),
+        Some(&Node::Value(Value::String("count=2".to_owned())))
     );
+
+    assert_eq!(
+        eval_value("@Count([1 -2])", &library),
+        number(1.0),
+        "minus after a value is subtraction"
+    );
+    assert_eq!(eval_value("@Count([1, -2])", &library), number(2.0));
+    assert_eq!(eval_value("@Last([1, -2])", &library), number(-2.0));
+
+    let values = eval_expressions(&["[1, 2]-2", "(1)-2"], &library);
+    assert_eq!(values, vec![number(-2.0), number(-1.0)]);
 
     let unary = eval_expressions(&["-{a: 1}", "-[1, 2]"], &library);
     assert_eq!(unary, vec![number(0.0), number(0.0)]);
