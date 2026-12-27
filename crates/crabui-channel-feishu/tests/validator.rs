@@ -1,5 +1,9 @@
 //! Public-API tests for the Feishu structural card validator.
 
+#[allow(dead_code)]
+mod common;
+
+use common::read_golden;
 use crabui_channel_feishu::{FeishuCard, ValidationErrors, validate_feishu};
 use serde_json::{Value, json};
 
@@ -1063,4 +1067,201 @@ fn chart_cap_is_five_across_the_card() {
         "chart.count",
         "card has 6 charts (max 5)",
     );
+}
+
+#[test]
+fn all_checked_in_card_goldens_validate() {
+    for name in [
+        "card-content.json",
+        "card-controls.json",
+        "card-form.json",
+        "card-fallback.json",
+        "card-collision.json",
+    ] {
+        let value: Value = serde_json::from_str(&read_golden(name)).expect("golden is valid JSON");
+        let card = FeishuCard::from_json(value);
+        validate_feishu(&card)
+            .unwrap_or_else(|errors| panic!("{name} failed validation: {errors}"));
+    }
+}
+
+#[test]
+fn compact_card_size_limit_is_30000_bytes() {
+    let huge = body_card(json!({
+        "tag": "markdown",
+        "content": "x".repeat(30_000)
+    }));
+    let byte_len = serde_json::to_vec(&huge).expect("card serializes").len();
+    assert!(byte_len > 30_000);
+    assert_single_issue(
+        huge,
+        "$",
+        "size",
+        &format!(
+            "card must be at most 30000 bytes when compact-serialized (found {byte_len} bytes)"
+        ),
+    );
+
+    let small = body_card(json!({
+        "tag": "markdown",
+        "content": "x".repeat(20_000)
+    }));
+    assert!(validate_feishu(&card(small)).is_ok());
+}
+
+#[test]
+fn validation_is_total_and_deterministic_on_arbitrary_json() {
+    let values = [
+        json!(null),
+        json!(true),
+        json!(42),
+        json!("text"),
+        json!([]),
+        json!({}),
+        json!({"schema": "2.0"}),
+        json!({"body": {"elements": [null, 3, "x", []]}}),
+        json!({
+            "schema": "2.0",
+            "config": {"update_multi": true},
+            "body": {"elements": [{"tag": "column_set", "columns": [null, {"tag": "column", "elements": [42]}]}]}
+        }),
+    ];
+    for value in values {
+        let first_card = FeishuCard::from_json(value.clone());
+        let second_card = FeishuCard::from_json(value);
+        let first = validate_feishu(&first_card);
+        let second = validate_feishu(&second_card);
+        assert_eq!(first, second);
+        assert!(first.is_err());
+    }
+
+    let mut rng = Lcg(0x5eed_u64);
+    for _ in 0..250 {
+        let value = arbitrary_value(&mut rng, 0);
+        let first_card = FeishuCard::from_json(value.clone());
+        let second_card = FeishuCard::from_json(value);
+        let first = validate_feishu(&first_card);
+        let second = validate_feishu(&second_card);
+        assert_eq!(first, second);
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    }
+}
+
+#[test]
+fn deeply_nested_card_json_is_rejected_without_panicking() {
+    let mut value = json!({"tag": "markdown", "content": "x"});
+    for _ in 0..100 {
+        value = json!({
+            "tag": "column_set",
+            "columns": [{"tag": "column", "elements": [value]}]
+        });
+    }
+    let errors = errors_for(body_card(value));
+    assert!(
+        errors
+            .iter()
+            .any(|issue| issue.rule() == "depth"
+                && issue.message() == "card nesting exceeds 64 levels"),
+        "{errors:?}"
+    );
+
+    let mut object = json!({"tag": "markdown", "content": "x"});
+    for _ in 0..200 {
+        object = json!({"nested": object});
+    }
+    let errors = errors_for(body_card(json!({
+        "tag": "markdown",
+        "content": "x",
+        "extra": object
+    })));
+    assert!(errors.iter().any(|issue| issue.rule() == "depth"));
+}
+
+#[test]
+fn fallback_text_is_derived_for_cards_built_from_json() {
+    let card = FeishuCard::from_json(json!({
+        "schema": "2.0",
+        "header": {"title": plain_text("## Heading")},
+        "body": {"elements": [{"tag": "markdown", "content": "body"}]}
+    }));
+    assert_eq!(card.fallback_text(), "Heading");
+
+    let from_body = FeishuCard::from_json(json!({
+        "schema": "2.0",
+        "body": {"elements": [{"tag": "markdown", "content": "- first item"}]}
+    }));
+    assert_eq!(from_body.fallback_text(), "first item");
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+}
+
+fn arbitrary_value(rng: &mut Lcg, depth: usize) -> Value {
+    if depth >= 4 {
+        return match rng.next() % 4 {
+            0 => Value::Null,
+            1 => json!(rng.next() % 1000),
+            2 => json!(format!("v{}", rng.next() % 100)),
+            _ => json!(rng.next() % 2 == 0),
+        };
+    }
+    match rng.next() % 8 {
+        0 => Value::Null,
+        1 => json!(rng.next() % 1000),
+        2 => json!(format!("v{}", rng.next() % 100)),
+        3 => json!(rng.next() % 2 == 0),
+        4 => {
+            let len = (rng.next() % 4) as usize;
+            Value::Array((0..len).map(|_| arbitrary_value(rng, depth + 1)).collect())
+        }
+        5 => {
+            let keys = [
+                "schema", "config", "header", "body", "elements", "tag", "name", "content",
+            ];
+            let mut map = serde_json::Map::new();
+            let len = (rng.next() % 4) as usize;
+            for _ in 0..len {
+                let key = keys[(rng.next() as usize) % keys.len()];
+                map.insert(key.to_owned(), arbitrary_value(rng, depth + 1));
+            }
+            Value::Object(map)
+        }
+        6 => {
+            let tags = [
+                "markdown",
+                "div",
+                "column_set",
+                "column",
+                "form",
+                "input",
+                "table",
+                "chart",
+                "button",
+                "plain_text",
+            ];
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "tag".to_owned(),
+                json!(tags[(rng.next() as usize) % tags.len()]),
+            );
+            let len = (rng.next() % 4) as usize;
+            for _ in 0..len {
+                map.insert(
+                    format!("k{}", rng.next() % 10),
+                    arbitrary_value(rng, depth + 1),
+                );
+            }
+            Value::Object(map)
+        }
+        _ => json!({"tag": "markdown", "content": format!("c{}", rng.next() % 100)}),
+    }
 }
