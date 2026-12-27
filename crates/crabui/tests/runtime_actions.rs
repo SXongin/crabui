@@ -736,3 +736,73 @@ conditional = Button("Conditional", missing ? @ToAssistant("yes") : @ToAssistant
     );
     assert_eq!(session.snapshot().state().get("$x"), Some(&number(0.0)));
 }
+
+#[test]
+fn post_action_render_evaluation_step_overflow_aborts_atomically_and_recovers() {
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let source = format!(
+        "$flag = false\nroot = Stack([go, Text($flag ? {expensive} : \"cheap\")])\ngo = Button(\"Go\", Action([@Set($flag, true), @ToAssistant(\"after\")]))\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.limits = crabui::Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "initial cheap branch must evaluate within the limit: {:?}",
+        open.diagnostics
+    );
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+    let persisted_before = session.persisted_state();
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert!(triggered.effects.is_empty(), "{:?}", triggered.effects);
+    assert!(
+        triggered.events.is_empty(),
+        "failed post-action render must not emit accumulated events: {:?}",
+        triggered.events
+    );
+    assert!(
+        triggered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert!(
+        session.snapshot().evaluated_tree().is_empty(),
+        "failed render must not leave a partial tree"
+    );
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false)),
+        "aborted action must not commit its state write"
+    );
+    assert_eq!(session.persisted_state(), persisted_before);
+
+    let recovered = session.apply_edit("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 2);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+}

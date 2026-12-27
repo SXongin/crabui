@@ -144,6 +144,7 @@ pub(crate) fn merge_statements_with_options(
                 evaluated_tree: EvaluatedTree::default(),
                 state_defaults: state.values.clone(),
                 runtime_program: std::sync::Arc::new(super::RuntimeProgram::default()),
+                eval_step_limit_exceeded: false,
             },
         },
     }

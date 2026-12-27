@@ -122,6 +122,7 @@ pub struct ProgramSnapshot {
     evaluated_tree: EvaluatedTree,
     state_defaults: Object,
     runtime_program: Arc<RuntimeProgram>,
+    eval_step_limit_exceeded: bool,
 }
 
 impl PartialEq for ProgramSnapshot {
@@ -134,6 +135,7 @@ impl PartialEq for ProgramSnapshot {
             && self.incomplete == other.incomplete
             && self.evaluated_tree == other.evaluated_tree
             && self.state_defaults == other.state_defaults
+            && self.eval_step_limit_exceeded == other.eval_step_limit_exceeded
     }
 }
 
@@ -153,6 +155,12 @@ impl ProgramSnapshot {
     /// Parser diagnostics in deterministic source order.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    /// Whether evaluation aborted at the evaluation-step limit, leaving no
+    /// partial tree for the revision.
+    pub(crate) fn eval_step_limit_exceeded(&self) -> bool {
+        self.eval_step_limit_exceeded
     }
 
     /// Returns `true` when the program contains no statements.
@@ -277,6 +285,7 @@ fn parse_with_inner(
             evaluated_tree: EvaluatedTree::default(),
             state_defaults: state.values.clone(),
             runtime_program: Arc::new(RuntimeProgram::default()),
+            eval_step_limit_exceeded: false,
         };
     }
     let scan = boundary::scan(&prepared.text);
@@ -336,6 +345,7 @@ fn parse_with_inner(
             evaluated_tree: EvaluatedTree::default(),
             state_defaults: state.values.clone(),
             runtime_program: Arc::new(RuntimeProgram::default()),
+            eval_step_limit_exceeded: false,
         };
     }
     let ast_refs: Vec<&syntax::StatementAst> = asts.iter().collect();
@@ -359,6 +369,7 @@ fn parse_with_inner(
         evaluated_tree: evaluation.tree,
         state_defaults: evaluation.state_defaults,
         runtime_program: Arc::new(evaluation.runtime_program),
+        eval_step_limit_exceeded: evaluation.eval_step_limit_exceeded,
     }
 }
 
@@ -436,6 +447,7 @@ fn fatal_limit_snapshot(
         evaluated_tree: EvaluatedTree::default(),
         state_defaults: state_defaults.clone(),
         runtime_program: Arc::new(RuntimeProgram::default()),
+        eval_step_limit_exceeded: false,
     }
 }
 
@@ -459,6 +471,7 @@ fn contain_parser_failure(
             evaluated_tree: EvaluatedTree::default(),
             state_defaults: state_defaults.clone(),
             runtime_program: Arc::new(RuntimeProgram::default()),
+            eval_step_limit_exceeded: false,
         },
     }
 }

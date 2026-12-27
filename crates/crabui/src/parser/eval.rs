@@ -32,6 +32,7 @@ pub(super) struct Evaluation {
     pub(super) state_defaults: Object,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) runtime_program: RuntimeProgram,
+    pub(super) eval_step_limit_exceeded: bool,
 }
 
 /// Seed state for one runtime-aware evaluation pass.
@@ -759,6 +760,7 @@ pub(super) fn analyze_staged<'a>(
         state_defaults: evaluator.state,
         diagnostics,
         runtime_program,
+        eval_step_limit_exceeded: false,
     }
 }
 
@@ -996,6 +998,7 @@ fn eval_step_failure(limit: usize, state_defaults: Object) -> Evaluation {
             format!("evaluation exceeds limit of {limit} steps"),
         )],
         runtime_program: RuntimeProgram::default(),
+        eval_step_limit_exceeded: true,
     }
 }
 
