@@ -10,6 +10,7 @@ use crate::card::FeishuCard;
 const MAX_BODY_ELEMENTS: usize = 200;
 const MAX_TABLES: usize = 5;
 const MAX_CHARTS: usize = 5;
+const MAX_CARD_BYTES: usize = 30_000;
 const MAX_ELEMENT_ID_CHARS: usize = 20;
 const MAX_VALIDATION_DEPTH: usize = 64;
 const ALLOWED_TAGS: [&str; 12] = [
@@ -278,6 +279,21 @@ impl Validator {
                 "chart.count",
                 format!("card has {} charts (max {MAX_CHARTS})", self.charts),
             );
+        }
+
+        if !self.too_deep {
+            if let Ok(bytes) = serde_json::to_vec(value) {
+                if bytes.len() > MAX_CARD_BYTES {
+                    self.push(
+                        "$",
+                        "size",
+                        format!(
+                            "card must be at most {MAX_CARD_BYTES} bytes when compact-serialized (found {} bytes)",
+                            bytes.len()
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -671,7 +687,9 @@ impl Validator {
         } else {
             let index = button_indices[0];
             let button_path = index_path(&elements_path, index);
-            let button = elements[index].as_object().expect("button is an object");
+            let Some(button) = elements[index].as_object() else {
+                return;
+            };
             if let Some(form_id) = form_id.as_deref() {
                 if button.get("name").and_then(Value::as_str) != Some(form_id) {
                     self.push(
@@ -711,15 +729,11 @@ impl Validator {
         rule: &'static str,
     ) {
         let valid = match value.and_then(Value::as_object) {
-            Some(text) => {
-                if text.get("tag").and_then(Value::as_str) == Some("plain_text") {
-                    self.allowed_plain_text.insert(path.to_owned());
-                    text.get("content").is_some_and(Value::is_string)
-                } else {
-                    false
-                }
+            Some(text) if text.get("tag").and_then(Value::as_str) == Some("plain_text") => {
+                self.allowed_plain_text.insert(path.to_owned());
+                text.get("content").is_some_and(Value::is_string)
             }
-            None => false,
+            _ => false,
         };
         if !valid {
             self.push(

@@ -49,6 +49,8 @@ fn crate_root_reexports_core_types_used_by_channel_signatures() {
     let _: Option<crabui_channel_feishu::RuntimeOutcome> = None;
     let _: Option<crabui_channel_feishu::ConfigError> = None;
     let _: Option<crabui_channel_feishu::FormValidationIssue> = None;
+    let _: Option<crabui_channel_feishu::ValidationIssue> = None;
+    let _: Option<crabui_channel_feishu::ValidationErrors> = None;
     let _: Option<crabui_channel_feishu::ValidatedLibrary> = None;
     let _: Option<crabui_channel_feishu::LibrarySpec> = None;
     let _: Option<crabui_channel_feishu::PromptOptions> = None;
