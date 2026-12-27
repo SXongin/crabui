@@ -90,7 +90,7 @@ fn merge_deletes_statements_on_top_level_literal_null_including_state() {
 #[test]
 fn merge_treats_computed_null_expressions_as_bindings_not_deletions() {
     let library = load_validated_library();
-    let current = "root = Stack([])\nx = Text(\"old\")\n";
+    let current = "root = Stack([x])\nx = Text(\"old\")\n";
     let patch = "x = null == null\n";
 
     let result = merge_statements(current, patch, &library);
@@ -146,4 +146,105 @@ fn merge_deleting_absent_name_is_a_no_op_and_keeps_current_formatting() {
     let result = merge_statements(current, patch, &library);
     assert_eq!(result.merged_source(), current);
     assert_eq!(statement_names(result.merged_source(), &library), ["root"]);
+}
+
+#[test]
+fn merge_garbage_collects_unreachable_values_but_keeps_state_and_tool_argument_refs() {
+    let library = load_validated_library();
+    let current = "root = Stack([a])\n$x = 1\na = Text(\"A\")\nb = Text(\"B\")\nq = Query(\"fetch\", args, {})\nargs = {n: 1}\nm = Mutation(\"save\", {payload: data})\ndata = Text(\"payload\")\ndead = Text(\"D\")\n";
+    let patch = "a = Text(\"A2\")\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["root", "$x", "a", "q", "args", "m", "data"]
+    );
+    let kinds: Vec<crabui::StatementKind> = result
+        .statements()
+        .iter()
+        .map(|statement| statement.kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            crabui::StatementKind::Value,
+            crabui::StatementKind::State,
+            crabui::StatementKind::Value,
+            crabui::StatementKind::Query,
+            crabui::StatementKind::Value,
+            crabui::StatementKind::Mutation,
+            crabui::StatementKind::Value,
+        ]
+    );
+    assert!(
+        result.merged_source().contains("$x = 1\n"),
+        "state declaration must be kept: {:?}",
+        result.merged_source()
+    );
+}
+
+#[test]
+fn merge_without_root_keeps_non_reachable_statements_and_preserves_fallback_analysis() {
+    let library = load_validated_library();
+    let current = "page = Stack([a])\na = Text(\"A\")\nx = Text(\"X\")\n";
+    let patch = "x = Text(\"X2\")\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["page", "a", "x"]
+    );
+    assert_eq!(result.program().entry(), Some("page"));
+    assert_eq!(result.program().orphans(), ["x"]);
+    let no_root = result
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == crabui::diagnostics::codes::NO_ROOT)
+        .expect("no-root diagnostic");
+    assert_eq!(
+        no_root.severity(),
+        Some(crabui::diagnostics::DiagnosticSeverity::Warning)
+    );
+    let children = match result.program().evaluated_tree().root() {
+        Some(crabui::parser::Node::Component(root)) => match root.prop("children") {
+            Some(crabui::parser::Node::Array(children)) => children.clone(),
+            other => panic!("expected children array, got {other:?}"),
+        },
+        other => panic!("expected fallback Stack root, got {other:?}"),
+    };
+    assert_eq!(children.len(), 1);
+    let text = match &children[0] {
+        crabui::parser::Node::Component(component) => component.prop("text"),
+        other => panic!("expected Text component, got {other:?}"),
+    };
+    assert_eq!(
+        text,
+        Some(&crabui::parser::Node::Value(Value::String("A".into())))
+    );
+}
+
+#[test]
+fn merge_adding_root_garbage_collects_previously_unreachable_values() {
+    let library = load_validated_library();
+    let current = "a = Text(\"A\")\nb = Text(\"B\")\n$x = 2\n";
+    let patch = "root = Stack([a])\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["a", "$x", "root"]
+    );
+}
+
+#[test]
+fn merge_deleting_root_disables_garbage_collection() {
+    let library = load_validated_library();
+    let current = "$s = 1\nroot = Stack([a])\na = Text(\"A\")\nb = Text(\"B\")\n";
+    let patch = "root = null\n";
+
+    let result = merge_statements(current, patch, &library);
+    assert_eq!(
+        statement_names(result.merged_source(), &library),
+        ["$s", "a", "b"]
+    );
 }
