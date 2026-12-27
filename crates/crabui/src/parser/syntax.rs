@@ -160,6 +160,17 @@ pub(super) fn parse_statement(
     Ok((summary, ast))
 }
 
+fn apply_unary_ops(ops: Vec<UnaryOp>, expr: Expr) -> Expr {
+    let mut expr = expr;
+    for op in ops.into_iter().rev() {
+        expr = Expr::Unary {
+            op,
+            expr: Box::new(expr),
+        };
+    }
+    expr
+}
+
 fn classify(name: &str, expr: &Expr) -> StatementKind {
     let mut inner = expr;
     while let Expr::Group(grouped) = inner {
@@ -265,6 +276,11 @@ impl Parser {
 
     fn parse_ternary(&mut self) -> Result<Expr, ParseError> {
         let condition = self.parse_binary(1)?;
+        self.parse_ternary_tail(condition)
+    }
+
+    #[inline(never)]
+    fn parse_ternary_tail(&mut self, condition: Expr) -> Result<Expr, ParseError> {
         if self.eat(&TokenKind::Question) {
             self.enter_depth()?;
             let then_branch = self.parse_ternary()?;
@@ -283,8 +299,18 @@ impl Parser {
 
     fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, ParseError> {
         let base_depth = self.depth;
+        let left = self.parse_unary()?;
+        self.parse_binary_tail(base_depth, min_precedence, left)
+    }
+
+    #[inline(never)]
+    fn parse_binary_tail(
+        &mut self,
+        base_depth: usize,
+        min_precedence: u8,
+        mut left: Expr,
+    ) -> Result<Expr, ParseError> {
         let mut chain = 0usize;
-        let mut left = self.parse_unary()?;
         while let Some((op, precedence)) = self.peek_kind().and_then(binary_operator) {
             if precedence < min_precedence {
                 break;
@@ -306,6 +332,19 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
         let base_depth = self.depth;
+        let ops = self.parse_unary_prefix()?;
+        let expr = self.parse_postfix()?;
+        Ok(self.finish_unary(base_depth, ops, expr))
+    }
+
+    #[inline(never)]
+    fn finish_unary(&mut self, base_depth: usize, ops: Vec<UnaryOp>, expr: Expr) -> Expr {
+        self.depth = base_depth;
+        apply_unary_ops(ops, expr)
+    }
+
+    #[inline(never)]
+    fn parse_unary_prefix(&mut self) -> Result<Vec<UnaryOp>, ParseError> {
         let mut ops = Vec::new();
         loop {
             if self.eat(&TokenKind::Bang) {
@@ -318,21 +357,22 @@ impl Parser {
             self.depth += 1;
             self.check_depth()?;
         }
-        let mut expr = self.parse_postfix()?;
-        self.depth = base_depth;
-        for op in ops.into_iter().rev() {
-            expr = Expr::Unary {
-                op,
-                expr: Box::new(expr),
-            };
-        }
-        Ok(expr)
+        Ok(ops)
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let base_depth = self.depth;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_tail(base_depth, expr)
+    }
+
+    #[inline(never)]
+    fn parse_postfix_tail(
+        &mut self,
+        base_depth: usize,
+        mut expr: Expr,
+    ) -> Result<Expr, ParseError> {
         let mut chain = 0usize;
-        let mut expr = self.parse_primary()?;
         loop {
             if self.eat(&TokenKind::Dot) {
                 chain += 1;
@@ -366,116 +406,130 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let token = self.peek().cloned().ok_or(ParseError::Syntax)?;
+        let span = token.span;
         match token.kind {
-            TokenKind::Null => {
-                self.advance();
-                Ok(Expr::Literal(Literal::Null))
-            }
-            TokenKind::True => {
-                self.advance();
-                Ok(Expr::Literal(Literal::Bool(true)))
-            }
-            TokenKind::False => {
-                self.advance();
-                Ok(Expr::Literal(Literal::Bool(false)))
-            }
-            TokenKind::Number { value, .. } => {
-                self.advance();
-                Ok(Expr::Literal(Literal::Number(value)))
-            }
-            TokenKind::String(value) => {
-                self.advance();
-                Ok(Expr::Literal(Literal::String(value)))
-            }
+            TokenKind::Null => self.parse_literal_primary(Literal::Null),
+            TokenKind::True => self.parse_literal_primary(Literal::Bool(true)),
+            TokenKind::False => self.parse_literal_primary(Literal::Bool(false)),
+            TokenKind::Number { value, .. } => self.parse_literal_primary(Literal::Number(value)),
+            TokenKind::String(value) => self.parse_literal_primary(Literal::String(value)),
             TokenKind::InvalidNumber => Err(ParseError::Syntax),
-            TokenKind::StateName(name) => {
-                self.advance();
-                if self.eat(&TokenKind::Assign) {
-                    self.enter_depth()?;
-                    let value = self.parse_expression()?;
-                    self.leave_depth();
-                    Ok(Expr::Binding {
-                        name,
-                        value: Box::new(value),
-                    })
-                } else {
-                    Ok(Expr::Reference {
-                        name,
-                        span: token.span,
-                    })
-                }
-            }
-            TokenKind::Identifier(name) => {
-                self.advance();
-                if matches!(self.peek_kind(), Some(TokenKind::LParen))
-                    && is_component_call_name(&name)
-                {
-                    self.advance();
-                    self.enter_depth()?;
-                    let args = self.parse_arguments(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::RParen)?;
-                    self.leave_depth();
-                    Ok(Expr::Call {
-                        target: CallTarget::Component(name),
-                        args,
-                        span: token.span,
-                    })
-                } else if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
-                    self.advance();
-                    self.enter_depth()?;
-                    let _discarded = self.parse_arguments(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::RParen)?;
-                    self.leave_depth();
-                    Ok(Expr::Reference {
-                        name,
-                        span: token.span,
-                    })
-                } else {
-                    Ok(Expr::Reference {
-                        name,
-                        span: token.span,
-                    })
-                }
-            }
-            TokenKind::FunctionName(name) => {
-                self.advance();
-                self.expect(&TokenKind::LParen)?;
-                self.enter_depth()?;
-                let args = self.parse_arguments(&TokenKind::RParen)?;
-                self.expect(&TokenKind::RParen)?;
-                self.leave_depth();
-                Ok(Expr::Call {
-                    target: CallTarget::Function(name),
-                    args,
-                    span: token.span,
-                })
-            }
-            TokenKind::LParen => {
-                self.advance();
-                self.enter_depth()?;
-                let expr = self.parse_expression()?;
-                self.expect(&TokenKind::RParen)?;
-                self.leave_depth();
-                Ok(Expr::Group(Box::new(expr)))
-            }
-            TokenKind::LBracket => {
-                self.advance();
-                self.enter_depth()?;
-                let items = self.parse_arguments(&TokenKind::RBracket)?;
-                self.expect(&TokenKind::RBracket)?;
-                self.leave_depth();
-                Ok(Expr::Array(items))
-            }
-            TokenKind::LBrace => {
-                self.advance();
-                self.enter_depth()?;
-                let entries = self.parse_object_entries()?;
-                self.expect(&TokenKind::RBrace)?;
-                self.leave_depth();
-                Ok(Expr::Object(entries))
-            }
+            TokenKind::StateName(name) => self.parse_state_name_primary(name, span),
+            TokenKind::Identifier(name) => self.parse_identifier_primary(name, span),
+            TokenKind::FunctionName(name) => self.parse_function_primary(name, span),
+            TokenKind::LParen => self.parse_group_primary(),
+            TokenKind::LBracket => self.parse_array_primary(),
+            TokenKind::LBrace => self.parse_object_primary(),
             _ => Err(ParseError::Syntax),
         }
+    }
+
+    #[inline(never)]
+    fn parse_literal_primary(&mut self, literal: Literal) -> Result<Expr, ParseError> {
+        self.advance();
+        Ok(Expr::Literal(literal))
+    }
+
+    #[inline(never)]
+    fn parse_state_name_primary(&mut self, name: String, span: Span) -> Result<Expr, ParseError> {
+        self.advance();
+        if self.eat(&TokenKind::Assign) {
+            self.enter_depth()?;
+            let value = self.parse_expression()?;
+            self.leave_depth();
+            Ok(Expr::Binding {
+                name,
+                value: Box::new(value),
+            })
+        } else {
+            Ok(Expr::Reference { name, span })
+        }
+    }
+
+    #[inline(never)]
+    fn parse_identifier_primary(&mut self, name: String, span: Span) -> Result<Expr, ParseError> {
+        self.advance();
+        if matches!(self.peek_kind(), Some(TokenKind::LParen)) && is_component_call_name(&name) {
+            self.advance();
+            self.enter_depth()?;
+            let args = self.parse_arguments(&TokenKind::RParen)?;
+            self.expect(&TokenKind::RParen)?;
+            self.leave_depth();
+            Ok(Expr::Call {
+                target: CallTarget::Component(name),
+                args,
+                span,
+            })
+        } else if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
+            self.advance();
+            self.enter_depth()?;
+            let _discarded = self.parse_arguments(&TokenKind::RParen)?;
+            self.expect(&TokenKind::RParen)?;
+            self.leave_depth();
+            Ok(Expr::Reference { name, span })
+        } else {
+            Ok(Expr::Reference { name, span })
+        }
+    }
+
+    #[inline(never)]
+    fn parse_function_primary(&mut self, name: String, span: Span) -> Result<Expr, ParseError> {
+        self.advance();
+        self.expect(&TokenKind::LParen)?;
+        self.enter_depth()?;
+        let args = self.parse_arguments(&TokenKind::RParen)?;
+        self.expect(&TokenKind::RParen)?;
+        self.leave_depth();
+        Ok(Expr::Call {
+            target: CallTarget::Function(name),
+            args,
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_group_primary(&mut self) -> Result<Expr, ParseError> {
+        self.advance();
+        self.enter_depth()?;
+        let expr = self.parse_expression()?;
+        self.finish_group_primary(expr)
+    }
+
+    #[inline(never)]
+    fn finish_group_primary(&mut self, expr: Expr) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::RParen)?;
+        self.leave_depth();
+        Ok(Expr::Group(Box::new(expr)))
+    }
+
+    #[inline(never)]
+    fn parse_array_primary(&mut self) -> Result<Expr, ParseError> {
+        self.advance();
+        self.enter_depth()?;
+        let items = self.parse_arguments(&TokenKind::RBracket)?;
+        self.finish_array_primary(items)
+    }
+
+    #[inline(never)]
+    fn finish_array_primary(&mut self, items: Vec<Expr>) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::RBracket)?;
+        self.leave_depth();
+        Ok(Expr::Array(items))
+    }
+
+    #[inline(never)]
+    fn parse_object_primary(&mut self) -> Result<Expr, ParseError> {
+        self.advance();
+        self.enter_depth()?;
+        let entries = self.parse_object_entries()?;
+        self.finish_object_primary(entries)
+    }
+
+    #[inline(never)]
+    fn finish_object_primary(&mut self, entries: Vec<(String, Expr)>) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::RBrace)?;
+        self.leave_depth();
+        Ok(Expr::Object(entries))
     }
 
     fn parse_arguments(&mut self, close: &TokenKind) -> Result<Vec<Expr>, ParseError> {

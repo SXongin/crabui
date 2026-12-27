@@ -173,13 +173,7 @@ fn type_name_matches(
         "number" | "integer" => matches!(node, Node::Value(OpenValue::Number(_))),
         "boolean" => matches!(node, Node::Value(OpenValue::Bool(_))),
         "null" => matches!(node, Node::Value(OpenValue::Null)),
-        "array" => {
-            let is_array = matches!(node, Node::Array(_) | Node::Value(OpenValue::Array(_)));
-            if !is_array {
-                return false;
-            }
-            true
-        }
+        "array" => matches!(node, Node::Array(_) | Node::Value(OpenValue::Array(_))),
         "object" => {
             let is_object = matches!(node, Node::Value(OpenValue::Object(_)) | Node::Object(_));
             if !is_object {

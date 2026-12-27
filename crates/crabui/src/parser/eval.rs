@@ -391,6 +391,12 @@ fn escape_pointer_segment(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
 
+enum ComponentPropsOutcome {
+    Keep(Vec<EvaluatedProp>),
+    Drop,
+    StepExceeded,
+}
+
 enum PropResolution {
     Keep(Node),
     Omit,
@@ -542,49 +548,49 @@ impl Evaluator<'_> {
         self.active_set.remove(name);
     }
 
+    #[inline(never)]
     fn eval_statement_reference(
         &mut self,
         name: &str,
         ctx: &EvalContext,
         value_position: bool,
     ) -> EvalResult {
-        if let Some(&index) = self.last.get(name) {
-            if self.asts[index].kind == StatementKind::Query {
-                return self.eval_query_default(name, index, ctx, value_position);
-            }
-            if self.asts[index].kind == StatementKind::Mutation {
-                return EvalResult {
-                    node: Node::Value(mutation_default_value()),
-                    unresolved: false,
-                    absent: false,
-                    unknown_component: false,
-                };
-            }
-            if self.active.len() >= self.traversal_depth_limit() {
-                self.report_reference_limit(name);
-                return EvalResult {
-                    node: Node::Value(Value::Null),
-                    unresolved: true,
-                    absent: false,
-                    unknown_component: false,
-                };
-            }
-            let expr = self.asts[index].expr.clone();
-            let ref_ctx = ctx.for_referenced_statement(name, index);
-            self.push_active(name);
-            let saved_bindings = std::mem::take(&mut self.loop_bindings);
-            let result = self.eval_expr_positioned(&expr, &ref_ctx, value_position);
-            self.loop_bindings = saved_bindings;
-            self.pop_active(name);
-            result
-        } else {
+        let Some(&index) = self.last.get(name) else {
             self.push_unresolved(name);
-            EvalResult {
-                node: Node::Value(Value::Null),
-                unresolved: true,
+            return unresolved_null_result();
+        };
+        if self.asts[index].kind == StatementKind::Query {
+            return self.eval_query_default(name, index, ctx, value_position);
+        }
+        if self.asts[index].kind == StatementKind::Mutation {
+            return EvalResult {
+                node: Node::Value(mutation_default_value()),
+                unresolved: false,
                 absent: false,
                 unknown_component: false,
-            }
+            };
+        }
+        if self.active.len() >= self.traversal_depth_limit() {
+            return self.reject_reference_limit(name);
+        }
+        let expr = self.asts[index].expr.clone();
+        let ref_ctx = ctx.for_referenced_statement(name, index);
+        self.push_active(name);
+        let saved_bindings = std::mem::take(&mut self.loop_bindings);
+        let result = self.eval_expr_positioned(&expr, &ref_ctx, value_position);
+        self.loop_bindings = saved_bindings;
+        self.pop_active(name);
+        result
+    }
+
+    #[inline(never)]
+    fn reject_reference_limit(&mut self, statement_id: &str) -> EvalResult {
+        self.report_reference_limit(statement_id);
+        EvalResult {
+            node: Node::Value(Value::Null),
+            unresolved: true,
+            absent: false,
+            unknown_component: false,
         }
     }
 
@@ -677,6 +683,7 @@ impl Evaluator<'_> {
         self.eval_expr_positioned(expr, ctx, false)
     }
 
+    #[inline(never)]
     fn eval_expr_positioned(
         &mut self,
         expr: &Expr,
@@ -684,28 +691,10 @@ impl Evaluator<'_> {
         value_position: bool,
     ) -> EvalResult {
         if !self.charge_step() {
-            return EvalResult {
-                node: ops::null_value(),
-                unresolved: true,
-                absent: false,
-                unknown_component: false,
-            };
+            return step_exceeded_action();
         }
         if self.eval_depth >= HARD_EVAL_DEPTH_CEILING {
-            let statement_id = ctx.statement_id.clone();
-            self.report_limit(
-                &statement_id,
-                "evaluation",
-                format!(
-                    "evaluation nesting exceeds stack-safety ceiling of {HARD_EVAL_DEPTH_CEILING}"
-                ),
-            );
-            return EvalResult {
-                node: Node::Value(Value::Null),
-                unresolved: true,
-                absent: false,
-                unknown_component: false,
-            };
+            return self.reject_eval_depth_limit(ctx);
         }
         self.eval_depth += 1;
         let result = self.eval_expr_inner(expr, ctx, value_position);
@@ -713,6 +702,23 @@ impl Evaluator<'_> {
         result
     }
 
+    #[inline(never)]
+    fn reject_eval_depth_limit(&mut self, ctx: &EvalContext) -> EvalResult {
+        let statement_id = ctx.statement_id.clone();
+        self.report_limit(
+            &statement_id,
+            "evaluation",
+            format!("evaluation nesting exceeds stack-safety ceiling of {HARD_EVAL_DEPTH_CEILING}"),
+        );
+        EvalResult {
+            node: Node::Value(Value::Null),
+            unresolved: true,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    #[inline(never)]
     fn eval_expr_inner(
         &mut self,
         expr: &Expr,
@@ -720,196 +726,213 @@ impl Evaluator<'_> {
         value_position: bool,
     ) -> EvalResult {
         match expr {
-            Expr::Literal(literal) => EvalResult {
-                node: Node::Value(literal_value(literal)),
-                unresolved: false,
-                absent: false,
-                unknown_component: false,
-            },
-            Expr::Reference { name, .. } => {
-                if let Some(node) = self.lookup_loop_binding(name) {
-                    EvalResult {
-                        node: node.clone(),
-                        unresolved: false,
-                        absent: false,
-                        unknown_component: false,
-                    }
-                } else if let Some(state_name) = name.strip_prefix('$') {
-                    let key = format!("${state_name}");
-                    if !self.state.contains_key(&key) {
-                        self.state.insert(key.clone(), Value::Null);
-                    }
-                    let value = self.state.get(&key).cloned().unwrap_or(Value::Null);
-                    EvalResult {
-                        node: Node::Value(value),
-                        unresolved: false,
-                        absent: false,
-                        unknown_component: false,
-                    }
-                } else if self.active_set.contains(name) {
-                    self.push_unresolved(name);
-                    EvalResult {
-                        node: Node::Value(Value::Null),
-                        unresolved: true,
-                        absent: false,
-                        unknown_component: false,
-                    }
-                } else {
-                    self.eval_statement_reference(name, ctx, value_position)
-                }
-            }
-            Expr::Binding { name, value } => {
-                let _ = value;
-                if name.starts_with('$') {
-                    self.ensure_state_default(name);
-                }
-                EvalResult {
-                    node: Node::Binding(Binding::new(name.clone())),
-                    unresolved: false,
-                    absent: false,
-                    unknown_component: false,
-                }
-            }
-            Expr::Array(items) => {
-                let nodes = self.eval_array(items, ctx);
-                EvalResult {
-                    node: Node::Array(nodes),
-                    unresolved: false,
-                    absent: false,
-                    unknown_component: false,
-                }
-            }
-            Expr::Object(entries) => {
-                let mut converted = Vec::with_capacity(entries.len());
-                for (index, (key, value)) in entries.iter().enumerate() {
-                    let entry_ctx = ctx.with_object_entry(index);
-                    let result = self.eval_expr(value, &entry_ctx);
-                    converted.push((key.clone(), result.node));
-                }
-                let node = if converted
-                    .iter()
-                    .all(|(_, value)| value.to_plain_value().is_some())
-                {
-                    let mut object = Object::with_capacity(converted.len());
-                    for (key, value) in converted {
-                        object.insert(key, value.to_plain_value().unwrap_or(Value::Null));
-                    }
-                    Node::Value(Value::Object(object))
-                } else {
-                    Node::Object(converted)
-                };
-                EvalResult {
-                    node,
-                    unresolved: false,
-                    absent: false,
-                    unknown_component: false,
-                }
-            }
+            Expr::Literal(literal) => literal_result(literal),
+            Expr::Reference { name, .. } => self.eval_reference_expr(name, ctx, value_position),
+            Expr::Binding { name, value } => self.eval_binding_expr(name, value),
+            Expr::Array(items) => array_result(self.eval_array(items, ctx)),
+            Expr::Object(entries) => self.eval_object_expr(entries, ctx),
             Expr::Call { target, args, .. } => self.eval_call(target, args, ctx, value_position),
             Expr::Group(inner) => self.eval_expr_positioned(inner, ctx, value_position),
-            Expr::Unary { op, expr } => {
-                let inner = self.eval_expr(expr, ctx);
-                let node = match op {
-                    UnaryOp::Not => Node::Value(Value::Bool(!ops::is_truthy(&inner.node))),
-                    UnaryOp::Negate => ops::negate(&inner.node),
-                };
-                EvalResult {
-                    node,
-                    unresolved: inner.unresolved,
-                    absent: false,
-                    unknown_component: false,
-                }
-            }
+            Expr::Unary { op, expr } => self.eval_unary_expr(*op, expr, ctx),
             Expr::Binary {
                 op, left, right, ..
-            } => {
-                if *op == BinaryOp::Or {
-                    let left_result = self.eval_expr(left, ctx);
-                    if ops::is_truthy(&left_result.node) {
-                        return left_result;
-                    }
-                    return self.eval_expr(right, ctx);
-                }
-                if *op == BinaryOp::And {
-                    let left_result = self.eval_expr(left, ctx);
-                    if !ops::is_truthy(&left_result.node) {
-                        return left_result;
-                    }
-                    return self.eval_expr(right, ctx);
-                }
-                let left_result = self.eval_expr(left, ctx);
-                let right_result = self.eval_expr(right, ctx);
-                let node = match op {
-                    BinaryOp::Or | BinaryOp::And => unreachable!(),
-                    BinaryOp::Equal => Node::Value(Value::Bool(ops::loose_equal(
-                        &left_result.node,
-                        &right_result.node,
-                    ))),
-                    BinaryOp::NotEqual => Node::Value(Value::Bool(!ops::loose_equal(
-                        &left_result.node,
-                        &right_result.node,
-                    ))),
-                    BinaryOp::Greater => Node::Value(Value::Bool(ops::greater(
-                        &left_result.node,
-                        &right_result.node,
-                    ))),
-                    BinaryOp::Less => Node::Value(Value::Bool(ops::less(
-                        &left_result.node,
-                        &right_result.node,
-                    ))),
-                    BinaryOp::GreaterEqual => Node::Value(Value::Bool(ops::greater_equal(
-                        &left_result.node,
-                        &right_result.node,
-                    ))),
-                    BinaryOp::LessEqual => Node::Value(Value::Bool(ops::less_equal(
-                        &left_result.node,
-                        &right_result.node,
-                    ))),
-                    BinaryOp::Add => ops::add(&left_result.node, &right_result.node),
-                    BinaryOp::Subtract => ops::subtract(&left_result.node, &right_result.node),
-                    BinaryOp::Multiply => ops::multiply(&left_result.node, &right_result.node),
-                    BinaryOp::Divide => ops::divide(&left_result.node, &right_result.node),
-                    BinaryOp::Remainder => ops::remainder(&left_result.node, &right_result.node),
-                };
-                EvalResult {
-                    node,
-                    unresolved: left_result.unresolved || right_result.unresolved,
-                    absent: false,
-                    unknown_component: false,
-                }
-            }
+            } => self.eval_binary_expr(*op, left, right, ctx),
             Expr::Ternary {
                 condition,
                 then_branch,
                 else_branch,
-            } => {
-                let condition_result = self.eval_expr(condition, ctx);
-                if ops::is_truthy(&condition_result.node) {
-                    self.eval_expr(then_branch, ctx)
-                } else {
-                    self.eval_expr(else_branch, ctx)
-                }
+            } => self.eval_ternary_expr(condition, then_branch, else_branch, ctx),
+            Expr::Member { object, field } => self.eval_member_expr(object, field, ctx),
+            Expr::Index { object, index } => self.eval_index_expr(object, index, ctx),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_reference_expr(
+        &mut self,
+        name: &str,
+        ctx: &EvalContext,
+        value_position: bool,
+    ) -> EvalResult {
+        if let Some(node) = self.lookup_loop_binding(name) {
+            return resolved_result(node.clone());
+        }
+        if let Some(state_name) = name.strip_prefix('$') {
+            return self.eval_state_reference(state_name);
+        }
+        if self.active_set.contains(name) {
+            self.push_unresolved(name);
+            return unresolved_null_result();
+        }
+        self.eval_statement_reference(name, ctx, value_position)
+    }
+
+    #[inline(never)]
+    fn eval_state_reference(&mut self, state_name: &str) -> EvalResult {
+        let key = format!("${state_name}");
+        if !self.state.contains_key(&key) {
+            self.state.insert(key.clone(), Value::Null);
+        }
+        let value = self.state.get(&key).cloned().unwrap_or(Value::Null);
+        resolved_result(Node::Value(value))
+    }
+
+    #[inline(never)]
+    fn eval_binding_expr(&mut self, name: &str, _value: &Expr) -> EvalResult {
+        if name.starts_with('$') {
+            self.ensure_state_default(name);
+        }
+        EvalResult {
+            node: Node::Binding(Binding::new(name.to_owned())),
+            unresolved: false,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_object_expr(&mut self, entries: &[(String, Expr)], ctx: &EvalContext) -> EvalResult {
+        let mut converted = Vec::with_capacity(entries.len());
+        for (index, (key, value)) in entries.iter().enumerate() {
+            let entry_ctx = ctx.with_object_entry(index);
+            let result = self.eval_expr(value, &entry_ctx);
+            converted.push((key.clone(), result.node));
+        }
+        let node = if converted
+            .iter()
+            .all(|(_, value)| value.to_plain_value().is_some())
+        {
+            let mut object = Object::with_capacity(converted.len());
+            for (key, value) in converted {
+                object.insert(key, value.to_plain_value().unwrap_or(Value::Null));
             }
-            Expr::Member { object, field } => {
-                let result = self.eval_expr(object, ctx);
-                EvalResult {
-                    node: ops::member(&result.node, field),
-                    unresolved: result.unresolved,
-                    absent: false,
-                    unknown_component: result.unknown_component,
-                }
+            Node::Value(Value::Object(object))
+        } else {
+            Node::Object(converted)
+        };
+        EvalResult {
+            node,
+            unresolved: false,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_unary_expr(&mut self, op: UnaryOp, expr: &Expr, ctx: &EvalContext) -> EvalResult {
+        let inner = self.eval_expr(expr, ctx);
+        let node = match op {
+            UnaryOp::Not => Node::Value(Value::Bool(!ops::is_truthy(&inner.node))),
+            UnaryOp::Negate => ops::negate(&inner.node),
+        };
+        EvalResult {
+            node,
+            unresolved: inner.unresolved,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_binary_expr(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        ctx: &EvalContext,
+    ) -> EvalResult {
+        if op == BinaryOp::Or {
+            let left_result = self.eval_expr(left, ctx);
+            if ops::is_truthy(&left_result.node) {
+                return left_result;
             }
-            Expr::Index { object, index } => {
-                let object_result = self.eval_expr(object, ctx);
-                let index_result = self.eval_expr(index, ctx);
-                EvalResult {
-                    node: ops::index(&object_result.node, &index_result.node),
-                    unresolved: object_result.unresolved || index_result.unresolved,
-                    absent: false,
-                    unknown_component: object_result.unknown_component
-                        || index_result.unknown_component,
-                }
+            return self.eval_expr(right, ctx);
+        }
+        if op == BinaryOp::And {
+            let left_result = self.eval_expr(left, ctx);
+            if !ops::is_truthy(&left_result.node) {
+                return left_result;
             }
+            return self.eval_expr(right, ctx);
+        }
+        let left_result = self.eval_expr(left, ctx);
+        let right_result = self.eval_expr(right, ctx);
+        let node = match op {
+            BinaryOp::Or | BinaryOp::And => unreachable!(),
+            BinaryOp::Equal => Node::Value(Value::Bool(ops::loose_equal(
+                &left_result.node,
+                &right_result.node,
+            ))),
+            BinaryOp::NotEqual => Node::Value(Value::Bool(!ops::loose_equal(
+                &left_result.node,
+                &right_result.node,
+            ))),
+            BinaryOp::Greater => Node::Value(Value::Bool(ops::greater(
+                &left_result.node,
+                &right_result.node,
+            ))),
+            BinaryOp::Less => Node::Value(Value::Bool(ops::less(
+                &left_result.node,
+                &right_result.node,
+            ))),
+            BinaryOp::GreaterEqual => Node::Value(Value::Bool(ops::greater_equal(
+                &left_result.node,
+                &right_result.node,
+            ))),
+            BinaryOp::LessEqual => Node::Value(Value::Bool(ops::less_equal(
+                &left_result.node,
+                &right_result.node,
+            ))),
+            BinaryOp::Add => ops::add(&left_result.node, &right_result.node),
+            BinaryOp::Subtract => ops::subtract(&left_result.node, &right_result.node),
+            BinaryOp::Multiply => ops::multiply(&left_result.node, &right_result.node),
+            BinaryOp::Divide => ops::divide(&left_result.node, &right_result.node),
+            BinaryOp::Remainder => ops::remainder(&left_result.node, &right_result.node),
+        };
+        EvalResult {
+            node,
+            unresolved: left_result.unresolved || right_result.unresolved,
+            absent: false,
+            unknown_component: false,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_ternary_expr(
+        &mut self,
+        condition: &Expr,
+        then_branch: &Expr,
+        else_branch: &Expr,
+        ctx: &EvalContext,
+    ) -> EvalResult {
+        let condition_result = self.eval_expr(condition, ctx);
+        if ops::is_truthy(&condition_result.node) {
+            self.eval_expr(then_branch, ctx)
+        } else {
+            self.eval_expr(else_branch, ctx)
+        }
+    }
+
+    #[inline(never)]
+    fn eval_member_expr(&mut self, object: &Expr, field: &str, ctx: &EvalContext) -> EvalResult {
+        let result = self.eval_expr(object, ctx);
+        EvalResult {
+            node: ops::member(&result.node, field),
+            unresolved: result.unresolved,
+            absent: false,
+            unknown_component: result.unknown_component,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_index_expr(&mut self, object: &Expr, index: &Expr, ctx: &EvalContext) -> EvalResult {
+        let object_result = self.eval_expr(object, ctx);
+        let index_result = self.eval_expr(index, ctx);
+        EvalResult {
+            node: ops::index(&object_result.node, &index_result.node),
+            unresolved: object_result.unresolved || index_result.unresolved,
+            absent: false,
+            unknown_component: object_result.unknown_component || index_result.unknown_component,
         }
     }
 
@@ -926,6 +949,7 @@ impl Evaluator<'_> {
         nodes
     }
 
+    #[inline(never)]
     fn eval_value_position(&mut self, expr: &Expr, ctx: &EvalContext) -> EvalResult {
         let mut inner = expr;
         while let Expr::Group(grouped) = inner {
@@ -937,23 +961,28 @@ impl Evaluator<'_> {
         } = inner
         {
             if name == "Query" || name == "Mutation" {
-                self.push_diagnostic(
-                    ctx,
-                    Diagnostic::new(
-                        DiagnosticSource::Parser,
-                        codes::INLINE_RESERVED,
-                        format!("{name} is only valid as the whole right side of a statement"),
-                    ),
-                );
-                return EvalResult {
-                    node: Node::Value(Value::Null),
-                    unresolved: false,
-                    absent: true,
-                    unknown_component: false,
-                };
+                return self.reject_inline_reserved(name, ctx);
             }
         }
         self.eval_expr_positioned(expr, ctx, true)
+    }
+
+    #[inline(never)]
+    fn reject_inline_reserved(&mut self, name: &str, ctx: &EvalContext) -> EvalResult {
+        self.push_diagnostic(
+            ctx,
+            Diagnostic::new(
+                DiagnosticSource::Parser,
+                codes::INLINE_RESERVED,
+                format!("{name} is only valid as the whole right side of a statement"),
+            ),
+        );
+        EvalResult {
+            node: Node::Value(Value::Null),
+            unresolved: false,
+            absent: true,
+            unknown_component: false,
+        }
     }
 
     fn eval_call(
@@ -1765,6 +1794,7 @@ impl Evaluator<'_> {
         format!("Available functions: {}", names.join(", "))
     }
 
+    #[inline(never)]
     fn eval_component_call(
         &mut self,
         name: &str,
@@ -1784,90 +1814,71 @@ impl Evaluator<'_> {
             return self.eval_action_wrapper(args, ctx);
         }
         let Some(component) = self.library.component(name).cloned() else {
-            self.push_diagnostic(
-                ctx,
-                Diagnostic::new(
-                    DiagnosticSource::Parser,
-                    codes::UNKNOWN_COMPONENT,
-                    format!("Unknown component {name}"),
-                )
-                .with_component(name)
-                .with_hint(available_components_hint(self.library)),
-            );
-            let computed = !value_position;
-            return EvalResult {
-                node: Node::Value(Value::Null),
-                unresolved: false,
-                absent: !computed,
-                unknown_component: computed,
-            };
+            return self.eval_unknown_component(name, ctx, value_position);
         };
-        let hint = signature_hint(&component.name, &component.props);
+        self.eval_known_component(&component, args, ctx)
+    }
+
+    #[inline(never)]
+    fn eval_unknown_component(
+        &mut self,
+        name: &str,
+        ctx: &EvalContext,
+        value_position: bool,
+    ) -> EvalResult {
+        self.push_diagnostic(
+            ctx,
+            Diagnostic::new(
+                DiagnosticSource::Parser,
+                codes::UNKNOWN_COMPONENT,
+                format!("Unknown component {name}"),
+            )
+            .with_component(name)
+            .with_hint(available_components_hint(self.library)),
+        );
+        let computed = !value_position;
+        EvalResult {
+            node: Node::Value(Value::Null),
+            unresolved: false,
+            absent: !computed,
+            unknown_component: computed,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_known_component(
+        &mut self,
+        component: &ValidatedComponent,
+        args: &[Expr],
+        ctx: &EvalContext,
+    ) -> EvalResult {
+        let outcome = self.eval_component_props(component, args, ctx);
+        let (props, drop_component) = match outcome {
+            ComponentPropsOutcome::StepExceeded => return step_exceeded_action(),
+            ComponentPropsOutcome::Drop => (Vec::new(), true),
+            ComponentPropsOutcome::Keep(props) => (props, false),
+        };
+        if args.len() > component.props.len() {
+            self.report_component_excess_args(ctx, component);
+        }
+        if drop_component {
+            return absent_result();
+        }
+        self.assemble_component_result(component, props, ctx)
+    }
+
+    #[inline(never)]
+    fn assemble_component_result(
+        &mut self,
+        component: &ValidatedComponent,
+        props: Vec<EvaluatedProp>,
+        ctx: &EvalContext,
+    ) -> EvalResult {
         let instance_path_text = ctx
             .instance_path
             .clone()
             .unwrap_or_else(|| component.name.clone());
         let instance_path = InstancePath::from_string(instance_path_text);
-        let mut props = Vec::new();
-        let mut drop_component = false;
-        for (index, prop_schema) in component.props.iter().enumerate() {
-            let prop_ctx = ctx.with_prop(&prop_schema.name);
-            let evaluated = match args.get(index) {
-                None => None,
-                Some(argument) => {
-                    if prop_schema.binding {
-                        if let Some(binding) = binding_target(argument).map(ToOwned::to_owned) {
-                            self.ensure_state_default(&binding);
-                            Some(EvalResult {
-                                node: Node::Binding(Binding::new(binding)),
-                                unresolved: false,
-                                absent: false,
-                                unknown_component: false,
-                            })
-                        } else {
-                            Some(self.eval_value_position(argument, &prop_ctx))
-                        }
-                    } else {
-                        Some(self.eval_value_position(argument, &prop_ctx))
-                    }
-                }
-            };
-            if self.step_exceeded {
-                return EvalResult {
-                    node: ops::null_value(),
-                    unresolved: true,
-                    absent: false,
-                    unknown_component: false,
-                };
-            }
-            match self.resolve_prop(&component, prop_schema, &hint, evaluated, &prop_ctx) {
-                PropResolution::Keep(node) => {
-                    props.push(EvaluatedProp::new(prop_schema.name.clone(), node));
-                }
-                PropResolution::Omit => {}
-                PropResolution::DropComponent => drop_component = true,
-            }
-        }
-        if args.len() > component.props.len() {
-            self.push_diagnostic(
-                ctx,
-                Diagnostic::new(
-                    DiagnosticSource::Parser,
-                    codes::EXCESS_ARGS,
-                    format!("too many arguments for {}", component.name),
-                )
-                .with_component(component.name.clone())
-                .with_hint(hint),
-            );
-        }
-        if drop_component {
-            return EvalResult {
-                node: Node::Value(Value::Null),
-                unresolved: false,
-                absent: true,
-                unknown_component: false,
-            };
-        }
         if ctx.at_statement_root {
             self.origins
                 .insert(instance_path.as_str().to_owned(), ctx.statement_id.clone());
@@ -1879,6 +1890,74 @@ impl Evaluator<'_> {
             absent: false,
             unknown_component: false,
         }
+    }
+
+    #[inline(never)]
+    fn report_component_excess_args(&mut self, ctx: &EvalContext, component: &ValidatedComponent) {
+        let hint = signature_hint(&component.name, &component.props);
+        self.push_diagnostic(
+            ctx,
+            Diagnostic::new(
+                DiagnosticSource::Parser,
+                codes::EXCESS_ARGS,
+                format!("too many arguments for {}", component.name),
+            )
+            .with_component(component.name.clone())
+            .with_hint(hint),
+        );
+    }
+
+    #[inline(never)]
+    fn eval_component_props(
+        &mut self,
+        component: &ValidatedComponent,
+        args: &[Expr],
+        ctx: &EvalContext,
+    ) -> ComponentPropsOutcome {
+        let hint = signature_hint(&component.name, &component.props);
+        let mut props = Vec::new();
+        let mut drop_component = false;
+        for (index, prop_schema) in component.props.iter().enumerate() {
+            let prop_ctx = ctx.with_prop(&prop_schema.name);
+            let evaluated = self.eval_component_arg(prop_schema, args.get(index), &prop_ctx);
+            if self.step_exceeded {
+                return ComponentPropsOutcome::StepExceeded;
+            }
+            match self.resolve_prop(component, prop_schema, &hint, evaluated, &prop_ctx) {
+                PropResolution::Keep(node) => {
+                    props.push(EvaluatedProp::new(prop_schema.name.clone(), node));
+                }
+                PropResolution::Omit => {}
+                PropResolution::DropComponent => drop_component = true,
+            }
+        }
+        if drop_component {
+            ComponentPropsOutcome::Drop
+        } else {
+            ComponentPropsOutcome::Keep(props)
+        }
+    }
+
+    #[inline(never)]
+    fn eval_component_arg(
+        &mut self,
+        prop_schema: &ValidatedProp,
+        argument: Option<&Expr>,
+        ctx: &EvalContext,
+    ) -> Option<EvalResult> {
+        let argument = argument?;
+        if prop_schema.binding {
+            if let Some(binding) = binding_target(argument).map(ToOwned::to_owned) {
+                self.ensure_state_default(&binding);
+                return Some(EvalResult {
+                    node: Node::Binding(Binding::new(binding)),
+                    unresolved: false,
+                    absent: false,
+                    unknown_component: false,
+                });
+            }
+        }
+        Some(self.eval_value_position(argument, ctx))
     }
 
     fn resolve_prop(
@@ -2099,6 +2178,51 @@ impl Evaluator<'_> {
             }
         }
         orphans
+    }
+}
+
+fn literal_result(literal: &Literal) -> EvalResult {
+    EvalResult {
+        node: Node::Value(literal_value(literal)),
+        unresolved: false,
+        absent: false,
+        unknown_component: false,
+    }
+}
+
+fn array_result(nodes: Vec<Node>) -> EvalResult {
+    EvalResult {
+        node: Node::Array(nodes),
+        unresolved: false,
+        absent: false,
+        unknown_component: false,
+    }
+}
+
+fn resolved_result(node: Node) -> EvalResult {
+    EvalResult {
+        node,
+        unresolved: false,
+        absent: false,
+        unknown_component: false,
+    }
+}
+
+fn absent_result() -> EvalResult {
+    EvalResult {
+        node: Node::Value(Value::Null),
+        unresolved: false,
+        absent: true,
+        unknown_component: false,
+    }
+}
+
+fn unresolved_null_result() -> EvalResult {
+    EvalResult {
+        node: Node::Value(Value::Null),
+        unresolved: true,
+        absent: false,
+        unknown_component: false,
     }
 }
 
