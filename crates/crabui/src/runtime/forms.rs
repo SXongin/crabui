@@ -334,18 +334,25 @@ impl Analysis {
         self.nearest_form
             .insert(component.path().clone(), current_form);
         if let Some(field_profile) = profile.field_component(component.component()) {
-            if let Some(name) = field_name(component, field_profile) {
+            let (binding, target_variable) = if field_profile.bindable() {
+                match component.prop(field_profile.value_prop()) {
+                    Some(Node::Binding(binding)) => (true, Some(binding.name().to_owned())),
+                    _ => (false, None),
+                }
+            } else {
+                (false, None)
+            };
+            let derived_name = if field_profile.name_from_binding() {
+                target_variable
+                    .as_deref()
+                    .map(|target| target.strip_prefix('$').unwrap_or(target).to_owned())
+            } else {
+                field_name(component, field_profile).map(str::to_owned)
+            };
+            if let Some(name) = derived_name {
                 let scope_path = current_form
                     .map(|index| self.forms[index].instance_path.as_str().to_owned())
                     .unwrap_or_else(|| PAGE_SCOPE.to_owned());
-                let (binding, target_variable) = if field_profile.bindable() {
-                    match component.prop(field_profile.value_prop()) {
-                        Some(Node::Binding(binding)) => (true, Some(binding.name().to_owned())),
-                        _ => (false, None),
-                    }
-                } else {
-                    (false, None)
-                };
                 let rules = field_profile
                     .rules_prop()
                     .and_then(|prop| component.prop(prop))
