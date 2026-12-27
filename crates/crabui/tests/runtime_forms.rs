@@ -720,6 +720,268 @@ tierField = Input("tier", "Tier", $tier)
 }
 
 #[test]
+fn invalid_submit_commits_validation_diagnostic_in_snapshot_and_delta() {
+    let runtime = form_action_runtime_with_descriptor();
+    let source = r#"$email = ""
+$tier = ""
+$submitted = false
+root = Stack([signup])
+signup = Form("signup", [emailField, tierField], Action([@Set($submitted, true), @ToAssistant("Submitted")]))
+emailField = Input("email", "Email", $email, {required: true, email: true})
+tierField = Input("tier", "Tier", $tier)
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    assert!(session.snapshot().diagnostics().is_empty());
+    let form_path = form(session.snapshot().forms(), "signup")
+        .instance_path()
+        .clone();
+
+    let invalid = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![("email", string("bad")), ("tier", string("gold"))]),
+    });
+    assert_eq!(invalid.mode, RuntimeMode::Ready);
+    assert_eq!(invalid.revision, 1);
+    assert!(invalid.effects.is_empty(), "{:?}", invalid.effects);
+    assert!(invalid.events.is_empty(), "{:?}", invalid.events);
+    assert_eq!(invalid.diagnostics.len(), 1, "{:?}", invalid.diagnostics);
+    let diagnostic = &invalid.diagnostics[0];
+    assert_eq!(diagnostic.source(), crabui::DiagnosticSource::Runtime);
+    assert_eq!(diagnostic.code(), "validation-failed");
+    assert_eq!(diagnostic.path(), Some(form_path.as_str()));
+    assert!(
+        diagnostic
+            .hint()
+            .is_some_and(|hint| hint.contains("email") && !hint.contains("tier")),
+        "{:?}",
+        diagnostic.hint()
+    );
+    let snapshot_diagnostics = session.snapshot().diagnostics();
+    assert_eq!(
+        snapshot_diagnostics,
+        std::slice::from_ref(diagnostic),
+        "the committed snapshot exposes the validation-failed runtime diagnostic"
+    );
+    assert_eq!(
+        snapshot_diagnostics
+            .iter()
+            .filter(|entry| entry.code() == "validation-failed")
+            .count(),
+        1,
+        "validation-failed must not be duplicated: {snapshot_diagnostics:?}"
+    );
+    assert_eq!(
+        session.snapshot().state().get("$email"),
+        Some(&string("bad"))
+    );
+    assert_eq!(
+        session.snapshot().state().get("$tier"),
+        Some(&string("gold"))
+    );
+    let issues = session.snapshot().field_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].field(), "email");
+
+    let persisted = session.persisted_state();
+    let restored: PersistedMessageState =
+        serde_json::from_str(&serde_json::to_string(&persisted).expect("serialize"))
+            .expect("deserialize");
+    let (reopened, reopened_outcome) = runtime.ready(source, restored);
+    assert!(
+        reopened_outcome.diagnostics.is_empty(),
+        "{:?}",
+        reopened_outcome.diagnostics
+    );
+    assert_eq!(
+        reopened.snapshot().state().get("$email"),
+        Some(&string("bad"))
+    );
+    assert_eq!(reopened.snapshot().field_issues().len(), 1);
+    assert!(
+        reopened
+            .snapshot()
+            .diagnostics()
+            .iter()
+            .all(|entry| entry.code() != "validation-failed"),
+        "validation diagnostics stay ephemeral across reopen: {:?}",
+        reopened.snapshot().diagnostics()
+    );
+
+    let valid = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![("email", string("a@b.co"))]),
+    });
+    assert_eq!(valid.revision, 2);
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    assert!(
+        session.snapshot().diagnostics().is_empty(),
+        "a valid commit drops the previous validation diagnostic: {:?}",
+        session.snapshot().diagnostics()
+    );
+}
+
+#[test]
+fn repeated_invalid_submits_keep_one_snapshot_diagnostic_and_update_changed_fields() {
+    let runtime = form_action_runtime_with_descriptor();
+    let source = r#"$email = ""
+$tier = ""
+root = Stack([signup])
+signup = Form("signup", [emailField, tierField], Action([@ToAssistant("Submitted")]))
+emailField = Input("email", "Email", $email, {required: true, email: true})
+tierField = Input("tier", "Tier", $tier, {required: true})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+    let form_path = form(session.snapshot().forms(), "signup")
+        .instance_path()
+        .clone();
+
+    let first = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![("email", string("bad")), ("tier", string("gold"))]),
+    });
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.diagnostics.len(), 1, "{:?}", first.diagnostics);
+    assert_eq!(first.diagnostics[0].code(), "validation-failed");
+    assert!(
+        first.diagnostics[0]
+            .hint()
+            .is_some_and(|hint| hint.contains("email") && !hint.contains("tier")),
+        "{:?}",
+        first.diagnostics[0].hint()
+    );
+    assert_eq!(
+        session.snapshot().diagnostics(),
+        first.diagnostics.as_slice()
+    );
+
+    let repeated = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![
+            ("email", string("still-bad")),
+            ("tier", string("gold")),
+        ]),
+    });
+    assert_eq!(repeated.revision, 2);
+    assert_eq!(repeated.diagnostics.len(), 1, "{:?}", repeated.diagnostics);
+    assert_eq!(repeated.diagnostics[0].code(), "validation-failed");
+    let snapshot_diagnostics = session.snapshot().diagnostics();
+    assert_eq!(
+        snapshot_diagnostics.len(),
+        1,
+        "repeated invalid submits must not duplicate snapshot diagnostics: {snapshot_diagnostics:?}"
+    );
+    assert_eq!(snapshot_diagnostics[0].code(), "validation-failed");
+    assert_eq!(snapshot_diagnostics[0].hint(), first.diagnostics[0].hint());
+
+    let changed_fields = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![("email", string("a@b.co")), ("tier", string(""))]),
+    });
+    assert_eq!(changed_fields.revision, 3);
+    assert_eq!(
+        changed_fields.diagnostics.len(),
+        1,
+        "{:?}",
+        changed_fields.diagnostics
+    );
+    let diagnostic = &changed_fields.diagnostics[0];
+    assert_eq!(diagnostic.code(), "validation-failed");
+    assert!(
+        diagnostic
+            .hint()
+            .is_some_and(|hint| hint.contains("tier") && !hint.contains("email")),
+        "{:?}",
+        diagnostic.hint()
+    );
+    assert_eq!(
+        session.snapshot().diagnostics(),
+        std::slice::from_ref(diagnostic),
+        "a changed failing-field set replaces the previous snapshot diagnostic"
+    );
+
+    let valid = session.dispatch(Command::SubmitForm {
+        form: form_path,
+        patch: object(vec![("tier", string("gold"))]),
+    });
+    assert_eq!(valid.revision, 4);
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    assert!(session.snapshot().diagnostics().is_empty());
+}
+
+#[test]
+fn invalid_submit_validation_diagnostic_orders_after_parser_and_before_query_errors() {
+    let runtime = reference_runtime_with_tools(&["listTickets"]);
+    let source = r#"$email = ""
+root = Stack([signup, broken, Text(tickets.rows[0].title)])
+signup = Form("signup", [emailField])
+emailField = Input("email", "Email", $email, {required: true, email: true})
+broken = Missing("x")
+tickets = Query("missingTool", {}, {rows: []})
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    let open_sources: Vec<_> = open
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.source())
+        .collect();
+    let last_parser_open = open_sources
+        .iter()
+        .rposition(|source| *source == crabui::DiagnosticSource::Parser)
+        .expect("parser diagnostic");
+    let first_query_open = open_sources
+        .iter()
+        .position(|source| *source == crabui::DiagnosticSource::Query)
+        .expect("query diagnostic");
+    assert!(
+        last_parser_open < first_query_open,
+        "parser diagnostics precede query errors: {open_sources:?}"
+    );
+    let form_path = form(session.snapshot().forms(), "signup")
+        .instance_path()
+        .clone();
+
+    let invalid = session.dispatch(Command::SubmitForm {
+        form: form_path.clone(),
+        patch: object(vec![("email", string("bad"))]),
+    });
+    assert_eq!(invalid.revision, 1);
+    assert_eq!(invalid.diagnostics.len(), 1, "{:?}", invalid.diagnostics);
+    assert_eq!(invalid.diagnostics[0].code(), "validation-failed");
+    let snapshot_diagnostics = session.snapshot().diagnostics();
+    let runtime_positions: Vec<_> = snapshot_diagnostics
+        .iter()
+        .enumerate()
+        .filter_map(|(index, diagnostic)| {
+            (diagnostic.source() == crabui::DiagnosticSource::Runtime).then_some(index)
+        })
+        .collect();
+    assert_eq!(runtime_positions.len(), 1, "{snapshot_diagnostics:?}");
+    let runtime_index = runtime_positions[0];
+    assert_eq!(snapshot_diagnostics[runtime_index], invalid.diagnostics[0]);
+    assert!(
+        snapshot_diagnostics[..runtime_index]
+            .iter()
+            .all(|diagnostic| diagnostic.source() == crabui::DiagnosticSource::Parser),
+        "{snapshot_diagnostics:?}"
+    );
+    assert!(
+        snapshot_diagnostics[runtime_index + 1..]
+            .iter()
+            .all(|diagnostic| diagnostic.source() == crabui::DiagnosticSource::Query),
+        "{snapshot_diagnostics:?}"
+    );
+    assert_eq!(
+        snapshot_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "validation-failed")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn invalid_submit_form_bound_to_query_dependency_stores_without_query_effects() {
     let runtime = reference_runtime_with_tools(&["listTickets"]);
     let source = r#"$email = ""
