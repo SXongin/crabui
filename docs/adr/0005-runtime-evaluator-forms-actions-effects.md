@@ -1,5 +1,14 @@
 # Evaluator, state, forms, actions, and host effects model
 
+> **Amendment (2026-12-27) — Spec 2 pure evaluation landed:** Spec 2 (#22)
+> landed the pure pieces this ADR assumes: finite `Value`/`Number`/`Object`,
+> the pure evaluator and built-ins (`@Sort` backed by pinned
+> `icu_collator =2.1.2`), the synchronous custom-function registry, pure
+> action-expression summaries and state defaults, and the canonical
+> `validation` rule engine (`regex =1.13.2`). Those pieces are the inputs to
+> the Spec 3 runtime; stateful runtime, sessions, forms, action execution,
+> and host effects remain Spec 3 work.
+
 CrabUI's OpenUI 1.0 runtime is a synchronous deterministic state machine over
 immutable snapshots; the host owns async tool execution, timers, persistence,
 transport, and conversation formatting. Each revision re-evaluates the whole

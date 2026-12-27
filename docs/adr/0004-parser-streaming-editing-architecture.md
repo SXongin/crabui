@@ -1,5 +1,16 @@
 # Parser, streaming, and incremental editing architecture
 
+> **Amendment (2026-12-27) — Spec 2 pure language core landed:** Spec 2 (#22)
+> landed the pure parser/evaluator stack in code as separated modules: public
+> `value` (finite `Value`/`Number`/`Object`), `serialize`, and `validation`,
+> plus private `parser` modules `source` (preparation), `lexer`, `boundary`
+> (shared statement scanner), `syntax` (span-carrying AST), `validate`
+> (library-aware analysis/validation), `eval`/`builtins`/`ops`/`custom`/
+> `evaluated` (pure evaluation and evaluated-tree vocabulary), `stream`
+> (`StreamParser`), and `editing` (`merge_statements`). This Spec 2 core
+> supplies the pure language layer consumed by the Spec 3 runtime; stateful
+> runtime, session, form, and host-effect work remain in Spec 3.
+
 CrabUI's OpenUI 1.0 parser is a stack of four pure internal layers — message
 protocol, source preparation, syntax, and analysis — behind one convenience
 entry point, with no parser-generator or runtime dependency. The message
