@@ -66,6 +66,7 @@ name = "crabui-channel-feishu"
 version = "0.0.1"
 dependencies = [
  "crabui",
+ "serde",
  "serde_json",
 ]
 

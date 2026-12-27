@@ -1,0 +1,200 @@
+//! Host-facing Feishu channel, sessions, records, and render results.
+
+use crabui::{
+    Command, ConfigError, CustomFunctions, Diagnostic, FormSpec, HostEffect, HostEvent, Limits,
+    PersistedMessageState, Runtime, RuntimeConfig, RuntimeMode, RuntimeSnapshot, ToolCatalog,
+    Value,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::card::FeishuCard;
+use crate::profile::feishu_profile;
+use crate::{feishu_library, render::render_snapshot};
+
+/// Host configuration for [`FeishuChannel`].
+///
+/// The default configuration is neutral: an empty tool catalog, no custom
+/// functions, and default [`Limits`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct FeishuConfig {
+    /// Ordered, case-sensitive host tool catalog.
+    pub tools: ToolCatalog,
+    /// Synchronous host-supplied custom functions.
+    pub custom_functions: CustomFunctions,
+    /// Safety limits applied to parsing and runtime revisions.
+    pub limits: Limits,
+}
+
+/// The host-persisted state for one Feishu message.
+///
+/// A host stores only the message source and the opaque serializable runtime
+/// state; live sessions stay in memory in the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRecord {
+    /// Current OpenUI Lang message source.
+    pub source: String,
+    /// Opaque serializable persisted runtime state.
+    pub state: PersistedMessageState,
+}
+
+impl MessageRecord {
+    /// Creates a record from `source` with default persisted state.
+    pub fn new(source: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            state: PersistedMessageState::default(),
+        }
+    }
+}
+
+/// Normalized Feishu card callback interaction.
+///
+/// Exactly one of `value` and `patch` identifies the interaction kind: a
+/// present `patch` submits a form, a present `value` changes a field, and an
+/// action id alone triggers a component action.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Interaction {
+    /// Full [`InstancePath`](crabui::InstancePath) string of the target.
+    pub action_id: Option<String>,
+    /// Normalized field value for a field change.
+    pub value: Option<Value>,
+    /// Field-name keyed form patch for a form submission.
+    pub patch: Option<crabui::Object>,
+}
+
+/// Result of opening or updating a Feishu session.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RenderResult {
+    /// Compiled Feishu Card JSON 2.0 document.
+    pub card: FeishuCard,
+    /// Updated message record to persist.
+    pub record: MessageRecord,
+    /// Host effects produced by this revision.
+    pub effects: Vec<HostEffect>,
+    /// Host events produced by this revision.
+    pub events: Vec<HostEvent>,
+    /// Full snapshot diagnostics plus any one-shot channel diagnostic.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Form descriptors for the current snapshot.
+    pub forms: Vec<FormSpec>,
+}
+
+/// The Feishu channel: fixed library/profile runtime and session factory.
+#[derive(Debug, Clone)]
+pub struct FeishuChannel {
+    runtime: Runtime,
+}
+
+impl FeishuChannel {
+    /// Constructs a channel from `config`, validating the fixed Feishu library
+    /// and runtime profile.
+    pub fn new(config: FeishuConfig) -> Result<Self, ConfigError> {
+        let library = feishu_library()
+            .validate()
+            .expect("the fixed Feishu library must validate");
+        let runtime_config = RuntimeConfig::default()
+            .with_profile(feishu_profile())
+            .with_tools(config.tools)
+            .with_custom_functions(config.custom_functions)
+            .with_limits(config.limits);
+        let runtime = Runtime::new(library, runtime_config)?;
+        Ok(Self { runtime })
+    }
+
+    /// Opens a new session in Streaming mode with its initial render result.
+    pub fn open_streaming(&self) -> (FeishuSession, RenderResult) {
+        let (session, outcome) = self.runtime.streaming();
+        let session = FeishuSession { session };
+        let result = session.render_outcome(outcome);
+        (session, result)
+    }
+
+    /// Opens a new Ready session from `record`, reissuing queries.
+    pub fn open_ready(&self, record: &MessageRecord) -> (FeishuSession, RenderResult) {
+        let (session, outcome) = self.runtime.ready(&record.source, record.state.clone());
+        let session = FeishuSession { session };
+        let result = session.render_outcome(outcome);
+        (session, result)
+    }
+}
+
+/// A live per-message Feishu session.
+#[derive(Debug)]
+pub struct FeishuSession {
+    session: crabui::Session,
+}
+
+impl FeishuSession {
+    /// Appends one streaming chunk and renders the Streaming snapshot.
+    pub fn push_source(&mut self, chunk: &str) -> RenderResult {
+        let outcome = self.session.push_source(chunk);
+        self.render_outcome(outcome)
+    }
+
+    /// Promotes a Streaming session to Ready, starts queries, and renders.
+    pub fn finish_source(&mut self) -> RenderResult {
+        let outcome = self.session.finish_source();
+        self.render_outcome(outcome)
+    }
+
+    /// Replaces the full Ready source and renders while preserving state.
+    pub fn replace_source(&mut self, source: &str) -> RenderResult {
+        let outcome = self.session.replace_source(source);
+        self.render_outcome(outcome)
+    }
+
+    /// Dispatches a typed host command and renders the updated snapshot.
+    pub fn dispatch_command(&mut self, command: Command) -> RenderResult {
+        let outcome = self.session.dispatch(command);
+        self.render_outcome(outcome)
+    }
+
+    /// Current immutable runtime snapshot.
+    pub fn snapshot(&self) -> &RuntimeSnapshot {
+        self.session.snapshot()
+    }
+
+    /// Current message record carrying the source and persisted state.
+    pub fn record(&self) -> MessageRecord {
+        MessageRecord {
+            source: self.session.source().to_owned(),
+            state: self.session.persisted_state(),
+        }
+    }
+
+    fn render_outcome(&self, outcome: crabui::RuntimeOutcome) -> RenderResult {
+        let snapshot = self.session.snapshot();
+        let mut rendered = render_snapshot(snapshot);
+        let mut diagnostics = snapshot.diagnostics().to_vec();
+        for diagnostic in outcome.diagnostics {
+            if !diagnostics.contains(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
+        }
+        for diagnostic in rendered.diagnostics.drain(..) {
+            if !diagnostics.contains(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
+        }
+        let streaming = snapshot.mode() == RuntimeMode::Streaming;
+        RenderResult {
+            card: rendered.card,
+            record: self.record(),
+            effects: if streaming {
+                Vec::new()
+            } else {
+                outcome.effects
+            },
+            events: if streaming {
+                Vec::new()
+            } else {
+                outcome.events
+            },
+            diagnostics,
+            forms: snapshot.forms().to_vec(),
+        }
+    }
+}
