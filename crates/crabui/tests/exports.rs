@@ -91,6 +91,17 @@ fn crate_root_reexports_custom_function_vocabulary_and_evaluation_entry() {
 }
 
 #[test]
+fn crate_root_reexports_serialization_entry_points() {
+    let _: fn(&crabui::ProgramSnapshot, &crabui::ValidatedLibrary) -> String = crabui::serialize;
+    let _: fn(&crabui::EvaluatedTree, &crabui::Object, &crabui::ValidatedLibrary) -> String =
+        crabui::serialize_tree;
+    let _: fn(&crabui::ProgramSnapshot, &crabui::ValidatedLibrary) -> String =
+        crabui::serialize::serialize;
+    let _: fn(&crabui::EvaluatedTree, &crabui::Object, &crabui::ValidatedLibrary) -> String =
+        crabui::serialize::serialize_tree;
+}
+
+#[test]
 fn crate_root_reexports_validation_vocabulary_and_checker() {
     let _: fn(&crabui::Value, &crabui::Value, &crabui::Limits) -> crabui::ValidationResult =
         crabui::validate_value;
