@@ -1288,3 +1288,74 @@ stats = Query("fetchStats", {}, {name: "draftForm", label: "draft"})
     );
     assert_eq!(total.get("componentType"), Some(&string("input")));
 }
+
+#[test]
+fn mutation_evaluation_step_overflow_after_set_aborts_atomically_and_recovers() {
+    let expensive =
+        "@Count(@Filter([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], \"\", \">\", 0))";
+    let source = format!(
+        "$flag = false\nroot = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Set($flag, true), @ToAssistant(\"before\"), @Run(save)]))\nstatusText = Text(save.status + \":\" + ($flag ? \"set\" : \"unset\"))\nsave = Mutation(\"save\", {{ title: $flag ? {expensive} : \"cheap\" }})\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save"]);
+    config.limits = Limits::default().with_max_eval_steps(40);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(
+        open.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "initial render must evaluate within the limit: {:?}",
+        open.diagnostics
+    );
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("idle:unset"))
+    );
+    let snapshot_before = session.snapshot().clone();
+    let persisted_before = session.persisted_state();
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 0);
+    assert!(triggered.effects.is_empty(), "{:?}", triggered.effects);
+    assert!(triggered.events.is_empty(), "{:?}", triggered.events);
+    assert!(
+        triggered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        triggered.diagnostics
+    );
+    assert_eq!(session.snapshot(), &snapshot_before);
+    assert_eq!(session.persisted_state(), persisted_before);
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false)),
+        "aborted action must not commit its state write"
+    );
+    let status = session.snapshot().mutation_status("save").expect("status");
+    assert_eq!(status.status(), MutationState::Idle);
+    assert_eq!(status.error(), None);
+
+    let recovered = session.replace_source("root = Stack([Text(\"recovered\")])\n");
+    assert_eq!(recovered.revision, 1);
+    assert!(
+        recovered
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code() != "limit-exceeded"),
+        "{:?}",
+        recovered.diagnostics
+    );
+    assert!(recovered.effects.is_empty(), "{:?}", recovered.effects);
+    assert!(recovered.events.is_empty(), "{:?}", recovered.events);
+    assert!(session.snapshot().evaluated_tree().root().is_some());
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false))
+    );
+}
