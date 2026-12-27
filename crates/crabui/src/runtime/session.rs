@@ -327,13 +327,7 @@ impl Session {
             match mutations.resolve(request_id, outcome) {
                 MutationResolution::Success => {
                     let previous_revision = self.revision;
-                    let restore = SuspendedPlan {
-                        remaining: suspended.remaining.clone(),
-                        request_id: suspended.request_id,
-                        location: suspended.location.clone(),
-                        form_index: suspended.form_index,
-                        analysis: suspended.analysis.clone(),
-                    };
+                    let resolved_mutations = mutations.clone();
                     let outcome = self.run_plan_steps(
                         suspended.remaining,
                         &suspended.location,
@@ -345,7 +339,21 @@ impl Session {
                         self.next_request_id,
                     );
                     if outcome.revision == previous_revision {
-                        self.suspended = Some(restore);
+                        let persisted = self.persisted.clone();
+                        let queries = self.queries.clone();
+                        let seed = self.eval_seed(&persisted, &queries, &resolved_mutations);
+                        let program =
+                            parse_program(&self.library, &self.config, &self.source, &seed);
+                        let next_revision = self.revision.saturating_add(1);
+                        return self.commit_ready(
+                            program,
+                            queries,
+                            resolved_mutations,
+                            Vec::new(),
+                            Vec::new(),
+                            outcome.diagnostics,
+                            next_revision,
+                        );
                     }
                     return outcome;
                 }

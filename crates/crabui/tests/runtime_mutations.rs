@@ -5,9 +5,9 @@ mod common;
 
 use common::load_validated_library;
 use crabui::{
-    Command, HostEffect, HostEventKind, InstancePath, MutationState, Object, PersistedMessageState,
-    Runtime, RuntimeConfig, RuntimeMode, RuntimeProfile, ToolCatalog, ToolError, ToolKind,
-    ToolOutcome, Value,
+    Command, CustomFunctionError, CustomFunctions, HostEffect, HostEventKind, InstancePath, Limits,
+    MutationState, Object, PersistedMessageState, Runtime, RuntimeConfig, RuntimeMode,
+    RuntimeProfile, ToolCatalog, ToolError, ToolKind, ToolOutcome, Value,
 };
 
 fn runtime_with_tools(tools: &[&str]) -> Runtime {
@@ -833,4 +833,102 @@ newTicket = Mutation("createTicket", {title: $title})
             .status(),
         MutationState::Idle
     );
+}
+
+#[test]
+fn limit_abort_while_resuming_commits_success_and_clears_suspended_plan() {
+    let expensive = format!(
+        "@Count(@Filter([{}], \"\", \"==\", \"X\"))",
+        vec!["@Upper(\"x\")"; 60].join(", ")
+    );
+    let source = format!(
+        "$flag = false\n$note = \"\"\nroot = Stack([go, statusText])\ngo = Button(\"Go\", Action([@Run(save), @Set($flag, true), @ToAssistant(\"resumed\"), @Set($note, $flag ? {expensive} : \"cheap\"), @ToAssistant(\"after\")]))\nstatusText = Text(save.status + \":\" + $note)\nsave = Mutation(\"save\", {{}})\n"
+    );
+    let mut config = RuntimeConfig::default();
+    config.profile = RuntimeProfile::reference();
+    config.tools = ToolCatalog::from_iter(["save"]);
+    let mut functions = CustomFunctions::new();
+    functions.insert("Upper", |args: &[Value]| match args {
+        [Value::String(text)] => Ok(string(&text.to_uppercase())),
+        _ => Err(CustomFunctionError::new("Upper expects one string")),
+    });
+    config.custom_functions = functions;
+    config.limits = Limits::default().with_max_eval_steps(120);
+    let runtime = Runtime::new(load_validated_library(), config).expect("valid runtime");
+    let (mut session, open) = runtime.ready(&source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let triggered = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(triggered.revision, 1);
+    assert!(
+        triggered.diagnostics.is_empty(),
+        "{:?}",
+        triggered.diagnostics
+    );
+    let request_id = tool_calls(&triggered)[0].request_id();
+    assert_eq!(
+        session
+            .snapshot()
+            .mutation_status("save")
+            .expect("status")
+            .status(),
+        MutationState::Loading
+    );
+
+    let result = Value::Object(object(vec![("id", number(7.0))]));
+    let resolved = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(result.clone()),
+    });
+    assert_eq!(resolved.mode, RuntimeMode::Ready);
+    assert_eq!(
+        resolved.revision, 2,
+        "limit abort must still commit the success resolution"
+    );
+    assert!(resolved.effects.is_empty(), "{:?}", resolved.effects);
+    assert!(resolved.events.is_empty(), "{:?}", resolved.events);
+    assert!(
+        resolved
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "limit-exceeded"),
+        "{:?}",
+        resolved.diagnostics
+    );
+    let status = session.snapshot().mutation_status("save").expect("status");
+    assert_eq!(status.status(), MutationState::Success);
+    assert_eq!(status.data(), &result);
+    assert_eq!(status.error(), None);
+    assert_eq!(
+        session.snapshot().state().get("$flag"),
+        Some(&Value::Bool(false)),
+        "aborted resumed steps must not apply partial state"
+    );
+    assert_eq!(
+        session.snapshot().state().get("$note"),
+        Some(&string("")),
+        "aborted resumed steps must not apply partial state"
+    );
+    assert_eq!(
+        text_at(&session, "root.children[1]"),
+        Some(string("success:"))
+    );
+
+    let before = session.snapshot().clone();
+    let repeated = session.dispatch(Command::ResolveTool {
+        request_id,
+        outcome: ToolOutcome::Success(Value::Object(object(vec![("id", number(8.0))]))),
+    });
+    assert_eq!(repeated.revision, 2);
+    assert!(repeated.effects.is_empty());
+    assert!(repeated.events.is_empty());
+    assert_eq!(repeated.diagnostics.len(), 1);
+    assert_eq!(
+        repeated.diagnostics[0].source(),
+        crabui::DiagnosticSource::Runtime
+    );
+    assert_eq!(repeated.diagnostics[0].code(), "runtime-error");
+    assert_eq!(session.snapshot(), &before);
 }
