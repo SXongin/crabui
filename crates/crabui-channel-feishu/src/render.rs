@@ -897,12 +897,13 @@ fn collect_name_collision(value: &Value, seen: &mut BTreeMap<String, bool>) -> O
                         | "button"
                         | "form"
                 )
-            ) && let Some(Value::String(name)) = map.get("name")
-            {
-                if name.is_empty() || seen.contains_key(name) {
-                    return Some(name.clone());
+            ) {
+                if let Some(Value::String(name)) = map.get("name") {
+                    if name.is_empty() || seen.contains_key(name) {
+                        return Some(name.clone());
+                    }
+                    seen.insert(name.clone(), true);
                 }
-                seen.insert(name.clone(), true);
             }
             for nested in map.values() {
                 if let Some(name) = collect_name_collision(nested, seen) {
