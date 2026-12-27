@@ -698,7 +698,11 @@ impl Session {
                 let seed = self.eval_seed(&working, &queries, &mutations);
                 let program = parse_program(&self.library, &self.config, &self.source, &seed);
                 let next_revision = self.revision.saturating_add(1);
-                let mut outcome = self.commit_ready(
+                // An invalid submit stores its pending values and re-renders,
+                // but must not synchronize queries: dependency changes are
+                // deferred so no fetch effect is emitted until a later valid
+                // commit.
+                let mut outcome = self.commit_ready_without_query_sync(
                     program,
                     queries,
                     mutations,
@@ -887,6 +891,7 @@ impl Session {
                                 events,
                                 diagnostics,
                                 next_revision,
+                                true,
                             );
                             if !limit_aborted {
                                 self.suspended = Some(SuspendedPlan {
@@ -1077,6 +1082,35 @@ impl Session {
             events,
             extra_diagnostics,
             revision,
+            true,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_ready_without_query_sync(
+        &mut self,
+        program: ProgramSnapshot,
+        queries: QueryRuntime,
+        mutations: MutationRuntime,
+        persisted: PersistedMessageState,
+        next_request_id: u64,
+        effects: Vec<HostEffect>,
+        events: Vec<HostEvent>,
+        extra_diagnostics: Vec<Diagnostic>,
+        revision: u64,
+    ) -> RuntimeOutcome {
+        self.commit_ready_checked(
+            program,
+            queries,
+            mutations,
+            persisted,
+            next_request_id,
+            effects,
+            events,
+            extra_diagnostics,
+            revision,
+            false,
         )
         .0
     }
@@ -1093,6 +1127,7 @@ impl Session {
         events: Vec<HostEvent>,
         extra_diagnostics: Vec<Diagnostic>,
         revision: u64,
+        synchronize_queries: bool,
     ) -> (RuntimeOutcome, bool) {
         if program.eval_step_limit_exceeded() {
             let diagnostics = program.diagnostics().to_vec();
@@ -1103,20 +1138,22 @@ impl Session {
         persisted.update_from_evaluated(program.state_defaults());
         mutations.synchronize(runtime_program.mutations());
         let mutation_results = mutations.latest_results();
-        let definitions: Vec<QueryStatement> = runtime_program.queries().to_vec();
-        let query_sync = queries.synchronize(
-            &definitions,
-            &runtime_program,
-            &self.library,
-            &self.config,
-            &mut persisted,
-            &mut next_request_id,
-            &mutation_results,
-        );
-        if let Some(diagnostics) = query_sync.limit_abort {
-            return (self.commit_query_limit_abort(diagnostics, revision), true);
+        if synchronize_queries {
+            let definitions: Vec<QueryStatement> = runtime_program.queries().to_vec();
+            let query_sync = queries.synchronize(
+                &definitions,
+                &runtime_program,
+                &self.library,
+                &self.config,
+                &mut persisted,
+                &mut next_request_id,
+                &mutation_results,
+            );
+            if let Some(diagnostics) = query_sync.limit_abort {
+                return (self.commit_query_limit_abort(diagnostics, revision), true);
+            }
+            effects.extend(query_sync.effects);
         }
-        effects.extend(query_sync.effects);
         let query_statuses = match evaluate_query_statuses(
             &self.library,
             &self.config,
