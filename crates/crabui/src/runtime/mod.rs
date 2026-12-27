@@ -8,14 +8,20 @@
 //! diagnostics; rejected operations are diagnostic no-ops.
 
 mod config;
+mod persisted;
 mod profile;
+mod session;
+mod snapshot;
 
 use crate::library::ValidatedLibrary;
 
 pub use config::{ConfigError, RuntimeConfig};
+pub use persisted::PersistedMessageState;
 pub use profile::{
     FieldComponentProfile, FormComponentProfile, RuntimeProfile, TriggerActionProfile,
 };
+pub use session::Session;
+pub use snapshot::{RuntimeOutcome, RuntimeSnapshot};
 
 /// An immutable, `Send + Sync` runtime configuration bound to a validated
 /// library.
@@ -35,6 +41,21 @@ impl Runtime {
         config::validate_profile(&library, &config.profile)?;
         Ok(Self { library, config })
     }
+
+    /// Opens a new Streaming session at revision 0.
+    pub fn streaming(&self) -> (Session, RuntimeOutcome) {
+        Session::streaming(self.library.clone(), self.config.clone())
+    }
+
+    /// Opens a new Ready session at revision 0 from `source` and persisted
+    /// state.
+    pub fn ready(
+        &self,
+        source: &str,
+        persisted: PersistedMessageState,
+    ) -> (Session, RuntimeOutcome) {
+        Session::ready(self.library.clone(), self.config.clone(), source, persisted)
+    }
 }
 
 /// The lifecycle mode of a runtime session.
@@ -45,10 +66,4 @@ pub enum RuntimeMode {
     /// A finalized program that accepts commands and renders the evaluated
     /// tree.
     Ready,
-}
-
-/// A per-message runtime session opened from a [`Runtime`].
-#[derive(Debug)]
-pub struct Session {
-    _private: (),
 }

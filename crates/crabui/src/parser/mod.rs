@@ -57,6 +57,7 @@ pub(crate) fn format_number(value: f64) -> String {
 }
 
 pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
+pub(crate) use editing::merge_statements_with_options;
 pub use editing::{MergeResult, merge_statements};
 pub use evaluated::{
     ActionCall, Binding, ComponentInstance, EvaluatedAction, EvaluatedProp, EvaluatedTree,
