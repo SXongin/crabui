@@ -26,6 +26,9 @@ pub struct MergeResult {
 
 impl MergeResult {
     /// The merged program source text.
+    ///
+    /// Empty when the merge fails due to a fatal input limit or contained
+    /// parser failure; [`MergeResult::diagnostics`] then carries the failure.
     pub fn merged_source(&self) -> &str {
         &self.merged_source
     }
@@ -86,6 +89,12 @@ struct MergedStatement {
 /// the patch delete the statement, and unreachable value statements are removed
 /// only when a `root` statement exists. The merged source is re-parsed through
 /// the normal analyzer.
+///
+/// Default safety limits apply to both raw inputs before preparation: a raw
+/// current or patch text exceeding the source-byte limit, or yielding more
+/// statements than the statement-count limit, returns a fatal `limit-exceeded`
+/// diagnostic with empty merged source and no program statements instead of
+/// parsing or merging the oversized input.
 pub fn merge_statements(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeResult {
     match panic::catch_unwind(AssertUnwindSafe(|| merge_inner(current, patch, library))) {
         Ok(result) => result,
@@ -110,11 +119,34 @@ pub fn merge_statements(current: &str, patch: &str, library: &ValidatedLibrary) 
 }
 
 fn merge_inner(current: &str, patch: &str, library: &ValidatedLibrary) -> MergeResult {
-    let max_nesting_depth = Limits::default().max_nesting_depth();
+    let limits = Limits::default();
+    let max_source_bytes = limits.max_source_bytes();
+    if max_source_bytes > 0 && current.len() > max_source_bytes {
+        return fatal_limit_result(
+            format!("source exceeds limit of {max_source_bytes} bytes"),
+            false,
+        );
+    }
+    if max_source_bytes > 0 && patch.len() > max_source_bytes {
+        return fatal_limit_result(
+            format!("source exceeds limit of {max_source_bytes} bytes"),
+            false,
+        );
+    }
+    let max_nesting_depth = limits.max_nesting_depth();
+    let max_statements = limits.max_statements();
     let prepared_current = source::prepare(current);
+    let current_statements =
+        match collect_statements(&prepared_current, max_nesting_depth, max_statements) {
+            Ok(statements) => statements,
+            Err(limit) => return fatal_limit_result(limit.message, limit.incomplete),
+        };
     let prepared_patch = source::prepare(patch);
-    let current_statements = collect_statements(&prepared_current, max_nesting_depth);
-    let patch_statements = collect_statements(&prepared_patch, max_nesting_depth);
+    let patch_statements =
+        match collect_statements(&prepared_patch, max_nesting_depth, max_statements) {
+            Ok(statements) => statements,
+            Err(limit) => return fatal_limit_result(limit.message, limit.incomplete),
+        };
 
     let current_last = last_indices(&current_statements);
     let patch_last = last_indices(&patch_statements);
@@ -286,8 +318,25 @@ fn last_indices(statements: &[EditStatement]) -> HashMap<&str, usize> {
     last
 }
 
-fn collect_statements(prepared: &PreparedSource, max_nesting_depth: usize) -> Vec<EditStatement> {
+struct MergeLimit {
+    message: String,
+    incomplete: bool,
+}
+
+fn fatal_limit_result(message: String, incomplete: bool) -> MergeResult {
+    MergeResult {
+        merged_source: String::new(),
+        program: super::fatal_limit_snapshot(message, incomplete),
+    }
+}
+
+fn collect_statements(
+    prepared: &PreparedSource,
+    max_nesting_depth: usize,
+    max_statements: usize,
+) -> Result<Vec<EditStatement>, MergeLimit> {
     let scan = boundary::scan(&prepared.text);
+    let incomplete = scan.incomplete;
     let chunk_count = scan.chunks.len();
     let mut statements = Vec::new();
     for (index, chunk) in scan.chunks.into_iter().enumerate() {
@@ -301,6 +350,12 @@ fn collect_statements(prepared: &PreparedSource, max_nesting_depth: usize) -> Ve
         ) else {
             continue;
         };
+        if max_statements > 0 && statements.len() >= max_statements {
+            return Err(MergeLimit {
+                message: format!("statement count exceeds limit of {max_statements}"),
+                incomplete,
+            });
+        }
         let span = parsed.summary.span;
         let raw_span = prepared.span(span.start, span.end);
         let text = prepared.text[span.start..span.end].to_owned();
@@ -310,7 +365,7 @@ fn collect_statements(prepared: &PreparedSource, max_nesting_depth: usize) -> Ve
             raw_span,
         });
     }
-    statements
+    Ok(statements)
 }
 
 fn is_null_literal(expr: &Expr) -> bool {

@@ -30,10 +30,20 @@ proptest! {
         prop_assert_eq!(&result, &repeated);
 
         let merged = result.merged_source();
-        let batch = parse_with(merged, &library, &crabui::Limits::default());
-        prop_assert_eq!(result.diagnostics(), batch.diagnostics());
-        prop_assert_eq!(result.statements(), batch.statements());
-        prop_assert_eq!(result.program(), &batch);
+        let fatal_limit = merged.is_empty()
+            && result.statements().is_empty()
+            && result.diagnostics().len() == 1
+            && result.diagnostics()[0].code() == codes::LIMIT_EXCEEDED;
+        if fatal_limit {
+            prop_assert!(merged.is_empty());
+            prop_assert!(result.program().statements().is_empty());
+            prop_assert!(result.program().evaluated_tree().root().is_none());
+        } else {
+            let batch = parse_with(merged, &library, &crabui::Limits::default());
+            prop_assert_eq!(result.diagnostics(), batch.diagnostics());
+            prop_assert_eq!(result.statements(), batch.statements());
+            prop_assert_eq!(result.program(), &batch);
+        }
         prop_assert!(result.diagnostics().iter().all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION));
 
         for statement in result.statements() {

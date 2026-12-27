@@ -4,7 +4,9 @@
 mod common;
 
 use common::load_validated_library;
-use crabui::parser::{merge_statements, parse};
+use crabui::Limits;
+use crabui::diagnostics::{DiagnosticSource, codes};
+use crabui::parser::{MergeResult, merge_statements, parse};
 use crabui::value::Value;
 
 fn statement_names(source: &str, library: &crabui::ValidatedLibrary) -> Vec<String> {
@@ -370,4 +372,75 @@ fn root_text(program: &crabui::ProgramSnapshot) -> String {
         Some(crabui::parser::Node::Value(Value::String(text))) => text.clone(),
         other => panic!("expected string text, got {other:?}"),
     }
+}
+
+fn assert_fatal_limit(result: &MergeResult, expected_message: &str) {
+    assert_eq!(result.merged_source(), "");
+    assert!(result.statements().is_empty());
+    assert!(result.program().statements().is_empty());
+    assert_eq!(result.program().entry(), None);
+    assert!(result.program().unresolved().is_empty());
+    assert!(result.program().orphans().is_empty());
+    assert!(result.program().evaluated_tree().root().is_none());
+    assert_eq!(result.diagnostics().len(), 1);
+    let diagnostic = &result.diagnostics()[0];
+    assert_eq!(diagnostic.source(), DiagnosticSource::Parser);
+    assert_eq!(diagnostic.code(), codes::LIMIT_EXCEEDED);
+    assert_eq!(diagnostic.severity(), None);
+    assert_eq!(diagnostic.message(), expected_message);
+}
+
+#[test]
+fn merge_rejects_raw_patch_over_source_byte_limit_before_preparation() {
+    let library = load_validated_library();
+    let current = "root = Stack([])\n";
+    let patch = "x = 1\n".repeat(100_000);
+    let max = Limits::default().max_source_bytes();
+    assert!(patch.len() > max);
+
+    let result = merge_statements(current, &patch, &library);
+    assert_fatal_limit(&result, &format!("source exceeds limit of {max} bytes"));
+}
+
+#[test]
+fn merge_rejects_raw_current_over_source_byte_limit_before_preparation() {
+    let library = load_validated_library();
+    let current = "x = 1\n".repeat(100_000);
+    let max = Limits::default().max_source_bytes();
+    assert!(current.len() > max);
+
+    let result = merge_statements(&current, "root = Stack([])\n", &library);
+    assert_fatal_limit(&result, &format!("source exceeds limit of {max} bytes"));
+}
+
+#[test]
+fn merge_rejects_raw_patch_over_statement_limit_before_dedup() {
+    let library = load_validated_library();
+    let current = "root = Stack([])\n";
+    let patch = "x=1\n".repeat(5_000);
+    let limits = Limits::default();
+    let max_bytes = limits.max_source_bytes();
+    let max_statements = limits.max_statements();
+    assert!(patch.len() <= max_bytes);
+
+    let result = merge_statements(current, &patch, &library);
+    assert_fatal_limit(
+        &result,
+        &format!("statement count exceeds limit of {max_statements}"),
+    );
+}
+
+#[test]
+fn merge_rejects_raw_current_over_statement_limit() {
+    let library = load_validated_library();
+    let current = "x=1\n".repeat(5_000);
+    let limits = Limits::default();
+    let max_statements = limits.max_statements();
+    assert!(current.len() <= limits.max_source_bytes());
+
+    let result = merge_statements(&current, "root = Stack([])\n", &library);
+    assert_fatal_limit(
+        &result,
+        &format!("statement count exceeds limit of {max_statements}"),
+    );
 }
