@@ -23,6 +23,9 @@ crabui = { path = "../crabui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
+[dev-dependencies]
+proptest = "1"
+
 [[example]]
 name = "host_flow"
 path = "examples/host_flow.rs"
