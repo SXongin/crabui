@@ -340,6 +340,62 @@ fn incomplete_reports_unclosed_strings_and_brackets() {
 }
 
 #[test]
+fn source_preparation_maps_spans_to_winning_content_when_context_repeats_it() {
+    let library = load_validated_library();
+    let program = "root = Stack([a])\na = Text(\"A\")";
+    let marked = format!("]]>openui:content\n{program}\n]]>openui:context\n{program}\n");
+    let context_marker = marked.find("]]>openui:context").expect("context marker");
+
+    let snapshot = parse(&marked, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root", "a"]
+    );
+    let root_span = snapshot.statements()[0].span();
+    let a_span = snapshot.statements()[1].span();
+    assert!(root_span.end() <= context_marker);
+    assert!(a_span.end() <= context_marker);
+    assert_eq!(
+        &marked[root_span.start()..root_span.end()],
+        "root = Stack([a])"
+    );
+    assert_eq!(&marked[a_span.start()..a_span.end()], "a = Text(\"A\")");
+}
+
+#[test]
+fn source_preparation_handles_crlf_midline_content_markers_and_repeated_context() {
+    let library = load_validated_library();
+    let program = "root = Text(\"ok\")";
+    let marked = format!(
+        "ignored = Text(\"old\")]]>openui:content\r\n{program}\r\n]]>openui:context\r\n{program}\r\n"
+    );
+    let content_marker_end =
+        marked.find("]]>openui:content").expect("content marker") + "]]>openui:content".len();
+    let context_marker = marked.find("]]>openui:context").expect("context marker");
+
+    let snapshot = parse(&marked, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root_span = snapshot.statements()[0].span();
+    assert!(root_span.start() >= content_marker_end);
+    assert!(root_span.end() <= context_marker);
+    assert_eq!(
+        &marked[root_span.start()..root_span.end()],
+        "root = Text(\"ok\")"
+    );
+}
+
+#[test]
 fn source_byte_limit_is_fatal_and_zero_disables_it() {
     let library = load_validated_library();
     let source = "root = Stack([])";

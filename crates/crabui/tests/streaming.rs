@@ -357,6 +357,8 @@ fn source_byte_limit_latches_stream_and_finish_matches_batch() {
         diagnostic_codes(second.program()),
         vec![("limit-exceeded".to_owned(), None)]
     );
+    assert_eq!(parser.source(), "root = Stack([])");
+    assert!(parser.source().len() <= limits.max_source_bytes());
     let latched_source = parser.source().to_owned();
 
     let third = parser.push("more text that must be ignored");
@@ -364,8 +366,46 @@ fn source_byte_limit_latches_stream_and_finish_matches_batch() {
     assert_eq!(third.program(), second.program());
 
     let finished = parser.finish();
-    assert_eq!(finished, parse_with(&latched_source, &library, &limits));
+    let combined = "root = Stack([])t = Text(\"A\")";
+    assert_eq!(finished, parse_with(combined, &library, &limits));
     assert_eq!(finished.statements().len(), 0);
+    assert_eq!(
+        diagnostic_codes(&finished),
+        vec![("limit-exceeded".to_owned(), None)]
+    );
+}
+
+#[test]
+fn oversized_single_chunk_latches_without_copying_and_finish_matches_batch() {
+    let library = load_validated_library();
+    let limits = Limits::default();
+    let max = limits.max_source_bytes();
+    let mut parser = StreamParser::with_limits(&library, &limits);
+    let oversized_chunk = "a".repeat(max + 1024 * 1024);
+
+    let latched = parser.push(&oversized_chunk);
+    assert_eq!(parser.source(), "");
+    assert!(parser.source().len() <= max);
+    assert!(latched.program().statements().is_empty());
+    assert_eq!(
+        diagnostic_codes(latched.program()),
+        vec![("limit-exceeded".to_owned(), None)]
+    );
+    assert!(
+        latched.program().diagnostics()[0]
+            .message()
+            .contains(&format!("limit of {max}"))
+    );
+    assert!(!latched.program().is_incomplete());
+
+    let later = parser.push("root = Text(\"ignored\")");
+    assert_eq!(parser.source(), "");
+    assert_eq!(later, latched);
+
+    let finished = parser.finish();
+    let batch = parse_with(&oversized_chunk, &library, &limits);
+    assert_eq!(finished, batch);
+    assert_eq!(finished.is_incomplete(), batch.is_incomplete());
     assert_eq!(
         diagnostic_codes(&finished),
         vec![("limit-exceeded".to_owned(), None)]

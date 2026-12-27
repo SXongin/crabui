@@ -310,6 +310,31 @@ fn merge_dedupes_current_and_patch_duplicates_with_last_definition_winning() {
     assert_eq!(root_text(patched.program()), "two");
 }
 
+#[test]
+fn merge_edits_winning_content_section_when_context_repeats_it_verbatim() {
+    let library = load_validated_library();
+    let program = "root = Stack([a])\na = Text(\"A\")";
+    let current = format!("]]>openui:content\n{program}\n]]>openui:context\n{program}\n");
+
+    let replaced = merge_statements(&current, "a = Text(\"B\")\n", &library);
+    assert_eq!(
+        replaced.merged_source(),
+        "]]>openui:content\nroot = Stack([a])\na = Text(\"B\")\n]]>openui:context\nroot = Stack([a])\na = Text(\"A\")\n"
+    );
+    assert_eq!(
+        statement_names(replaced.merged_source(), &library),
+        ["root", "a"]
+    );
+    assert_eq!(root_text(replaced.program()), "B");
+
+    let deleted = merge_statements(&current, "a = null\n", &library);
+    assert_eq!(
+        deleted.merged_source(),
+        "]]>openui:content\nroot = Stack([a])\n]]>openui:context\nroot = Stack([a])\na = Text(\"A\")\n"
+    );
+    assert_eq!(statement_names(deleted.merged_source(), &library), ["root"]);
+}
+
 fn root_text(program: &crabui::ProgramSnapshot) -> String {
     let root = match program.evaluated_tree().root() {
         Some(crabui::parser::Node::Component(root)) => root,
