@@ -1,5 +1,6 @@
 //! Public read-only evaluated-tree vocabulary shared with later runtime APIs.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -231,14 +232,29 @@ impl ComponentInstance {
 }
 
 /// The evaluated program tree, whose root is present when something renders.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct EvaluatedTree {
     root: Option<Node>,
+    origins: BTreeMap<String, String>,
 }
 
+impl PartialEq for EvaluatedTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+    }
+}
+
+impl Eq for EvaluatedTree {}
+
 impl EvaluatedTree {
-    pub(super) fn new(root: Option<Node>) -> Self {
-        Self { root }
+    pub(super) fn new(root: Option<Node>, origins: BTreeMap<String, String>) -> Self {
+        Self { root, origins }
+    }
+
+    /// Source statement name that directly produced the component at `path`,
+    /// when serialization can preserve that named statement.
+    pub(crate) fn component_origin(&self, path: &InstancePath) -> Option<&str> {
+        self.origins.get(path.as_str()).map(String::as_str)
     }
 
     /// Root node when the program has a renderable entry.

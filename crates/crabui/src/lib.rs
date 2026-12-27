@@ -12,10 +12,11 @@
 //! conversions. The [`validation`] module provides the canonical pure
 //! validation-rules checker. The [`parser`] module prepares source text, splits
 //! statements, and produces a read-only [`ProgramSnapshot`] with an
-//! [`EvaluatedTree`]; [`merge_statements`] applies incremental edit patches.
-//! [`diagnostics`] defines the shared [`Diagnostic`] wire value, and
-//! [`limits`] defines the [`Limits`] safety configuration. Runtime and channel
-//! modules arrive with later feature specs.
+//! [`EvaluatedTree`]; [`merge_statements`] applies incremental edit patches,
+//! and [`serialize()`] writes canonical OpenUI Lang source back from the
+//! evaluated program view. [`diagnostics`] defines the shared [`Diagnostic`]
+//! wire value, and [`limits`] defines the [`Limits`] safety configuration.
+//! Runtime and channel modules arrive with later feature specs.
 //!
 //! [OpenUI Lang]: https://github.com/thesysdev/openui
 
@@ -27,6 +28,7 @@ pub mod limits;
 pub mod message;
 pub mod parser;
 pub mod prompt;
+pub mod serialize;
 pub mod validation;
 pub mod value;
 
@@ -43,6 +45,7 @@ pub use parser::{
     merge_statements, parse, parse_with, parse_with_functions, parse_with_functions_and_limits,
 };
 pub use prompt::{PromptOptions, generate_system_prompt};
+pub use serialize::{serialize, serialize_tree};
 pub use validation::{ValidationResult, ValidationRule, validate_value};
 pub use value::{Number, Object, Value};
 

@@ -41,6 +41,11 @@ pub(super) fn effective_depth_limit(configured: usize) -> usize {
     }
 }
 
+/// Formats a finite number using ECMA-262 `Number::toString`.
+pub(crate) fn format_number(value: f64) -> String {
+    ops::number_to_string(value)
+}
+
 pub use custom::{CustomFunction, CustomFunctionError, CustomFunctions};
 pub use editing::{MergeResult, merge_statements};
 pub use evaluated::{

@@ -1,6 +1,1 @@
-{
-  "grammar/010-roundtrip-tree": {
-    "milestone": "P1",
-    "reason": "Program conformance runner is unimplemented in Spec 1"
-  }
-}
+{}
