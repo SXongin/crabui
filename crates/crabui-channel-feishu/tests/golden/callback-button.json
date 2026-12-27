@@ -1,0 +1,21 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "evt_test",
+    "event_type": "card.action.trigger"
+  },
+  "event": {
+    "operator": {
+      "open_id": "ou_test"
+    },
+    "token": "callback-token",
+    "action": {
+      "value": {
+        "actionId": "inc",
+        "cardId": "card-1"
+      },
+      "tag": "button",
+      "name": "inc"
+    }
+  }
+}
