@@ -249,6 +249,10 @@ fn node_matches_json(node: &Node, expected: &serde_json::Value) -> bool {
 
 /// Strictly checks a plain value against a schema, including array items and
 /// object properties when those subschemas are present.
+///
+/// Every applicable schema keyword is checked conjunctively: item validation
+/// does not skip length constraints, and object property checks do not skip
+/// `required` or additional-property constraints.
 pub(super) fn value_matches_schema(
     library: &ValidatedLibrary,
     schema: &serde_json::Value,
@@ -277,80 +281,137 @@ pub(super) fn value_matches_schema(
             return false;
         }
     }
-    match value {
-        OpenValue::Array(items) => {
-            if let Some(items_schema) = object.get("items") {
-                if items_schema.is_object() {
-                    return items
-                        .iter()
-                        .all(|item| value_matches_schema(library, items_schema, item));
-                }
-                if let Some(tuple) = items_schema.as_array() {
-                    return items.iter().enumerate().all(|(index, item)| {
-                        tuple
-                            .get(index)
-                            .is_none_or(|schema| value_matches_schema(library, schema, item))
-                    });
-                }
-            }
-            if let Some(min_items) = object.get("minItems").and_then(serde_json::Value::as_u64) {
-                if items.len() < min_items as usize {
-                    return false;
-                }
-            }
-            if let Some(max_items) = object.get("maxItems").and_then(serde_json::Value::as_u64) {
-                if items.len() > max_items as usize {
-                    return false;
-                }
-            }
-            true
+    if let Some(serde_json::Value::Array(options)) = object.get("allOf") {
+        if !options
+            .iter()
+            .all(|option| value_matches_schema(library, option, value))
+        {
+            return false;
         }
-        OpenValue::Object(map) => {
+    }
+    match value {
+        OpenValue::Array(items) => array_value_matches_schema(library, object, items),
+        OpenValue::Object(map) => object_value_matches_schema(library, object, map),
+        _ => true,
+    }
+}
+
+fn array_value_matches_schema(
+    library: &ValidatedLibrary,
+    object: &serde_json::Map<String, serde_json::Value>,
+    items: &[OpenValue],
+) -> bool {
+    if let Some(items_schema) = object.get("items") {
+        if items_schema.is_object() {
+            if !items
+                .iter()
+                .all(|item| value_matches_schema(library, items_schema, item))
+            {
+                return false;
+            }
+        } else if let Some(tuple) = items_schema.as_array() {
+            if !items.iter().enumerate().all(|(index, item)| {
+                tuple
+                    .get(index)
+                    .is_none_or(|schema| value_matches_schema(library, schema, item))
+            }) {
+                return false;
+            }
+            if tuple.len() < items.len() {
+                match object.get("additionalItems") {
+                    Some(serde_json::Value::Bool(false)) => return false,
+                    Some(additional)
+                        if additional.is_object()
+                            && !items[tuple.len()..]
+                                .iter()
+                                .all(|item| value_matches_schema(library, additional, item)) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(min_items) = object.get("minItems").and_then(serde_json::Value::as_u64) {
+        if items.len() < min_items as usize {
+            return false;
+        }
+    }
+    if let Some(max_items) = object.get("maxItems").and_then(serde_json::Value::as_u64) {
+        if items.len() > max_items as usize {
+            return false;
+        }
+    }
+    true
+}
+
+fn object_value_matches_schema(
+    library: &ValidatedLibrary,
+    object: &serde_json::Map<String, serde_json::Value>,
+    map: &crate::value::Object,
+) -> bool {
+    if let Some(required) = object.get("required").and_then(serde_json::Value::as_array) {
+        if !required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .all(|name| map.contains_key(name))
+        {
+            return false;
+        }
+    }
+    if let Some(min_properties) = object
+        .get("minProperties")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if map.len() < min_properties as usize {
+            return false;
+        }
+    }
+    if let Some(max_properties) = object
+        .get("maxProperties")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if map.len() > max_properties as usize {
+            return false;
+        }
+    }
+    if let Some(properties) = object
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (key, property_schema) in properties {
+            if let Some(property_value) = map.get(key) {
+                if !value_matches_schema(library, property_schema, property_value) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(additional) = object.get("additionalProperties") {
+        if additional == &serde_json::Value::Bool(false) {
             if let Some(properties) = object
                 .get("properties")
                 .and_then(serde_json::Value::as_object)
             {
-                for (key, property_schema) in properties {
-                    if let Some(property_value) = map.get(key) {
-                        if !value_matches_schema(library, property_schema, property_value) {
-                            return false;
-                        }
-                    }
+                if map.keys().any(|key| !properties.contains_key(key)) {
+                    return false;
+                }
+            } else if !map.is_empty() {
+                return false;
+            }
+        } else if additional.is_object() {
+            let properties = object
+                .get("properties")
+                .and_then(serde_json::Value::as_object);
+            for (key, property_value) in map.iter() {
+                if !properties.is_some_and(|properties| properties.contains_key(key))
+                    && !value_matches_schema(library, additional, property_value)
+                {
+                    return false;
                 }
             }
-            if let Some(additional) = object.get("additionalProperties") {
-                if additional == &serde_json::Value::Bool(false) {
-                    if let Some(properties) = object
-                        .get("properties")
-                        .and_then(serde_json::Value::as_object)
-                    {
-                        if map.keys().any(|key| !properties.contains_key(key)) {
-                            return false;
-                        }
-                    } else if !map.is_empty() {
-                        return false;
-                    }
-                } else if additional.is_object() {
-                    if let Some(properties) = object
-                        .get("properties")
-                        .and_then(serde_json::Value::as_object)
-                    {
-                        for (key, property_value) in map.iter() {
-                            if !properties.contains_key(key)
-                                && !value_matches_schema(library, additional, property_value)
-                            {
-                                return false;
-                            }
-                        }
-                    } else if !map.iter().all(|(_, property_value)| {
-                        value_matches_schema(library, additional, property_value)
-                    }) {
-                        return false;
-                    }
-                }
-            }
-            true
         }
-        _ => true,
     }
+    true
 }
