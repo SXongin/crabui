@@ -1440,6 +1440,13 @@ fn order_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
             DiagnosticSource::Mutation => mutation.push(diagnostic),
         }
     }
+    // Parser diagnostics arrive in statement/source order and runtime
+    // diagnostics in evaluation order, both already tie-broken by path then
+    // code by program analysis. Query and mutation diagnostics come from
+    // per-statement state lists, so order them deterministically by path then
+    // code within each source stage.
+    query.sort_by(diagnostic_path_and_code_order);
+    mutation.sort_by(diagnostic_path_and_code_order);
     let mut ordered =
         Vec::with_capacity(parser.len() + runtime.len() + query.len() + mutation.len());
     ordered.extend(parser);
@@ -1447,6 +1454,13 @@ fn order_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     ordered.extend(query);
     ordered.extend(mutation);
     ordered
+}
+
+fn diagnostic_path_and_code_order(left: &Diagnostic, right: &Diagnostic) -> std::cmp::Ordering {
+    left.path()
+        .unwrap_or("")
+        .cmp(right.path().unwrap_or(""))
+        .then_with(|| left.code().cmp(right.code()))
 }
 
 fn diagnostic_delta(previous: &[Diagnostic], current: &[Diagnostic]) -> Vec<Diagnostic> {
