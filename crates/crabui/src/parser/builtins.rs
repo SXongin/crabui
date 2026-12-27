@@ -169,7 +169,7 @@ fn sort(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
             item,
         });
     }
-    entries.sort_by(|left, right| {
+    let mut compare = |left: &SortEntry, right: &SortEntry| {
         if !charge() {
             return Ordering::Equal;
         }
@@ -185,8 +185,39 @@ fn sort(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {
         } else {
             ordering
         }
-    });
+    };
+    let entries = merge_sort_entries(entries, &mut compare);
     Node::Array(entries.into_iter().map(|entry| entry.item).collect())
+}
+
+fn merge_sort_entries<F>(mut entries: Vec<SortEntry>, compare: &mut F) -> Vec<SortEntry>
+where
+    F: FnMut(&SortEntry, &SortEntry) -> Ordering,
+{
+    if entries.len() <= 1 {
+        return entries;
+    }
+    let right = entries.split_off(entries.len() / 2);
+    let left = merge_sort_entries(entries, compare);
+    let right = merge_sort_entries(right, compare);
+    let capacity = left.len() + right.len();
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    let mut merged = Vec::with_capacity(capacity);
+    while let (Some(left_entry), Some(right_entry)) = (left.peek(), right.peek()) {
+        let ordering = compare(left_entry, right_entry);
+        let item = if ordering == Ordering::Greater {
+            right.next()
+        } else {
+            left.next()
+        };
+        if let Some(item) = item {
+            merged.push(item);
+        }
+    }
+    merged.extend(left);
+    merged.extend(right);
+    merged
 }
 
 fn round(args: &[Node], charge: &mut dyn FnMut() -> bool) -> Node {

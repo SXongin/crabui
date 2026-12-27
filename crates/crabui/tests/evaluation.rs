@@ -589,6 +589,72 @@ c = Col("c", [
 }
 
 #[test]
+fn sort_handles_cyclic_mixed_comparator_deterministically_without_panicking() {
+    let library = load_validated_library();
+    let source = r#"root = Stack([Table([c])])
+c = Col("v", [
+  @Sort([2, "10", "1x"], ""),
+  @Sort([2, "1x", "10"], ""),
+  @Sort([2, "10", "1x"], "", "desc"),
+  @Sort([2, "10", "1x", "b", null, true], "")
+])
+"#;
+    let snapshot = parse_with(source, &library, &Limits::default());
+    assert!(
+        snapshot
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
+    );
+    assert!(snapshot.evaluated_tree().root().is_some());
+    let columns = table_columns(&snapshot);
+    let data = col_data(&columns[0]);
+    assert_eq!(
+        data,
+        vec![
+            Node::Array(vec![number(2.0), string_node("10"), string_node("1x")]),
+            Node::Array(vec![number(2.0), string_node("10"), string_node("1x")]),
+            Node::Array(vec![number(2.0), string_node("1x"), string_node("10")]),
+            Node::Array(vec![
+                Node::Value(Value::Null),
+                number(2.0),
+                string_node("10"),
+                string_node("1x"),
+                string_node("b"),
+                Node::Value(Value::Bool(true)),
+            ]),
+        ]
+    );
+    assert_eq!(snapshot, parse_with(source, &library, &Limits::default()));
+
+    let limit_source =
+        "root = Stack([Table([c])])\nc = Col(\"v\", [@Sort([2, \"10\", \"1x\"], \"\")])\n";
+    let mut saw_limit = false;
+    for steps in [1usize, 2, 3, 4, 5, 6, 8, 12] {
+        let limited = parse_with(
+            limit_source,
+            &library,
+            &Limits::default().with_max_eval_steps(steps),
+        );
+        assert!(
+            limited
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
+        );
+        if limited
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        {
+            saw_limit = true;
+            assert!(limited.evaluated_tree().root().is_none());
+        }
+    }
+    assert!(saw_limit, "small step limits must trigger limit-exceeded");
+}
+
+#[test]
 fn each_evaluates_templates_with_scoped_and_shadowable_variables() {
     let library = load_validated_library();
     let source = r#"root = Stack([Table([c, bare, shadow, nested, non, after])])

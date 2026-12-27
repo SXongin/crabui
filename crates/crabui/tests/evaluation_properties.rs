@@ -69,6 +69,48 @@ proptest! {
     }
 
     #[test]
+    fn mixed_numeric_and_nonnumeric_sort_is_total_and_deterministic(
+        items in proptest::collection::vec(
+            prop_oneof![
+                Just("2".to_owned()),
+                Just("10".to_owned()),
+                Just("1x".to_owned()),
+                Just("\"b\"".to_owned()),
+                Just("\"10x\"".to_owned()),
+                Just("null".to_owned()),
+                Just("true".to_owned()),
+            ],
+            0..12,
+        ),
+        descending in any::<bool>(),
+        steps in 0usize..80,
+    ) {
+        let library = load_validated_library();
+        let direction = if descending { "\"desc\"" } else { "\"\"" };
+        let source = format!(
+            "root = Stack([Table([Col(\"v\", [@Sort([{}], {direction})])])])\n",
+            items.join(", ")
+        );
+        let limits = Limits::default().with_max_eval_steps(steps);
+        let first = parse_with(&source, &library, &limits);
+        let second = parse_with(&source, &library, &limits);
+        prop_assert_eq!(&first, &second);
+        prop_assert!(
+            first
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.code() != codes::PARSE_EXCEPTION)
+        );
+        if first
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::LIMIT_EXCEEDED)
+        {
+            prop_assert!(first.evaluated_tree().root().is_none());
+        }
+    }
+
+    #[test]
     fn arbitrary_source_with_arbitrary_eval_step_limit_is_total(
         source in any::<String>(),
         steps in 0usize..120,

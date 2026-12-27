@@ -73,6 +73,50 @@ fn source_preparation_extracts_joined_fences_and_ignores_prose() {
 }
 
 #[test]
+fn single_quoted_strings_do_not_shield_fence_lines_per_language_md() {
+    // language.md §1.2: "Inside a fence, backtick runs inside double-quoted
+    // strings do not close it. Single-quoted strings do not shield them."
+    let library = load_validated_library();
+    let source = "```openui\nroot = Stack([Text('before\n```\nafter')])\n```\n";
+    let snapshot = parse(source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("before".to_owned())))
+    );
+}
+
+#[test]
+fn multiline_double_quoted_strings_shield_fence_lines() {
+    let library = load_validated_library();
+    let source = "```openui\nroot = Stack([Text(\"before\n```\nafter\")])\n```\n";
+    let snapshot = parse(source, &library);
+    assert_eq!(
+        snapshot
+            .statements()
+            .iter()
+            .map(|statement| statement.name())
+            .collect::<Vec<_>>(),
+        ["root"]
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let child = as_component(&root.children()[0]);
+    assert_eq!(
+        child.prop("text"),
+        Some(&Node::Value(Value::String("before\n```\nafter".to_owned())))
+    );
+}
+
+#[test]
 fn source_preparation_strips_comments_only_outside_strings_and_trims() {
     let library = load_validated_library();
     let source = "  root = Stack([t, u, v]) // the page\n# a note line\nt = Text(\"a // not a comment\")\nu = Text('b # not a comment either')\nv = Text(\"line one\n// still inside the string\")  \n";
