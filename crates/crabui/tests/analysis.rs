@@ -1208,3 +1208,122 @@ fn unknown_component_in_computed_expression_stays_in_tree_and_renders_nothing() 
             .any(|diagnostic| diagnostic.code() == codes::UNKNOWN_COMPONENT)
     );
 }
+
+fn library_with_constrained_slots() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    for (name, description) in [
+        (
+            "ConstrainedSlotPicker",
+            "A picker with constrained component slots",
+        ),
+        (
+            "MetadataSlotPicker",
+            "A picker with a metadata-only component slot",
+        ),
+        (
+            "AnyOfSlotPicker",
+            "A picker with a pure anyOf component slot",
+        ),
+    ] {
+        value["schema"]["properties"][name] =
+            serde_json::json!({"$ref": format!("#/$defs/{name}")});
+        value["components"][name] = serde_json::json!({
+            "signature": format!("{name}()"),
+            "description": description
+        });
+    }
+    value["schema"]["$defs"]["ConstrainedSlotPicker"] = serde_json::json!({
+        "type": "object",
+        "description": "A picker with constrained component slots",
+        "properties": {
+            "typed": {"$ref": "#/$defs/Text", "type": "string"},
+            "enumerated": {"$ref": "#/$defs/Text", "enum": ["data"]},
+            "constant": {"$ref": "#/$defs/Text", "const": "data"}
+        }
+    });
+    value["schema"]["$defs"]["MetadataSlotPicker"] = serde_json::json!({
+        "type": "object",
+        "description": "A picker with a metadata-only component slot",
+        "properties": {
+            "slot": {
+                "$ref": "#/$defs/Text",
+                "description": "metadata does not constrain the slot"
+            }
+        }
+    });
+    value["schema"]["$defs"]["AnyOfSlotPicker"] = serde_json::json!({
+        "type": "object",
+        "description": "A picker with a pure anyOf component slot",
+        "properties": {
+            "slot": {
+                "anyOf": [
+                    {"$ref": "#/$defs/Text"},
+                    {"$ref": "#/$defs/Card"}
+                ]
+            }
+        }
+    });
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+#[test]
+fn component_slot_shortcut_respects_sibling_constraints_and_keeps_pure_slots() {
+    let library = library_with_constrained_slots();
+
+    let constrained = parse(
+        "root = ConstrainedSlotPicker(Text(\"a\"), Text(\"b\"), Text(\"c\"))\n",
+        &library,
+    );
+    let root = as_component(constrained.evaluated_tree().root().expect("root"));
+    assert_eq!(root.component(), "ConstrainedSlotPicker");
+    assert!(root.prop("typed").is_none());
+    assert!(root.prop("enumerated").is_none());
+    assert!(root.prop("constant").is_none());
+    let mut mismatch_paths: Vec<_> = constrained
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.code() == codes::TYPE_MISMATCH
+                && diagnostic.statement_id() == Some("root")
+                && diagnostic.component() == Some("ConstrainedSlotPicker")
+        })
+        .filter_map(|diagnostic| diagnostic.path())
+        .collect();
+    mismatch_paths.sort_unstable();
+    assert_eq!(mismatch_paths, ["/constant", "/enumerated", "/typed"]);
+
+    let metadata = parse("root = MetadataSlotPicker(Card(\"x\"))\n", &library);
+    let root = as_component(metadata.evaluated_tree().root().expect("root"));
+    assert!(root.prop("slot").is_some_and(|node| {
+        matches!(node, Node::Component(component) if component.component() == "Card")
+    }));
+    assert!(
+        metadata
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+
+    let any_of = parse("root = AnyOfSlotPicker(Stack([]))\n", &library);
+    let root = as_component(any_of.evaluated_tree().root().expect("root"));
+    assert!(root.prop("slot").is_some_and(|node| {
+        matches!(node, Node::Component(component) if component.component() == "Stack")
+    }));
+    assert!(
+        any_of
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::TYPE_MISMATCH)
+    );
+
+    let data = parse("root = AnyOfSlotPicker(\"plain\")\n", &library);
+    let root = as_component(data.evaluated_tree().root().expect("root"));
+    assert!(root.prop("slot").is_none());
+    assert!(data.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == codes::TYPE_MISMATCH && diagnostic.path() == Some("/slot")
+    }));
+}

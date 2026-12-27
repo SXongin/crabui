@@ -121,6 +121,16 @@ fn is_component_only_slot(library: &ValidatedLibrary, schema: &serde_json::Value
     let Some(object) = schema.as_object() else {
         return false;
     };
+    if !slot_has_only_metadata_siblings(object) {
+        return false;
+    }
+    let structural_keywords = ["$ref", "anyOf", "oneOf"]
+        .iter()
+        .filter(|keyword| object.contains_key(**keyword))
+        .count();
+    if structural_keywords != 1 {
+        return false;
+    }
     if let Some(serde_json::Value::String(reference)) = object.get("$ref") {
         if let Some(name) = reference.strip_prefix("#/$defs/") {
             return library.component(name).is_some();
@@ -136,6 +146,25 @@ fn is_component_only_slot(library: &ValidatedLibrary, schema: &serde_json::Value
         }
     }
     false
+}
+
+fn slot_has_only_metadata_siblings(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object.keys().all(|keyword| {
+        matches!(
+            keyword.as_str(),
+            "$ref"
+                | "anyOf"
+                | "oneOf"
+                | "description"
+                | "title"
+                | "default"
+                | "$comment"
+                | "examples"
+                | "deprecated"
+                | "readOnly"
+                | "writeOnly"
+        )
+    })
 }
 
 fn reference_matches(library: &ValidatedLibrary, reference: &str, node: &Node) -> bool {
