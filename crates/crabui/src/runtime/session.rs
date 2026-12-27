@@ -862,30 +862,6 @@ impl Session {
                             next_revision,
                         );
                     }
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagnosticSource::Runtime,
-                            codes::RUNTIME_ERROR,
-                            format!("unknown run target \"{target}\""),
-                        )
-                        .with_statement_id(target.clone()),
-                    );
-                    self.persisted = working;
-                    self.next_request_id = next_request_id;
-                    let seed =
-                        self.eval_seed(&self.persisted, &working_queries, &working_mutations);
-                    let program_snapshot =
-                        parse_program(&self.library, &self.config, &self.source, &seed);
-                    let next_revision = self.revision.saturating_add(1);
-                    return self.commit_ready(
-                        program_snapshot,
-                        working_queries,
-                        working_mutations,
-                        effects,
-                        events,
-                        diagnostics,
-                        next_revision,
-                    );
                 }
                 ActionStep::ContinueConversation { message, context } => {
                     let (form_name, form_state) = event_context(&working);

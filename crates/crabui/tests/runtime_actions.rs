@@ -527,6 +527,34 @@ fn invalid_and_unresolved_action_steps_become_noops_while_later_steps_run() {
 }
 
 #[test]
+fn unknown_run_target_is_a_step_noop_and_later_steps_still_run() {
+    let runtime = reference_runtime();
+    let source = "$note = \"kept\"\nroot = Stack([go])\nhelper = $note\ngo = Button(\"Go\", Action([@Run(helper), @ToAssistant(\"done\")]))\n";
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let outcome = session.dispatch(Command::TriggerAction {
+        component: target("root.children[0]"),
+    });
+    assert_eq!(outcome.mode, RuntimeMode::Ready);
+    assert_eq!(outcome.revision, 1);
+    assert!(outcome.effects.is_empty(), "{:?}", outcome.effects);
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.events.len(), 1, "{:?}", outcome.events);
+    assert_eq!(
+        outcome.events[0].kind(),
+        &HostEventKind::ContinueConversation {
+            message: "done".to_owned(),
+            context: None,
+        }
+    );
+    assert_eq!(
+        session.snapshot().state().get("$note"),
+        Some(&string("kept"))
+    );
+}
+
+#[test]
 fn trigger_action_unknown_and_non_action_targets_are_diagnostic_noops() {
     let runtime = reference_runtime();
     let source = "$x = 0\nroot = Stack([button, label, plain, list])\nbutton = Button(\"Go\", @Set($x, 1))\nlabel = Text(\"hello\")\nplain = Button(\"Plain\")\nlist = Button(\"List\", [@Set($x, 1), @ToAssistant(\"never\")])\n";
