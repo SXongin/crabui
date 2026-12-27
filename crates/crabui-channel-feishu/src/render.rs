@@ -67,7 +67,6 @@ pub(crate) fn render_snapshot(snapshot: &RuntimeSnapshot) -> Rendered {
         };
     }
 
-    let fallback = fallback_text(header.as_deref(), &body);
     let mut root = Map::new();
     root.insert("schema".to_owned(), json!("2.0"));
     root.insert("config".to_owned(), json!({"update_multi": true}));
@@ -81,14 +80,15 @@ pub(crate) fn render_snapshot(snapshot: &RuntimeSnapshot) -> Rendered {
         );
     }
     root.insert("body".to_owned(), json!({"elements": body}));
+    let value = Value::Object(root);
+    let fallback = crate::card::fallback_text_from_json(&value);
     Rendered {
-        card: FeishuCard::new(Value::Object(root), fallback),
+        card: FeishuCard::new(value, fallback),
         diagnostics: Vec::new(),
     }
 }
 
 const MAX_BODY_ELEMENTS: usize = 200;
-const MAX_FALLBACK_CHARS: usize = 200;
 const MAX_ELEMENT_ID_CHARS: usize = 20;
 
 struct Renderer<'a> {
@@ -917,88 +917,4 @@ fn collect_name_collision(value: &Value, seen: &mut BTreeMap<String, bool>) -> O
             .find_map(|item| collect_name_collision(item, seen)),
         _ => None,
     }
-}
-
-fn fallback_text(header: Option<&str>, body: &[Value]) -> String {
-    let raw = header
-        .filter(|header| !header.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            let text = first_text(body);
-            (!text.is_empty()).then_some(text)
-        })
-        .unwrap_or_default();
-    let sanitized = sanitize_fallback(&raw);
-    let truncated = sanitized
-        .chars()
-        .take(MAX_FALLBACK_CHARS)
-        .collect::<String>();
-    if truncated.is_empty() {
-        "…".to_owned()
-    } else {
-        truncated
-    }
-}
-
-fn first_text(elements: &[Value]) -> String {
-    for element in elements {
-        let tag = element.get("tag").and_then(Value::as_str).unwrap_or("");
-        if tag == "markdown" {
-            return element
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-        }
-        if tag == "div" {
-            return element
-                .get("text")
-                .and_then(|text| text.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-        }
-        if tag == "column_set" {
-            let nested = element
-                .get("columns")
-                .and_then(Value::as_array)
-                .map(|columns| {
-                    columns
-                        .iter()
-                        .flat_map(|column| {
-                            column
-                                .get("elements")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let nested_text = first_text(&nested);
-            if !nested_text.is_empty() {
-                return nested_text;
-            }
-        }
-    }
-    String::new()
-}
-
-fn sanitize_fallback(raw: &str) -> String {
-    let mut sanitized = String::new();
-    let mut pending_space = false;
-    for character in raw.chars() {
-        if matches!(character, '#' | '>' | '-' | '*') || character.is_whitespace() {
-            if !sanitized.is_empty() {
-                pending_space = true;
-            }
-        } else {
-            if pending_space {
-                sanitized.push(' ');
-                pending_space = false;
-            }
-            sanitized.push(character);
-        }
-    }
-    sanitized.trim().to_owned()
 }

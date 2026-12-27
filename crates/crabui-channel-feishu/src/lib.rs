@@ -15,6 +15,7 @@ mod library;
 mod profile;
 mod prompt;
 mod render;
+mod validator;
 
 pub use card::FeishuCard;
 pub use channel::{
@@ -36,6 +37,7 @@ pub use crabui::{
 pub use library::feishu_library;
 pub use profile::feishu_profile;
 pub use prompt::feishu_system_prompt;
+pub use validator::{ValidationErrors, ValidationIssue, validate_feishu};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
