@@ -505,6 +505,70 @@ send = Button("Send", Action([@Set($show, false), @Set($new, "fresh"), @ToAssist
     assert_eq!(new_entry.get("value"), Some(&string("fresh")));
 }
 
+#[test]
+fn page_event_plain_state_takes_precedence_over_colliding_field_name() {
+    let runtime = reference_runtime();
+    let source = r#"$x = "state"
+$other = "plain"
+root = Stack([collision, other, send, ticket])
+collision = Input("$x", "Collision", $x)
+other = Input("other", "Other", $other)
+send = Button("Send", @ToAssistant("page"))
+ticket = Form("ticket", [formField, formSend])
+formField = Input("$x", "FormCollision", $x)
+formSend = Button("FormSend", @ToAssistant("form"))
+"#;
+    let (mut session, open) = runtime.ready(source, PersistedMessageState::default());
+    assert!(open.diagnostics.is_empty(), "{:?}", open.diagnostics);
+
+    let send = button_path_by_label(&session, "Send");
+    let page_outcome = session.dispatch(Command::TriggerAction { component: send });
+    assert!(
+        page_outcome.diagnostics.is_empty(),
+        "{:?}",
+        page_outcome.diagnostics
+    );
+    assert_eq!(page_outcome.events.len(), 1);
+    let page_event = &page_outcome.events[0];
+    assert_eq!(page_event.form_name(), None);
+    assert_eq!(
+        page_event.form_state().keys().collect::<Vec<_>>(),
+        ["$x", "$other", "other"],
+        "a colliding page field must not replace its plain $variable state entry"
+    );
+    assert_eq!(page_event.form_state().get("$x"), Some(&string("state")));
+    let other_entry = match page_event.form_state().get("other") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected page field entry, got {other:?}"),
+    };
+    assert_eq!(other_entry.get("value"), Some(&string("plain")));
+    assert_eq!(other_entry.get("componentType"), Some(&string("input")));
+
+    let form_send = button_path_by_label(&session, "FormSend");
+    let form_outcome = session.dispatch(Command::TriggerAction {
+        component: form_send,
+    });
+    assert!(
+        form_outcome.diagnostics.is_empty(),
+        "{:?}",
+        form_outcome.diagnostics
+    );
+    assert_eq!(form_outcome.events.len(), 1);
+    let form_event = &form_outcome.events[0];
+    assert_eq!(form_event.form_name(), Some("ticket"));
+    assert_eq!(
+        form_event.form_state().keys().collect::<Vec<_>>(),
+        ["$x"],
+        "form-scoped events still project a field named like a state variable"
+    );
+    let form_entry = match form_event.form_state().get("$x") {
+        Some(Value::Object(entry)) => entry,
+        other => panic!("expected form field entry, got {other:?}"),
+    };
+    assert_eq!(form_entry.get("value"), Some(&string("state")));
+    assert_eq!(form_entry.get("componentType"), Some(&string("input")));
+}
+
 fn form_action_runtime_with_descriptor() -> Runtime {
     let profile = RuntimeProfile::new()
         .with_form_component_action("Form", "name", "action")
