@@ -702,3 +702,177 @@ fn custom_function_array_arguments_filter_invalid_items_and_returns_are_checked(
         invalid_return.diagnostics()
     );
 }
+
+fn library_with_constrained_return_schemas() -> crabui::ValidatedLibrary {
+    let text = common::load_library_text();
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
+    let functions = [
+        (
+            "AtLeastTwo",
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 2
+            }),
+        ),
+        (
+            "AtMostTwo",
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 2
+            }),
+        ),
+        (
+            "Pair",
+            serde_json::json!({
+                "type": "array",
+                "items": [{"type": "string"}, {"type": "number"}],
+                "minItems": 2,
+                "maxItems": 2
+            }),
+        ),
+        (
+            "Record",
+            serde_json::json!({
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            }),
+        ),
+    ];
+    for (name, returns) in functions {
+        value["schema"]["functions"][name] = serde_json::json!({
+            "description": format!("Synthetic {name} function"),
+            "params": {"type": "object", "properties": {}},
+            "returns": returns
+        });
+        value["functions"][name] = serde_json::json!({
+            "signature": format!("{name}() → any"),
+            "description": format!("Synthetic {name} function")
+        });
+    }
+    crabui::LibrarySpec::from_json_value(value)
+        .expect("extended library spec")
+        .validate()
+        .expect("valid extended library")
+}
+
+fn parse_constrained_return(
+    library: &crabui::ValidatedLibrary,
+    name: &str,
+    value: Value,
+) -> crabui::ProgramSnapshot {
+    let mut functions = CustomFunctions::new();
+    functions.insert(name, move |_args: &[Value]| Ok(value.clone()));
+    let source = format!("root = Stack([t])\nt = Text(@{name}() == null ? \"null\" : \"value\")\n");
+    parse_with_functions(&source, library, &functions)
+}
+
+fn assert_runtime_error(snapshot: &crabui::ProgramSnapshot, context: &str) {
+    assert_eq!(text_prop(snapshot).map(as_text), Some("null"), "{context}");
+    let diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::RUNTIME_ERROR)
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: expected runtime-error, got {:?}",
+                snapshot.diagnostics()
+            )
+        });
+    assert_eq!(diagnostic.source(), DiagnosticSource::Runtime, "{context}");
+    assert_eq!(diagnostic.statement_id(), Some("t"), "{context}");
+}
+
+#[test]
+fn custom_function_return_schema_constraints_apply_conjunctively() {
+    let library = library_with_constrained_return_schemas();
+
+    let short = parse_constrained_return(
+        &library,
+        "AtLeastTwo",
+        Value::Array(vec![Value::String("x".to_owned())]),
+    );
+    assert_runtime_error(&short, "minItems failure");
+    let valid_min = parse_constrained_return(
+        &library,
+        "AtLeastTwo",
+        Value::Array(vec![
+            Value::String("x".to_owned()),
+            Value::String("y".to_owned()),
+        ]),
+    );
+    assert_eq!(
+        text_prop(&valid_min).map(as_text),
+        Some("value"),
+        "valid minItems return is accepted"
+    );
+    assert!(
+        valid_min
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+
+    let long = parse_constrained_return(
+        &library,
+        "AtMostTwo",
+        Value::Array(vec![
+            Value::String("x".to_owned()),
+            Value::String("y".to_owned()),
+            Value::String("z".to_owned()),
+        ]),
+    );
+    assert_runtime_error(&long, "maxItems failure");
+
+    let short_tuple = parse_constrained_return(
+        &library,
+        "Pair",
+        Value::Array(vec![Value::String("x".to_owned())]),
+    );
+    assert_runtime_error(&short_tuple, "tuple minItems failure");
+    let valid_tuple = parse_constrained_return(
+        &library,
+        "Pair",
+        Value::Array(vec![Value::String("x".to_owned()), Value::from_f64(2.0)]),
+    );
+    assert_eq!(
+        text_prop(&valid_tuple).map(as_text),
+        Some("value"),
+        "valid tuple return is accepted"
+    );
+    assert!(
+        valid_tuple
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+    let long_tuple = parse_constrained_return(
+        &library,
+        "Pair",
+        Value::Array(vec![
+            Value::String("x".to_owned()),
+            Value::from_f64(2.0),
+            Value::Bool(true),
+        ]),
+    );
+    assert_runtime_error(&long_tuple, "tuple maxItems failure");
+
+    let missing_required =
+        parse_constrained_return(&library, "Record", Value::Object(crabui::Object::new()));
+    assert_runtime_error(&missing_required, "object required failure");
+    let mut object = crabui::Object::new();
+    object.insert("name", Value::String("ok".to_owned()));
+    let valid_object = parse_constrained_return(&library, "Record", Value::Object(object));
+    assert_eq!(
+        text_prop(&valid_object).map(as_text),
+        Some("value"),
+        "valid object return is accepted"
+    );
+    assert!(
+        valid_object
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::RUNTIME_ERROR)
+    );
+}
