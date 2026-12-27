@@ -906,11 +906,13 @@ impl Evaluator<'_> {
         ctx: &EvalContext,
     ) -> EvalResult {
         let condition_result = self.eval_expr(condition, ctx);
-        if ops::is_truthy(&condition_result.node) {
+        let mut result = if ops::is_truthy(&condition_result.node) {
             self.eval_expr(then_branch, ctx)
         } else {
             self.eval_expr(else_branch, ctx)
-        }
+        };
+        result.unresolved |= condition_result.unresolved;
+        result
     }
 
     #[inline(never)]
@@ -2128,7 +2130,10 @@ impl Evaluator<'_> {
             if self.last.get(ast.name.as_str()) != Some(&index) {
                 continue;
             }
-            if ast.kind == StatementKind::Query || ast.kind == StatementKind::Mutation {
+            if matches!(
+                ast.kind,
+                StatementKind::Query | StatementKind::Mutation | StatementKind::State
+            ) {
                 let mut references = Vec::new();
                 collect_expr_references(&ast.expr, &mut references);
                 for reference in references {

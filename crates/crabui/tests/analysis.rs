@@ -591,6 +591,25 @@ fn unresolved_and_invalid_array_elements_are_omitted_while_null_literals_survive
     );
 }
 
+#[test]
+fn unresolved_ternary_condition_omits_selected_branch_in_arrays_and_components() {
+    let library = load_validated_library();
+    let snapshot = parse(
+        "root = Stack([missing ? Text(\"A\") : Text(\"B\"), (missing == null) ? Text(\"C\") : Text(\"D\"), true ? (missing ? Text(\"E\") : Text(\"F\")) : Text(\"G\"), false ? Text(\"H\") : (missing ? Text(\"I\") : Text(\"J\")), true ? Text(\"ok\") : Text(\"no\")])\n",
+        &library,
+    );
+    let root = as_component(snapshot.evaluated_tree().root().expect("root"));
+    let children = root.children();
+    assert_eq!(children.len(), 1);
+    let kept = as_component(&children[0]);
+    assert_eq!(kept.component(), "Text");
+    assert_eq!(
+        kept.prop("text"),
+        Some(&Node::Value(Value::String("ok".to_owned())))
+    );
+    assert_eq!(snapshot.unresolved(), ["missing"]);
+}
+
 fn library_without_root() -> crabui::ValidatedLibrary {
     let text = common::load_library_text();
     let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture library JSON");
@@ -818,6 +837,15 @@ fn references_cycles_duplicates_and_query_mutation_reachability_follow_the_progr
 
     let state_not_orphan = parse("$keep = 1\nroot = Stack([])\n", &library);
     assert_eq!(state_not_orphan.orphans(), Vec::<String>::new());
+    let state_dependency = parse(
+        "root = Stack([])\n$count = initial\ninitial = 42\n",
+        &library,
+    );
+    assert_eq!(state_dependency.orphans(), Vec::<String>::new());
+    assert_eq!(
+        state_dependency.state_defaults().get("$count"),
+        Some(&Value::from_f64(42.0))
+    );
     let query_not_orphan = parse(
         "root = Stack([])\ndata = Query(\"list\", {}, {})\n",
         &library,
