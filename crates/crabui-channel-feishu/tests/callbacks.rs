@@ -260,6 +260,9 @@ fn numeric_input_uses_reference_number_syntax() {
         ("-42", -42.0),
         (".5", 0.5),
         ("-.5", -0.5),
+        ("+5", 5.0),
+        ("+.5", 0.5),
+        ("+1,234.5", 1_234.5),
         ("2,000,000", 2_000_000.0),
         ("0", 0.0),
     ] {
@@ -282,11 +285,13 @@ fn numeric_input_retains_raw_string_when_unparseable_or_non_finite() {
         "   ",
         "abc",
         "1e3",
-        "+5",
+        "+",
+        "-",
+        "+-5",
+        "++5",
         "1,23",
         "1.",
         ".",
-        "-",
         "12,34,567",
         overflow.as_str(),
     ];
@@ -304,6 +309,35 @@ fn numeric_input_retains_raw_string_when_unparseable_or_non_finite() {
             "raw {raw:?}"
         );
     }
+}
+
+#[test]
+fn leading_plus_numeric_callbacks_coerce_standalone_and_in_forms() {
+    let standalone = decode_no_forms(json!({
+        "action": {
+            "value": {"actionId": "points", "kind": "number"},
+            "input_value": "+5"
+        }
+    }))
+    .expect("positive signed numeric input decodes");
+    assert_eq!(standalone.value, Some(number(5.0)));
+
+    let forms = channel_forms();
+    let form_id = form_path(&forms);
+    let form = decode(
+        json!({
+            "action": {
+                "value": {"actionId": form_id},
+                "form_value": {"title": "Task", "points": "+5"}
+            }
+        }),
+        &forms,
+    )
+    .expect("positive signed form field decodes");
+    assert_eq!(
+        form.patch.as_ref().and_then(|patch| patch.get("points")),
+        Some(&number(5.0))
+    );
 }
 
 #[test]
@@ -438,6 +472,9 @@ fn form_submit_coerces_numeric_fields_and_drops_invalid_values() {
         (" 1,234.5 ", 1_234.5),
         ("-3", -3.0),
         ("-.5", -0.5),
+        ("+5", 5.0),
+        ("+.5", 0.5),
+        ("+1,234.5", 1_234.5),
         ("2,000,000", 2_000_000.0),
     ] {
         let interaction = decode_points(json!(raw));
@@ -454,7 +491,8 @@ fn form_submit_coerces_numeric_fields_and_drops_invalid_values() {
         "   ",
         "abc",
         "1e3",
-        "+5",
+        "+",
+        "+-5",
         "1,23",
         "1.",
         overflow.as_str(),
