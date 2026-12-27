@@ -153,44 +153,29 @@ struct PendingRequest {
 /// Bit reserved for query request ids; mutation request ids keep it clear so
 /// the two kinds never collide.
 const QUERY_REQUEST_KIND_BIT: u64 = 1 << 63;
-/// Low bits of a query request id encode the request generation within one
-/// query-state serial.
-const QUERY_REQUEST_GENERATION_BITS: u32 = 32;
-const QUERY_REQUEST_GENERATION_MASK: u64 = (1 << QUERY_REQUEST_GENERATION_BITS) - 1;
-/// Largest generation encodable for a query serial before that state rotates
-/// to a fresh serial, keeping old generations stale instead of ambiguous.
-const MAX_ENCODED_GENERATION: u64 = QUERY_REQUEST_GENERATION_MASK;
-/// Largest query-state serial encodable above the generation bits and below
-/// the query kind bit.
-const MAX_QUERY_SERIAL: u64 = (1 << (63 - QUERY_REQUEST_GENERATION_BITS)) - 1;
+/// Low bits of a query request id are a dense per-fetch sequence.
+const QUERY_REQUEST_SEQUENCE_MASK: u64 = QUERY_REQUEST_KIND_BIT - 1;
+/// Largest encodable query-fetch sequence.
+const MAX_QUERY_SEQUENCE: u64 = QUERY_REQUEST_SEQUENCE_MASK;
 
-#[derive(Debug, Clone, Copy)]
-struct DecodedQueryRequest {
-    serial: u64,
-    generation: u64,
+fn encode_query_request_id(sequence: u64) -> RequestId {
+    debug_assert!((1..=MAX_QUERY_SEQUENCE).contains(&sequence));
+    RequestId::new(QUERY_REQUEST_KIND_BIT | (sequence & QUERY_REQUEST_SEQUENCE_MASK))
 }
 
-fn encode_query_request_id(serial: u64, generation: u64) -> RequestId {
-    debug_assert!((1..=MAX_QUERY_SERIAL).contains(&serial));
-    debug_assert!((1..=MAX_ENCODED_GENERATION).contains(&generation));
-    RequestId::new(
-        QUERY_REQUEST_KIND_BIT
-            | (serial << QUERY_REQUEST_GENERATION_BITS)
-            | (generation & QUERY_REQUEST_GENERATION_MASK),
-    )
-}
-
-fn decode_query_request_id(request_id: RequestId) -> Option<DecodedQueryRequest> {
+/// Decodes a query request id into its dense per-fetch sequence. Rejects ids
+/// of another request kind, the zero sequence, and sequences above the
+/// session's issued high-watermark.
+fn decode_query_request_id(request_id: RequestId, last_issued_sequence: u64) -> Option<u64> {
     let raw = request_id.as_u64();
     if raw & QUERY_REQUEST_KIND_BIT == 0 {
         return None;
     }
-    let serial = (raw >> QUERY_REQUEST_GENERATION_BITS) & MAX_QUERY_SERIAL;
-    let generation = raw & QUERY_REQUEST_GENERATION_MASK;
-    if serial == 0 || generation == 0 {
+    let sequence = raw & QUERY_REQUEST_SEQUENCE_MASK;
+    if sequence == 0 || sequence > last_issued_sequence {
         return None;
     }
-    Some(DecodedQueryRequest { serial, generation })
+    Some(sequence)
 }
 
 #[derive(Debug, Clone)]
@@ -202,12 +187,13 @@ pub(crate) struct QueryRuntimeState {
     errors: Vec<Diagnostic>,
     pending_request: Option<RequestId>,
     generation: u64,
-    serial: u64,
-    request_generation: u64,
+    /// Sequence of the most recent live request resolved while the request id
+    /// remains the live identity; cleared when a refetch supersedes it.
+    last_resolved_sequence: u64,
 }
 
 impl QueryRuntimeState {
-    fn fresh(definition: QueryStatement, serial: u64) -> Self {
+    fn fresh(definition: QueryStatement) -> Self {
         Self {
             definition,
             tool_name: None,
@@ -216,8 +202,7 @@ impl QueryRuntimeState {
             errors: Vec::new(),
             pending_request: None,
             generation: 0,
-            serial,
-            request_generation: 0,
+            last_resolved_sequence: 0,
         }
     }
 
@@ -270,8 +255,8 @@ pub(crate) enum QueryFetchOutcome {
 /// Outcome of resolving one request id against the live query set.
 #[derive(Debug, Clone)]
 pub(crate) enum Resolution {
-    /// The request belonged to a superseded generation or retired query state
-    /// and is discarded silently forever.
+    /// The request was issued earlier and is now superseded, removed, or
+    /// aborted; it is discarded silently forever.
     Stale,
     /// The request id is unknown, forged, or already resolved.
     Unknown,
@@ -281,23 +266,23 @@ pub(crate) enum Resolution {
 
 /// Ephemeral Query lifecycle state owned by one live session.
 ///
-/// Superseded query requests are classified from the id itself: a query id
-/// encodes its owning state serial and request generation, while bookkeeping
-/// holds the live states, the highest allocated serial, and each retired
-/// serial's highest issued generation. That makes stale discard bounded by
-/// live plus retired query-state history without ever evicting an issued
-/// request id into the unknown diagnostic path or accepting a forged future
-/// generation as stale.
+/// Query request ids reserve the high bit and carry a dense per-fetch
+/// sequence in the low bits. The runtime stores only live states, live pending
+/// requests, and the single `last_issued_sequence` high-watermark, so memory
+/// stays bounded by live queries no matter how many queries are removed,
+/// edited, refetched, or aborted. Classification needs no per-retired-id
+/// history: every issued sequence is in `1..=last_issued_sequence`; a pending
+/// sequence resolves its live request, a live state's remembered
+/// `last_resolved_sequence` makes a repeated resolve of the current
+/// already-resolved id unknown, and every other issued sequence is a silent
+/// stale discard forever. Never-issued sequences are unknown diagnostics.
 #[derive(Debug, Clone)]
 pub(crate) struct QueryRuntime {
     states: Vec<QueryRuntimeState>,
     pending: BTreeMap<RequestId, PendingRequest>,
-    /// Highest query-state serial ever allocated in this session, including
-    /// states retired by source edits or aborts.
-    last_serial: u64,
-    /// Highest issued request generation for each retired query-state serial,
-    /// bounded by retired query states rather than by request or refresh count.
-    retired_generations: BTreeMap<u64, u64>,
+    /// Highest dense query-fetch sequence ever issued in this session,
+    /// including requests retired by source edits, supersession, or aborts.
+    last_issued_sequence: u64,
 }
 
 impl QueryRuntime {
@@ -305,47 +290,39 @@ impl QueryRuntime {
         Self {
             states: Vec::new(),
             pending: BTreeMap::new(),
-            last_serial: 0,
-            retired_generations: BTreeMap::new(),
+            last_issued_sequence: 0,
         }
     }
 
-    /// Resets live query states after an abort while keeping the serial
+    /// Resets live query states after an abort while keeping the sequence
     /// high-watermark so previously emitted request ids stay stale forever.
-    pub(crate) fn reset_preserving_serials(&self) -> Self {
-        let mut retired_generations = self.retired_generations.clone();
-        for state in &self.states {
-            record_retired_generation(
-                &mut retired_generations,
-                state.serial,
-                state.request_generation,
-            );
-        }
+    pub(crate) fn reset_preserving_sequences(&self) -> Self {
         Self {
             states: Vec::new(),
             pending: BTreeMap::new(),
-            last_serial: self.last_serial,
-            retired_generations,
+            last_issued_sequence: self.last_issued_sequence,
         }
     }
 
-    pub(crate) fn serial_high_watermark(&self) -> u64 {
-        self.last_serial
+    pub(crate) fn sequence_high_watermark(&self) -> u64 {
+        self.last_issued_sequence
     }
 
-    /// Keeps the serial high-watermark monotonic across aborted operations
-    /// whose working runtime allocated fresh query-state serials.
-    pub(crate) fn absorb_serial_high_watermark(&mut self, serial: u64) {
-        self.last_serial = self.last_serial.max(serial.min(MAX_QUERY_SERIAL));
+    /// Keeps the sequence high-watermark monotonic across aborted operations
+    /// whose working runtime allocated fresh query-fetch sequences.
+    pub(crate) fn absorb_sequence_high_watermark(&mut self, sequence: u64) {
+        self.last_issued_sequence = self
+            .last_issued_sequence
+            .max(sequence.min(MAX_QUERY_SEQUENCE));
     }
 
-    fn allocate_serial(&mut self) -> u64 {
-        let serial = self
-            .last_serial
+    fn allocate_sequence(&mut self) -> u64 {
+        let sequence = self
+            .last_issued_sequence
             .saturating_add(1)
-            .clamp(1, MAX_QUERY_SERIAL);
-        self.last_serial = self.last_serial.max(serial);
-        serial
+            .clamp(1, MAX_QUERY_SEQUENCE);
+        self.last_issued_sequence = self.last_issued_sequence.max(sequence);
+        sequence
     }
 
     pub(crate) fn states(&self) -> &[QueryRuntimeState] {
@@ -396,8 +373,7 @@ impl QueryRuntime {
                 states.push(state);
                 changed_flags.push(changed);
             } else {
-                let serial = self.allocate_serial();
-                states.push(QueryRuntimeState::fresh(definition.clone(), serial));
+                states.push(QueryRuntimeState::fresh(definition.clone()));
                 changed_flags.push(true);
             }
         }
@@ -405,11 +381,6 @@ impl QueryRuntime {
             if let Some(request_id) = disposed.pending_request {
                 self.pending.remove(&request_id);
             }
-            record_retired_generation(
-                &mut self.retired_generations,
-                disposed.serial,
-                disposed.request_generation,
-            );
         }
         self.states = states;
 
@@ -489,50 +460,48 @@ impl QueryRuntime {
         )
     }
 
-    /// Resolves a live query request, silently discarding any superseded
-    /// generation or retired query-state serial forever and classifying
-    /// unknown, forged, or already-resolved ids as unknown.
+    /// Resolves a live query request, silently discarding any superseded,
+    /// removed, or aborted request forever and classifying unknown, forged,
+    /// or already-resolved ids as unknown.
     pub(crate) fn resolve(&mut self, request_id: RequestId, outcome: ToolOutcome) -> Resolution {
-        let Some(decoded) = decode_query_request_id(request_id) else {
+        let Some(sequence) = decode_query_request_id(request_id, self.last_issued_sequence) else {
             return Resolution::Unknown;
         };
-        let Some(index) = self
+        if let Some(pending) = self.pending.remove(&request_id) {
+            let Some(index) = self
+                .states
+                .iter()
+                .position(|state| state.definition.name() == pending.query)
+            else {
+                return Resolution::Unknown;
+            };
+            if self.states[index].pending_request != Some(request_id) {
+                return Resolution::Unknown;
+            }
+            let state = &mut self.states[index];
+            state.pending_request = None;
+            state.last_resolved_sequence = sequence;
+            return match outcome {
+                ToolOutcome::Success(value) => {
+                    state.latest = Some(value);
+                    state.errors.clear();
+                    Resolution::Resolved
+                }
+                ToolOutcome::Error(error) => {
+                    let diagnostic = tool_error_diagnostic(&pending.query, &pending.tool, &error);
+                    state.errors = vec![diagnostic];
+                    Resolution::Resolved
+                }
+            };
+        }
+        if self
             .states
             .iter()
-            .position(|state| state.serial == decoded.serial)
-        else {
-            return match self.retired_generations.get(&decoded.serial) {
-                Some(&issued) if decoded.generation <= issued => Resolution::Stale,
-                _ => Resolution::Unknown,
-            };
-        };
-        let state = &self.states[index];
-        if decoded.generation > state.request_generation {
+            .any(|state| state.last_resolved_sequence == sequence)
+        {
             return Resolution::Unknown;
         }
-        if decoded.generation < state.request_generation {
-            return Resolution::Stale;
-        }
-        if state.pending_request != Some(request_id) {
-            return Resolution::Unknown;
-        }
-        let Some(pending) = self.pending.remove(&request_id) else {
-            return Resolution::Unknown;
-        };
-        let state = &mut self.states[index];
-        state.pending_request = None;
-        match outcome {
-            ToolOutcome::Success(value) => {
-                state.latest = Some(value);
-                state.errors.clear();
-                Resolution::Resolved
-            }
-            ToolOutcome::Error(error) => {
-                let diagnostic = tool_error_diagnostic(&pending.query, &pending.tool, &error);
-                state.errors = vec![diagnostic];
-                Resolution::Resolved
-            }
-        }
+        Resolution::Stale
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -605,22 +574,11 @@ impl QueryRuntime {
         if let Some(old_request) = self.states[index].pending_request.take() {
             self.pending.remove(&old_request);
         }
-        if self.states[index].request_generation >= MAX_ENCODED_GENERATION {
-            record_retired_generation(
-                &mut self.retired_generations,
-                self.states[index].serial,
-                self.states[index].request_generation,
-            );
-            let serial = self.allocate_serial();
-            self.states[index].serial = serial;
-            self.states[index].request_generation = 0;
-        }
+        self.states[index].last_resolved_sequence = 0;
         self.states[index].generation = self.states[index].generation.saturating_add(1);
-        self.states[index].request_generation += 1;
         self.states[index].tool_name = tool_name.clone();
         self.states[index].dependency_values = dependency_values;
         let generation = self.states[index].generation;
-        let request_generation = self.states[index].request_generation;
 
         let failure = if tool_name.is_none() {
             Some(
@@ -663,7 +621,8 @@ impl QueryRuntime {
 
         let tool = tool_name.expect("validated above");
         let arguments = arguments.expect("validated above");
-        let request_id = encode_query_request_id(self.states[index].serial, request_generation);
+        let sequence = self.allocate_sequence();
+        let request_id = encode_query_request_id(sequence);
         self.states[index].pending_request = Some(request_id);
         self.pending.insert(
             request_id,
@@ -719,15 +678,6 @@ pub(crate) fn query_limit_diagnostics(
         );
     }
     deduplicated
-}
-
-fn record_retired_generation(
-    retired_generations: &mut BTreeMap<u64, u64>,
-    serial: u64,
-    generation: u64,
-) {
-    let issued = retired_generations.entry(serial).or_insert(0);
-    *issued = (*issued).max(generation);
 }
 
 fn dependency_snapshot(dependencies: &[String], values: &Object) -> Object {
