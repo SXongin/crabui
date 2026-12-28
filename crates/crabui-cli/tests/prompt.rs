@@ -309,6 +309,50 @@ fn tools_unknown_fields_and_wrong_types_are_rejected() {
 }
 
 #[test]
+fn tools_null_optional_fields_are_rejected() {
+    for (name, message) in [
+        (
+            "tools-null-description.json",
+            "field `description` must be a string",
+        ),
+        (
+            "tools-null-input-schema.json",
+            "field `input_schema` must not be null",
+        ),
+        (
+            "tools-null-output-schema.json",
+            "field `output_schema` must not be null",
+        ),
+        (
+            "tools-null-annotations.json",
+            "field `annotations` must not be null",
+        ),
+    ] {
+        let path = fixture_arg(name);
+        let output = crabui(&["prompt", "--tools", &path]);
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name} stderr was: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "{name} wrote to stdout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("error[tools-error]"),
+            "{name} stderr was: {stderr}"
+        );
+        assert!(stderr.contains(message), "{name} stderr was: {stderr}");
+        assert!(
+            stderr.contains(&format!("{path}#/0")),
+            "{name} stderr was: {stderr}"
+        );
+        assert!(stderr.contains("hint:"), "{name} stderr was: {stderr}");
+    }
+}
+
+#[test]
 fn tools_missing_name_is_rejected_with_index_location() {
     let path = fixture_arg("tools-missing-name.json");
     let output = crabui(&["prompt", "--tools", &path]);
