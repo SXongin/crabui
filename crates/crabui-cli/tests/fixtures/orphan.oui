@@ -1,0 +1,2 @@
+root = Root([Section("Used")])
+extra = Section("Unused")

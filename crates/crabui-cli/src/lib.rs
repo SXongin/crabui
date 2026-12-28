@@ -1,0 +1,208 @@
+//! # `crabui-cli`
+//!
+//! Stateless command-line tools for validating OpenUI Lang programs and
+//! inspecting their compilation results. The crate exposes a thin library
+//! entry point so the binary stays a small `clap` wrapper, while integration
+//! tests drive the installed `crabui` binary as a process.
+//!
+//! The CLI is offline and stateless: it reads only its arguments, stdin, and
+//! explicitly named files, writes payloads to stdout and diagnostics to
+//! stderr, and never performs network access or persists state.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use crabui::diagnostics::DiagnosticSeverity;
+use crabui::{LibrarySpec, Limits, ProgramSnapshot, SpecErrors, ValidatedLibrary, parse_with};
+use crabui_channel_feishu::feishu_library;
+use serde_json::json;
+
+mod diagnostics;
+
+use diagnostics::CliError;
+pub use diagnostics::format_diagnostic;
+
+const INPUT_ERROR_CODE: &str = "input-error";
+const LIBRARY_ERROR_CODE: &str = "library-error";
+const OUTPUT_ERROR_CODE: &str = "output-error";
+const INPUT_HINT: &str = "pass an existing source file path or `-` to read from stdin";
+const LIBRARY_HINT: &str = "pass a readable LibrarySpec JSON file to `--library`";
+const LIBRARY_PARSE_HINT: &str = "provide a valid LibrarySpec JSON document";
+const LIBRARY_VALIDATION_HINT: &str = "correct the LibrarySpec schema and component declarations";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "crabui",
+    version,
+    about = "Stateless command-line tools for OpenUI Lang programs."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Validate an OpenUI Lang program against a component library.
+    Validate(ValidateArgs),
+}
+
+#[derive(Debug, Args)]
+struct ValidateArgs {
+    /// Path to a raw OpenUI Lang source file, or `-` to read from stdin.
+    #[arg(value_name = "SOURCE")]
+    source: String,
+
+    /// Path to a custom LibrarySpec JSON file (defaults to the built-in Feishu library).
+    #[arg(long, value_name = "PATH")]
+    library: Option<String>,
+}
+
+/// Runs the CLI with the supplied process arguments and returns the exit code.
+///
+/// `--help` and `--version` print to stdout and exit `0`; malformed invocations
+/// print a usage error to stderr and exit `2`.
+pub fn run<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            return ExitCode::from(error.exit_code() as u8);
+        }
+    };
+    match cli.command {
+        Command::Validate(args) => run_validate(args),
+    }
+}
+
+fn run_validate(args: ValidateArgs) -> ExitCode {
+    let source = match read_source(&args.source) {
+        Ok(source) => source,
+        Err(error) => {
+            emit_errors(std::slice::from_ref(&error));
+            return ExitCode::from(1);
+        }
+    };
+    let library = match select_library(args.library.as_deref()) {
+        Ok(library) => library,
+        Err(errors) => {
+            emit_errors(&errors);
+            return ExitCode::from(1);
+        }
+    };
+    let snapshot = parse_with(&source, &library, &Limits::default());
+    let valid = report_is_valid(&snapshot);
+    let report = json!({
+        "valid": valid,
+        "diagnostics": snapshot.diagnostics(),
+        "unresolved": snapshot.unresolved(),
+        "orphans": snapshot.orphans(),
+        "incomplete": snapshot.is_incomplete(),
+    });
+    let mut stdout = io::stdout().lock();
+    let write_result = writeln!(stdout, "{report}").and_then(|()| stdout.flush());
+    if let Err(error) = write_result {
+        emit_errors(&[CliError::new(
+            OUTPUT_ERROR_CODE,
+            format!("failed to write validation report to stdout: {error}"),
+        )
+        .with_hint("ensure stdout is writable")]);
+        return ExitCode::from(1);
+    }
+    ExitCode::from(u8::from(!valid))
+}
+
+fn read_source(source: &str) -> Result<String, CliError> {
+    if source == "-" {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text).map_err(|error| {
+            CliError::new(
+                INPUT_ERROR_CODE,
+                format!("failed to read source from stdin: {error}"),
+            )
+            .with_location("<stdin>")
+            .with_hint(INPUT_HINT)
+        })?;
+        Ok(text)
+    } else {
+        fs::read_to_string(source).map_err(|error| {
+            CliError::new(
+                INPUT_ERROR_CODE,
+                format!("failed to read source file: {error}"),
+            )
+            .with_location(source)
+            .with_hint(INPUT_HINT)
+        })
+    }
+}
+
+fn select_library(path: Option<&str>) -> Result<ValidatedLibrary, Vec<CliError>> {
+    match path {
+        None => feishu_library()
+            .validate()
+            .map_err(|errors| spec_errors_to_cli(None, &errors, "invalid built-in library")),
+        Some(path) => {
+            let text = fs::read_to_string(path).map_err(|error| {
+                vec![
+                    CliError::new(
+                        LIBRARY_ERROR_CODE,
+                        format!("failed to read library file: {error}"),
+                    )
+                    .with_location(path)
+                    .with_hint(LIBRARY_HINT),
+                ]
+            })?;
+            let spec = LibrarySpec::from_json_str(&text)
+                .map_err(|errors| spec_errors_to_cli(Some(path), &errors, LIBRARY_PARSE_HINT))?;
+            spec.validate()
+                .map_err(|errors| spec_errors_to_cli(Some(path), &errors, LIBRARY_VALIDATION_HINT))
+        }
+    }
+}
+
+fn spec_errors_to_cli(path: Option<&str>, errors: &SpecErrors, hint: &str) -> Vec<CliError> {
+    errors
+        .iter()
+        .map(|error| {
+            let pointer = error.path();
+            let location = match (path, pointer.is_empty()) {
+                (Some(path), false) => Some(format!("{path}#{pointer}")),
+                (Some(path), true) => Some(path.to_owned()),
+                (None, false) => Some(pointer.to_owned()),
+                (None, true) => None,
+            };
+            let mut diagnostic = CliError::new(error.code(), error.message());
+            if let Some(location) = location {
+                diagnostic = diagnostic.with_location(location);
+            }
+            diagnostic.with_hint(hint)
+        })
+        .collect()
+}
+
+fn emit_errors(errors: &[CliError]) {
+    let mut stderr = io::stderr().lock();
+    for error in errors {
+        let _ = writeln!(stderr, "{error}");
+    }
+}
+
+fn report_is_valid(snapshot: &ProgramSnapshot) -> bool {
+    let has_failure_diagnostic = snapshot
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| !matches!(diagnostic.severity(), Some(DiagnosticSeverity::Warning)));
+    !has_failure_diagnostic
+        && snapshot.unresolved().is_empty()
+        && snapshot.orphans().is_empty()
+        && !snapshot.is_incomplete()
+}

@@ -12,4 +12,15 @@ readme = "README.md"
 keywords = ["openui", "generative-ui", "ui"]
 publish = true
 
+[lints]
+workspace = true
+
+[[bin]]
+name = "crabui"
+path = "src/main.rs"
+
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+crabui = { path = "../crabui", version = "0.1.0" }
+crabui-channel-feishu = { path = "../crabui-channel-feishu", version = "0.1.0" }
+serde_json = { version = "1", features = ["preserve_order"] }
