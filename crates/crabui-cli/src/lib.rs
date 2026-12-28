@@ -21,7 +21,7 @@ use crabui::diagnostics::DiagnosticSeverity;
 use crabui::prompt::ToolDescriptor;
 use crabui::{
     Diagnostic, LibrarySpec, Limits, ProgramSnapshot, PromptOptions, SpecErrors, ValidatedLibrary,
-    parse_with,
+    generate_system_prompt, parse_with,
 };
 use crabui_channel_feishu::feishu_library;
 use crabui_channel_feishu::{FeishuChannel, FeishuConfig, MessageRecord, feishu_system_prompt};
@@ -242,7 +242,16 @@ fn run_prompt(args: PromptArgs) -> ExitCode {
         }
     };
     let options = prompt_options(&args, tools);
-    let prompt = feishu_system_prompt(&options);
+    let prompt = match args.library.as_deref() {
+        None => feishu_system_prompt(&options),
+        Some(path) => match select_library(Some(path)) {
+            Ok(library) => generate_system_prompt(&library, &options),
+            Err(errors) => {
+                emit_errors(&errors);
+                return ExitCode::from(1);
+            }
+        },
+    };
     let mut stdout = io::stdout().lock();
     let write_result = stdout
         .write_all(prompt.as_bytes())
