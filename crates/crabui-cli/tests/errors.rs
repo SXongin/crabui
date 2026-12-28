@@ -1,0 +1,92 @@
+//! Process-boundary tests for fatal input and library diagnostics.
+
+mod common;
+
+use common::{crabui, fixture_arg};
+
+#[test]
+fn missing_source_file_reports_compiler_style_input_error() {
+    let missing = fixture_arg("does-not-exist.oui");
+    let output = crabui(&["validate", &missing]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[input-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&missing), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("failed to read source file"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn missing_library_file_reports_compiler_style_library_error() {
+    let missing = fixture_arg("does-not-exist-library.json");
+    let output = crabui(&["validate", &fixture_arg("valid.oui"), "--library", &missing]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[library-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&missing), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("failed to read library file"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn malformed_library_json_reports_invalid_json_with_location() {
+    let library = fixture_arg("malformed-library.json");
+    let output = crabui(&["validate", &fixture_arg("valid.oui"), "--library", &library]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[invalid-json]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&library), "stderr was: {stderr}");
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn library_dash_is_a_file_path_not_stdin() {
+    let output = crabui(&["validate", &fixture_arg("valid.oui"), "--library", "-"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[library-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("--> -"), "stderr was: {stderr}");
+}
+
+#[test]
+fn invalid_library_reports_spec_validation_error_with_pointer_location() {
+    let library = fixture_arg("invalid-library.json");
+    let output = crabui(&["validate", &fixture_arg("valid.oui"), "--library", &library]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[missing-component]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&library), "stderr was: {stderr}");
+    assert!(stderr.contains("/root"), "stderr was: {stderr}");
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}

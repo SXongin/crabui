@@ -1,0 +1,35 @@
+{
+  "id": "custom",
+  "version": "1.0.0",
+  "root": "Box",
+  "schema": {
+    "properties": {
+      "Box": { "$ref": "#/$defs/Box" },
+      "Label": { "$ref": "#/$defs/Label" }
+    },
+    "$defs": {
+      "Box": {
+        "type": "object",
+        "description": "A box",
+        "properties": {
+          "children": {
+            "type": "array",
+            "items": { "anyOf": [{ "$ref": "#/$defs/Label" }] }
+          }
+        },
+        "required": ["children"]
+      },
+      "Label": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string" }
+        },
+        "required": ["text"]
+      }
+    }
+  },
+  "components": {
+    "Box": { "signature": "Box(children: Label[])", "description": "A box" },
+    "Label": { "signature": "Label(text: string)", "description": "A label" }
+  }
+}

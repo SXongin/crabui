@@ -1,0 +1,1 @@
+page = Root([Section("Warning only")])
