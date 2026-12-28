@@ -72,6 +72,8 @@ handles, required state, commands, and observable proof.
 
 - [`crabui validate`](./cli-validate.md) covers file/stdin programs, custom
   `--library` validation, warning-only success, and failing reports/errors.
+- [`crabui render`](./cli-render.md) covers Ready and `--streaming` Feishu card
+  JSON from file/stdin sources, stderr diagnostics, and exit codes.
 
 `crabui` and `crabui-channel-feishu` ship as `0.1.0` libraries; `crabui-cli` is
 implemented and pre-release at `0.0.1` with installed binary `crabui`. Add a
