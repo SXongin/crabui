@@ -1,6 +1,7 @@
 # CrabUI — Design & Implementation Plan
 
-> Status: agreed plan; implementation starts from the `0.0.1` placeholder workspace.
+> Status: implemented baseline for v0.1.0; P0–P2 core and Feishu are complete
+> and verified, while P3 follow-ups remain planned.
 > CrabUI is an independent, unofficial Rust implementation of the OpenUI Lang
 > standard. It is not affiliated with or endorsed by Thesys Inc. or the OpenUI
 > project.
@@ -49,10 +50,10 @@ Feishu (`crabui-channel-feishu`).
   [`thesysdev/openui#1951`](https://github.com/thesysdev/openui/issues/1951))
   is the reference prototype/behavioral spec. CrabUI is a standalone Rust
   implementation; it must not require Node sidecars in production.
-- **Crate names are locked and already published as `0.0.1` placeholders:**
-  `crabui`, `crabui-channel-feishu`, `crabui-a2ui`, `crabui-cli`.
-  Repository: `https://github.com/SXongin/crabui` (MIT). Bump to `0.1.0` (or
-  `0.0.x`) when real functionality ships.
+- **Crate names are locked:** `crabui` and `crabui-channel-feishu` ship as
+  `0.1.0`, while `crabui-a2ui` and `crabui-cli` remain `0.0.1`
+  name-reservation placeholders until their own milestone.
+  Repository: `https://github.com/SXongin/crabui` (MIT).
 - **License:** MIT, with attribution to OpenUI/Thesys in `NOTICE` and for
   vendored spec fixtures.
 - **No `unsafe`, no async runtime, no HTTP/UI/LLM dependencies in the core.**
@@ -254,7 +255,7 @@ message identity (chat id + message id) and delivers/patches payloads.
 
 ## 8. Roadmap & first tasks
 
-**P0 — foundation engineering (next session)**
+**P0 — foundation engineering (complete in 0.1.0)**
 
 1. Vendor OpenUI spec/overview/prompt/language + `fixtures/1.0` with license
    (target 1.0 baseline).
@@ -265,7 +266,7 @@ message identity (chat id + message id) and delivers/patches payloads.
 5. Feishu crate types (`FeishuCard`, elements) + envelope skeleton + validator.
 6. Decide/set up CI basics if desired; keep workspace fmt/clippy/test green.
 
-**P1 — core language**
+**P1 — core language (complete in 0.1.0)**
 
 - Complete parser (one-shot + streaming) and evaluator; pass program fixtures.
 - State store, bindings, forms/validation, actions/action plans.
@@ -273,7 +274,7 @@ message identity (chat id + message id) and delivers/patches payloads.
 - Prompt generation matching `prompt.md`; `merge_statements`; message protocol.
 - Safety limits and fuzz/property tests for untrusted input.
 
-**P2 — Feishu channel**
+**P2 — Feishu channel (complete in 0.1.0)**
 
 - Component library definitions + renderers for the full Feishu vocabulary
   (see `docs/feishu.md`).
@@ -286,7 +287,7 @@ message identity (chat id + message id) and delivers/patches payloads.
   `crates/crabui-channel-feishu/examples/host_flow.rs` example (no transport
   inside crate).
 
-**P3 — follow-ups**
+**P3 — follow-ups (planned)**
 
 - Extract shared channel traits if/when a second channel (Slack/Teams/…)
   arrives.
@@ -298,6 +299,9 @@ message identity (chat id + message id) and delivers/patches payloads.
 
 ## 9. Open questions to resolve in implementation
 
+> Resolved during P0–P2; kept here as implementation context. The decisions are
+> recorded in the ADRs under `docs/adr/` (0001–0011).
+
 - Clean-room vs porting details/attribution strategy (must preserve MIT
   notices if porting); prefer spec-driven code with fixtures as tests.
 - JSON Schema / dynamic prop validation approach in Rust (own types vs schema
@@ -308,4 +312,5 @@ message identity (chat id + message id) and delivers/patches payloads.
   library/parser/runtime; settle through P1 usage.
 - Limits/quotas defaults (program bytes, nesting, steps) and their API.
 - Whether/when to reserve additional crate names (`crabui-channels`,
-  `crabui-core`, …) — currently only the four planned crates are reserved.
+  `crabui-core`, …) — currently only the four crate names (`crabui`,
+  `crabui-channel-feishu`, `crabui-a2ui`, `crabui-cli`) are reserved.

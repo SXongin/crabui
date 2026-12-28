@@ -13,8 +13,9 @@ Read these before coding:
 
 ## Locked decisions
 
-- Crate names (already published as `0.0.1` placeholders): `crabui`,
-  `crabui-channel-feishu`, `crabui-a2ui`, `crabui-cli`. Do not rename.
+- Crate names: `crabui` and `crabui-channel-feishu` (published as `0.1.0`),
+  plus `crabui-a2ui` and `crabui-cli` (remain `0.0.1` name-reservation
+  placeholders until P3). Do not rename.
 - Repository: `https://github.com/SXongin/crabui`; license MIT; keep upstream
   attribution in `NOTICE` for anything derived from OpenUI (MIT, Thesys Inc.).
 - Contract = OpenUI spec (`language.md`, `prompt.md`, `overview.md`) +
@@ -46,8 +47,8 @@ Read these before coding:
 ```
 crates/crabui                  # core: library/prompt, parser/eval/runtime, effects
 crates/crabui-channel-feishu   # Feishu registry/channel runtime + Card JSON 2.0
-crates/crabui-a2ui             # placeholder — later wire adapter
-crates/crabui-cli              # placeholder — later CLI
+crates/crabui-a2ui             # 0.0.1 placeholder — later wire adapter
+crates/crabui-cli              # 0.0.1 placeholder — later CLI
 docs/design.md, docs/feishu.md # agreed plan/reference
 ```
 
@@ -73,12 +74,11 @@ session does not drive the map directly. When no feature recipe matches a
 concrete requested check, dispatch a change-specific scope rather than
 weakening the check. Tier 0 stays the workspace checks above.
 
-P0 foundation notes: vendor OpenUI `spec/language.md`, `spec/prompt.md`,
-`spec/overview.md` and `spec/fixtures/1.0` (with upstream MIT license) under
-tests/fixtures (or docs/spec) and wire a conformance test harness; start with
-`LibrarySpec` types/validation + parser skeleton + Feishu card envelope/validator.
-Keep `0.0.1` placeholders published on crates.io; publish real code as a new
-version (e.g. `0.1.0`) when ready.
+Release state: v0.1.0 ships `crabui` and `crabui-channel-feishu` against the
+vendored OpenUI 1.0 snapshot under `tests/fixtures/openui/1.0/` (with upstream
+MIT license and `UPSTREAM.md` provenance). `crabui-a2ui` and `crabui-cli` stay
+explicit `0.0.1` placeholders until P3; see ADR 0011 for the release process
+and pre-1.0 compatibility policy.
 
 ## Context / references
 
