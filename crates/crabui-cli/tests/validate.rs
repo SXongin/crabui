@@ -223,3 +223,79 @@ fn validate_accepts_non_utf8_library_path() {
     assert!(output.stderr.is_empty());
     assert_eq!(stdout_json(&output)["valid"], json!(true));
 }
+
+const OVERSIZED_SOURCE_BYTES: usize = 300 * 1024;
+const SOURCE_LIMIT_DIAGNOSTIC: &str = "source exceeds limit of 262144 bytes";
+
+fn oversized_source() -> String {
+    " ".repeat(OVERSIZED_SOURCE_BYTES)
+}
+
+fn assert_limit_report(output: &std::process::Output) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stderr.is_empty(),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout_json(output),
+        json!({
+            "valid": false,
+            "diagnostics": [{
+                "source": "parser",
+                "code": "limit-exceeded",
+                "message": SOURCE_LIMIT_DIAGNOSTIC
+            }],
+            "unresolved": [],
+            "orphans": [],
+            "incomplete": false
+        })
+    );
+}
+
+#[test]
+fn oversized_stdin_stops_reading_at_the_source_limit() {
+    let mut stdin = vec![b' '; OVERSIZED_SOURCE_BYTES];
+    stdin.push(0xFF);
+    let output = common::crabui_with_stdin_bytes(&["validate", "-"], &stdin);
+
+    assert_limit_report(&output);
+}
+
+#[test]
+fn oversized_source_file_stops_reading_at_the_source_limit() {
+    let path = common::temp_path("validate-oversized", ".oui");
+    let mut source = vec![b' '; OVERSIZED_SOURCE_BYTES];
+    source.push(0xFF);
+    fs::write(&path, source).expect("write oversized source");
+    let output = common::crabui_os(&[std::ffi::OsStr::new("validate"), path.as_os_str()]);
+    fs::remove_file(&path).expect("remove temporary source file");
+
+    assert_limit_report(&output);
+}
+
+#[test]
+fn oversized_stdin_reports_limit_diagnostic() {
+    let output = crabui_with_stdin(&["validate", "-"], &oversized_source());
+
+    assert_limit_report(&output);
+}
+
+#[test]
+fn oversized_source_file_reports_limit_diagnostic() {
+    let path = common::temp_path("validate-oversized", ".oui");
+    fs::write(&path, oversized_source()).expect("write oversized source");
+    let output = common::crabui_os(&[std::ffi::OsStr::new("validate"), path.as_os_str()]);
+    fs::remove_file(&path).expect("remove temporary source file");
+
+    assert_limit_report(&output);
+}
+
+#[test]
+fn oversized_stdin_with_split_codepoint_at_limit_reports_limit_diagnostic() {
+    let source = format!("{}€", " ".repeat(256 * 1024));
+    let output = crabui_with_stdin(&["validate", "-"], &source);
+
+    assert_limit_report(&output);
+}

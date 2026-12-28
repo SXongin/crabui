@@ -422,10 +422,41 @@ fn paired_flag(enabled: bool, disabled: bool) -> Option<bool> {
     }
 }
 
+/// Reads source text while buffering at most `limit` bytes.
+///
+/// At most `limit + 1` bytes are read from `reader`. `Ok(None)` means the input
+/// exceeded `limit`; the over-limit bytes are never buffered or UTF-8 validated
+/// because the caller substitutes [`oversized_source_placeholder`] to trigger
+/// the core's canonical fatal `limit-exceeded` snapshot.
+fn read_bounded_utf8(reader: impl Read, limit: usize) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Ok(None);
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+/// Returns a bounded, valid UTF-8 source just over `limit`.
+///
+/// The parse and render paths only inspect that the source exceeds the default
+/// source limit, so this placeholder reproduces their exact over-limit behavior
+/// without retaining an untrusted oversized input in memory.
+fn oversized_source_placeholder(limit: usize) -> String {
+    " ".repeat(limit.saturating_add(1))
+}
+
 fn read_source(source: &Path) -> Result<String, CliError> {
+    let limit = Limits::default().max_source_bytes();
     if source == Path::new("-") {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text).map_err(|error| {
+        let text = read_bounded_utf8(io::stdin().lock(), limit).map_err(|error| {
             CliError::new(
                 INPUT_ERROR_CODE,
                 format!("failed to read source from stdin: {error}"),
@@ -433,16 +464,19 @@ fn read_source(source: &Path) -> Result<String, CliError> {
             .with_location("<stdin>")
             .with_hint(INPUT_HINT)
         })?;
-        Ok(text)
+        Ok(text.unwrap_or_else(|| oversized_source_placeholder(limit)))
     } else {
-        fs::read_to_string(source).map_err(|error| {
-            CliError::new(
-                INPUT_ERROR_CODE,
-                format!("failed to read source file: {error}"),
-            )
-            .with_location(source.to_string_lossy())
-            .with_hint(INPUT_HINT)
-        })
+        let text = fs::File::open(source)
+            .and_then(|file| read_bounded_utf8(file, limit))
+            .map_err(|error| {
+                CliError::new(
+                    INPUT_ERROR_CODE,
+                    format!("failed to read source file: {error}"),
+                )
+                .with_location(source.to_string_lossy())
+                .with_hint(INPUT_HINT)
+            })?;
+        Ok(text.unwrap_or_else(|| oversized_source_placeholder(limit)))
     }
 }
 

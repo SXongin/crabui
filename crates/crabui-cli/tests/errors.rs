@@ -151,3 +151,22 @@ fn missing_non_utf8_source_file_reports_lossy_location_without_panicking() {
     assert!(stderr.contains('\u{FFFD}'), "stderr was: {stderr}");
     assert!(stderr.contains("hint:"), "stderr was: {stderr}");
 }
+
+#[test]
+fn invalid_utf8_stdin_within_limit_reports_input_error() {
+    use common::crabui_with_stdin_bytes;
+
+    let output = crabui_with_stdin_bytes(&["validate", "-"], b"root = Root([])\xFF");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "error[input-error]: failed to read source from stdin: stream did not contain valid UTF-8"
+        ),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("--> <stdin>"), "stderr was: {stderr}");
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
