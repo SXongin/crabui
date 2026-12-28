@@ -168,3 +168,61 @@ fn warning_only_render_fails_when_stderr_is_unwritable() {
     assert_eq!(output.status.code(), Some(1));
     assert_valid_feishu_card(&stdout_json(&output));
 }
+
+const OVERSIZED_SOURCE_BYTES: usize = 300 * 1024;
+const SOURCE_LIMIT_DIAGNOSTIC: &str = "source exceeds limit of 262144 bytes";
+
+fn oversized_source() -> String {
+    " ".repeat(OVERSIZED_SOURCE_BYTES)
+}
+
+fn assert_limit_render(output: &std::process::Output) {
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("error[limit-exceeded]: {SOURCE_LIMIT_DIAGNOSTIC}\n")
+    );
+    let card = stdout_json(output);
+    assert_valid_feishu_card(&card);
+    assert_eq!(
+        card,
+        json!({
+            "schema": "2.0",
+            "config": {"update_multi": true},
+            "body": {"elements": [{"tag": "markdown", "content": "…"}]}
+        })
+    );
+}
+
+#[test]
+fn oversized_stdin_render_emits_fallback_card_and_reports_limit_diagnostic() {
+    let output = crabui_with_stdin(&["render", "-"], &oversized_source());
+
+    assert_limit_render(&output);
+}
+
+#[test]
+fn oversized_source_file_render_emits_fallback_card_and_reports_limit_diagnostic() {
+    let path = common::temp_path("render-oversized", ".oui");
+    fs::write(&path, oversized_source()).expect("write oversized source");
+    let output = common::crabui_os(&[std::ffi::OsStr::new("render"), path.as_os_str()]);
+    fs::remove_file(&path).expect("remove temporary source file");
+
+    assert_limit_render(&output);
+}
+
+#[test]
+fn oversized_streaming_render_emits_fallback_card_and_reports_limit_diagnostic() {
+    let stdin = crabui_with_stdin(&["render", "--streaming", "-"], &oversized_source());
+    assert_limit_render(&stdin);
+
+    let path = common::temp_path("render-streaming-oversized", ".oui");
+    fs::write(&path, oversized_source()).expect("write oversized source");
+    let file = common::crabui_os(&[
+        std::ffi::OsStr::new("render"),
+        std::ffi::OsStr::new("--streaming"),
+        path.as_os_str(),
+    ]);
+    fs::remove_file(&path).expect("remove temporary source file");
+    assert_limit_render(&file);
+}

@@ -25,6 +25,26 @@ pub fn crabui_os(args: &[&OsStr]) -> Output {
         .expect("failed to spawn crabui")
 }
 
+/// Returns a unique temporary path for a test file.
+///
+/// Callers are responsible for removing any file they create at this path.
+pub fn temp_path(label: &str, extension: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock must be after the Unix epoch")
+        .as_nanos();
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!(
+        "crabui-cli-{label}-{}-{nanos}-{sequence}{extension}",
+        std::process::id()
+    );
+    std::env::temp_dir().join(name)
+}
+
 /// Returns a unique temporary path whose file name contains a non-UTF-8 byte.
 ///
 /// Callers are responsible for removing any file they create at this path.
@@ -52,6 +72,14 @@ pub fn non_utf8_temp_path(label: &str, extension: &str) -> PathBuf {
 
 /// Runs `crabui` with the supplied arguments and piped stdin.
 pub fn crabui_with_stdin(args: &[&str], stdin: &str) -> Output {
+    crabui_with_stdin_bytes(args, stdin.as_bytes())
+}
+
+/// Runs `crabui` with the supplied arguments and raw stdin bytes.
+///
+/// A child that stops reading oversized stdin after its limit may close the
+/// pipe early, so a broken pipe while writing is expected and ignored.
+pub fn crabui_with_stdin_bytes(args: &[&str], stdin: &[u8]) -> Output {
     let mut child = Command::new(CRABUI_BIN)
         .args(args)
         .stdin(Stdio::piped())
@@ -59,12 +87,12 @@ pub fn crabui_with_stdin(args: &[&str], stdin: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn crabui");
-    child
-        .stdin
-        .take()
-        .expect("child stdin")
-        .write_all(stdin.as_bytes())
-        .expect("failed to write stdin");
+    let write_result = child.stdin.take().expect("child stdin").write_all(stdin);
+    if let Err(error) = write_result {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            panic!("failed to write stdin: {error}");
+        }
+    }
     child.wait_with_output().expect("failed to wait for crabui")
 }
 
