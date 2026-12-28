@@ -126,3 +126,45 @@ fn render_reads_source_from_stdin_identically_to_a_file() {
     assert_valid_feishu_card(&stdout_json(&from_stdin));
     assert_eq!(from_stdin.stdout, from_file.stdout);
 }
+
+#[cfg(unix)]
+#[test]
+fn render_accepts_non_utf8_source_path() {
+    use std::ffi::OsStr;
+
+    use common::{crabui_os, non_utf8_temp_path};
+
+    let path = non_utf8_temp_path("render-source", ".oui");
+    let source = fs::read(fixture("valid.oui")).expect("fixture source");
+    fs::write(&path, source).expect("write temporary source file");
+    let output = crabui_os(&[OsStr::new("render"), path.as_os_str()]);
+    fs::remove_file(&path).expect("remove temporary source file");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_valid_feishu_card(&stdout_json(&output));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warning_only_render_fails_when_stderr_is_unwritable() {
+    let stderr = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for write");
+    let output = std::process::Command::new(common::CRABUI_BIN)
+        .args(["render", &fixture_arg("warning-only.oui")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(stderr))
+        .output()
+        .expect("failed to spawn crabui");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_valid_feishu_card(&stdout_json(&output));
+}

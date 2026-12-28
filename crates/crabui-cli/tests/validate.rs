@@ -171,3 +171,55 @@ fn custom_library_rejects_components_outside_its_spec() {
         "report was: {report}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn validate_accepts_non_utf8_source_path() {
+    use std::ffi::OsStr;
+
+    use common::{crabui_os, non_utf8_temp_path};
+
+    let path = non_utf8_temp_path("validate-source", ".oui");
+    let source = fs::read(fixture("valid.oui")).expect("fixture source");
+    fs::write(&path, source).expect("write temporary source file");
+    let output = crabui_os(&[OsStr::new("validate"), path.as_os_str()]);
+    fs::remove_file(&path).expect("remove temporary source file");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(stdout_json(&output)["valid"], json!(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_accepts_non_utf8_library_path() {
+    use std::ffi::OsStr;
+
+    use common::{crabui_os, non_utf8_temp_path};
+
+    let library = non_utf8_temp_path("validate-library", ".json");
+    let contents = fs::read(fixture("custom-library.json")).expect("library fixture");
+    fs::write(&library, contents).expect("write temporary library file");
+    let source = fixture("custom-valid.oui");
+    let output = crabui_os(&[
+        OsStr::new("validate"),
+        source.as_os_str(),
+        OsStr::new("--library"),
+        library.as_os_str(),
+    ]);
+    fs::remove_file(&library).expect("remove temporary library file");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(stdout_json(&output)["valid"], json!(true));
+}

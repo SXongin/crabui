@@ -2,6 +2,7 @@
 
 #![allow(dead_code, reason = "shared across crate integration test binaries")]
 
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -11,11 +12,42 @@ pub const CRABUI_BIN: &str = env!("CARGO_BIN_EXE_crabui");
 
 /// Runs `crabui` with the supplied arguments and no stdin.
 pub fn crabui(args: &[&str]) -> Output {
+    let args: Vec<&OsStr> = args.iter().copied().map(OsStr::new).collect();
+    crabui_os(&args)
+}
+
+/// Runs `crabui` with the supplied OS arguments and no stdin.
+pub fn crabui_os(args: &[&OsStr]) -> Output {
     Command::new(CRABUI_BIN)
         .args(args)
         .stdin(Stdio::null())
         .output()
         .expect("failed to spawn crabui")
+}
+
+/// Returns a unique temporary path whose file name contains a non-UTF-8 byte.
+///
+/// Callers are responsible for removing any file they create at this path.
+#[cfg(unix)]
+pub fn non_utf8_temp_path(label: &str, extension: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock must be after the Unix epoch")
+        .as_nanos();
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = format!(
+        "crabui-cli-{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    )
+    .into_bytes();
+    name.push(0xFF);
+    name.extend_from_slice(extension.as_bytes());
+    std::env::temp_dir().join(OsString::from_vec(name))
 }
 
 /// Runs `crabui` with the supplied arguments and piped stdin.

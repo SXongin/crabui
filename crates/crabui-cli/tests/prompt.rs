@@ -563,3 +563,59 @@ fn option_flags_change_prompt_sections() {
     assert!(!prompt_stdout(&["--tool-calls", "--no-bindings"]).contains("@Reset("));
     assert!(!prompt_stdout(&["--tool-calls", "--no-bindings"]).contains("$name = default"));
 }
+
+#[cfg(unix)]
+#[test]
+fn prompt_accepts_non_utf8_tools_path() {
+    use std::ffi::OsStr;
+
+    use common::{crabui_os, non_utf8_temp_path};
+
+    let tools = non_utf8_temp_path("prompt-tools", ".json");
+    let contents = fs::read(fixture("tools.json")).expect("tools fixture");
+    fs::write(&tools, contents).expect("write temporary tools file");
+    let output = crabui_os(&[
+        OsStr::new("prompt"),
+        OsStr::new("--tools"),
+        tools.as_os_str(),
+    ]);
+    fs::remove_file(&tools).expect("remove temporary tools file");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let expected = crabui(&["prompt", "--tools", &fixture_arg("tools.json")]);
+    assert_eq!(output.stdout, expected.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_accepts_non_utf8_library_path() {
+    use std::ffi::OsStr;
+
+    use common::{crabui_os, non_utf8_temp_path};
+
+    let library = non_utf8_temp_path("prompt-library", ".json");
+    let contents = fs::read(fixture("custom-library.json")).expect("custom library fixture");
+    fs::write(&library, contents).expect("write temporary library file");
+    let output = crabui_os(&[
+        OsStr::new("prompt"),
+        OsStr::new("--library"),
+        library.as_os_str(),
+    ]);
+    fs::remove_file(&library).expect("remove temporary library file");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let expected = crabui(&["prompt", "--library", &fixture_arg("custom-library.json")]);
+    assert_eq!(output.stdout, expected.stdout);
+}
