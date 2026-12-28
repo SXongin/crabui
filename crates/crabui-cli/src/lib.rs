@@ -19,10 +19,11 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use crabui::diagnostics::DiagnosticSeverity;
 use crabui::{
-    Diagnostic, LibrarySpec, Limits, ProgramSnapshot, SpecErrors, ValidatedLibrary, parse_with,
+    Diagnostic, LibrarySpec, Limits, ProgramSnapshot, PromptOptions, SpecErrors, ValidatedLibrary,
+    parse_with,
 };
 use crabui_channel_feishu::feishu_library;
-use crabui_channel_feishu::{FeishuChannel, FeishuConfig, MessageRecord};
+use crabui_channel_feishu::{FeishuChannel, FeishuConfig, MessageRecord, feishu_system_prompt};
 use serde_json::json;
 
 mod diagnostics;
@@ -55,7 +56,12 @@ enum Command {
     Validate(ValidateArgs),
     /// Render an OpenUI Lang program as a Feishu Card JSON 2.0 document.
     Render(RenderArgs),
+    /// Generate the deterministic system prompt for a component library.
+    Prompt(PromptArgs),
 }
+
+#[derive(Debug, Args)]
+struct PromptArgs {}
 
 #[derive(Debug, Args)]
 struct ValidateArgs {
@@ -98,6 +104,7 @@ where
     match cli.command {
         Command::Validate(args) => run_validate(args),
         Command::Render(args) => run_render(args),
+        Command::Prompt(args) => run_prompt(args),
     }
 }
 
@@ -183,6 +190,23 @@ fn run_render(args: RenderArgs) -> ExitCode {
         let _ = writeln!(stderr, "{}", format_diagnostic(diagnostic));
     }
     ExitCode::from(u8::from(has_error))
+}
+
+fn run_prompt(_args: PromptArgs) -> ExitCode {
+    let prompt = feishu_system_prompt(&PromptOptions::default());
+    let mut stdout = io::stdout().lock();
+    let write_result = stdout
+        .write_all(prompt.as_bytes())
+        .and_then(|()| stdout.flush());
+    if let Err(error) = write_result {
+        emit_errors(&[CliError::new(
+            OUTPUT_ERROR_CODE,
+            format!("failed to write prompt text to stdout: {error}"),
+        )
+        .with_hint("ensure stdout is writable")]);
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
 fn read_source(source: &str) -> Result<String, CliError> {
