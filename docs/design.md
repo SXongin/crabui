@@ -1,7 +1,9 @@
 # CrabUI — Design & Implementation Plan
 
 > Status: implemented baseline for v0.1.0; P0–P2 core and Feishu are complete
-> and verified, while P3 follow-ups remain planned.
+> and verified. P3 is in progress: `crabui-cli` v1 is implemented and
+> pre-release at `0.0.1`, while `crabui-a2ui` and the deferred CLI follow-ups
+> remain planned.
 > CrabUI is an independent, unofficial Rust implementation of the OpenUI Lang
 > standard. It is not affiliated with or endorsed by Thesys Inc. or the OpenUI
 > project.
@@ -51,8 +53,10 @@ Feishu (`crabui-channel-feishu`).
   is the reference prototype/behavioral spec. CrabUI is a standalone Rust
   implementation; it must not require Node sidecars in production.
 - **Crate names are locked:** `crabui` and `crabui-channel-feishu` ship as
-  `0.1.0`, while `crabui-a2ui` and `crabui-cli` remain `0.0.1`
-  name-reservation placeholders until their own milestone.
+  `0.1.0`; `crabui-cli` is implemented and pre-release at `0.0.1` (unified
+  `0.1.1` release tracked in [#74](https://github.com/SXongin/crabui/issues/74));
+  `crabui-a2ui` remains a `0.0.1` name-reservation placeholder until its own
+  milestone.
   Repository: `https://github.com/SXongin/crabui` (MIT).
 - **License:** MIT, with attribution to OpenUI/Thesys in `NOTICE` and for
   vendored spec fixtures.
@@ -118,12 +122,14 @@ DOWNSTREAM (host-owned)
 crabui                         # core, pure Rust, headless
 crabui-channel-feishu          # Feishu Card JSON 2.0 payload compiler + channel runtime
 crabui-a2ui                    # later: standard A2UI v1.0 wire adapter
-crabui-cli                     # later: validate / render / prompt / conformance tooling
+crabui-cli                     # stateless CLI (binary `crabui`): validate / render / prompt
 ```
 
-`crabui-channel-feishu` depends on `crabui`. `crabui-a2ui` and `crabui-cli`
-depend on `crabui` (and `crabui-channel-feishu` only if the CLI renders cards).
-No circular dependencies.
+`crabui-channel-feishu` depends on `crabui`. `crabui-cli` depends on both
+`crabui` and `crabui-channel-feishu`: `validate` and `prompt` use the Feishu
+channel crate for the built-in Feishu library/system prompt, while `render` is
+the Feishu card renderer and core parsing/prompt logic comes from `crabui`.
+`crabui-a2ui` depends on `crabui`. No circular dependencies.
 
 ### 4.1 `crabui` (core)
 
@@ -198,11 +204,39 @@ Canonical program/evaluated tree → **standard A2UI v1.0** wire messages:
 - Trigger: custom-client/native interop or third-party hosting becomes a real
   requirement. Do not start before core + Feishu are solid.
 
-### 4.4 `crabui-cli` (later)
+### 4.4 `crabui-cli` (implemented, pre-release `0.0.1`)
 
-Small CLI: validate `.oui` programs, render Feishu card JSON, generate system
-prompt from a library spec, run vendored conformance fixtures. Useful for
-debugging and CI.
+The crate name stays locked as `crabui-cli`; the installed binary is named
+`crabui`. It is a stateless, offline developer CLI with `clap` v4 derive in the
+CLI crate only, structured as `src/lib.rs` plus a thin `src/main.rs`. The v1
+milestone ships three subcommands (ADR 0012):
+
+- `crabui validate <SOURCE> [--library <PATH>]` — parse/evaluate one raw `.oui`
+  file (or `-` stdin) against the built-in Feishu library (or a validated custom
+  `LibrarySpec`) and print the JSON report `{valid, diagnostics, unresolved,
+  orphans, incomplete}`; exits `0` only when valid with no error diagnostics,
+  unresolved/orphan entries, or incompleteness.
+- `crabui render <SOURCE> [--streaming]` — render through the built-in Feishu
+  channel (Ready by default, Streaming preview with `--streaming`) and print
+  plain Feishu Card JSON 2.0; error diagnostics go to stderr and exit `1` while
+  the card is still emitted for inspection.
+- `crabui prompt [--library <PATH>] [--tools <FILE>] [options]` — print raw
+  system prompt text for the built-in Feishu library (with Feishu/tool rules)
+  or a validated custom library (core prompt, no Feishu rules), with paired
+  tri-state tool-call/binding flags, positive prompt flags, and strict tools
+  JSON input.
+
+Stdout carries only result payloads; stderr carries compiler-style diagnostics
+and usage errors; exit codes are `0` success, `1` input/diagnostic/library
+failure, `2` CLI usage/conflict error. Limits stay `Limits::default()` with no
+override flags. The CLI is strictly payload tooling: no transport, tokens,
+sessions, message store, timers, network, or host harness.
+
+Deferred follow-ups: the conformance-fixture runner (`crabui conformance`) is
+tracked in [#73](https://github.com/SXongin/crabui/issues/73), and the unified
+`0.1.1` release bump/publish is tracked in
+[#74](https://github.com/SXongin/crabui/issues/74). See
+[`crates/crabui-cli/README.md`](../crates/crabui-cli/README.md) for usage.
 
 ## 5. Channel model (platform-agnostic concepts)
 
@@ -287,12 +321,17 @@ message identity (chat id + message id) and delivers/patches payloads.
   `crates/crabui-channel-feishu/examples/host_flow.rs` example (no transport
   inside crate).
 
-**P3 — follow-ups (planned)**
+**P3 — follow-ups (in progress)**
 
+- `crabui-cli` v1 (`validate` / `render` / `prompt`, binary `crabui`) is
+  implemented and pre-release at `0.0.1` (ADR 0012); the conformance fixture
+  runner is deferred to [#73](https://github.com/SXongin/crabui/issues/73) and
+  the unified `0.1.1` release/publish to
+  [#74](https://github.com/SXongin/crabui/issues/74).
+- `crabui-a2ui` standard A2UI v1.0 adapter remains a `0.0.1` placeholder,
+  planned after core + Feishu.
 - Extract shared channel traits if/when a second channel (Slack/Teams/…)
   arrives.
-- `crabui-cli`.
-- `crabui-a2ui` standard A2UI v1.0 adapter.
 - Consider upstreaming/community listing (OpenUI examples catalog lists
   community implementations) after real usage; do not depend on upstream PR
   acceptance for progress.
@@ -300,7 +339,7 @@ message identity (chat id + message id) and delivers/patches payloads.
 ## 9. Open questions to resolve in implementation
 
 > Resolved during P0–P2; kept here as implementation context. The decisions are
-> recorded in the ADRs under `docs/adr/` (0001–0011).
+> recorded in the ADRs under `docs/adr/` (0001–0012).
 
 - Clean-room vs porting details/attribution strategy (must preserve MIT
   notices if porting); prefer spec-driven code with fixtures as tests.
