@@ -14,8 +14,8 @@ stretching a feature recipe.
 ## Baseline preconditions
 
 - Build the real binary once from the repository root:
-  `cargo build --locked --bin crabui-cli`, then set
-  `BIN="$PWD/target/debug/crabui-cli"`.
+  `cargo build --locked --bin crabui`, then set
+  `BIN="$PWD/target/debug/crabui"`.
 - Use a disposable `RUN_DIR` with `HOME`, `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME`, and `XDG_STATE_HOME` pointing inside it. Keep evidence outside
   both the repository and `RUN_DIR` (see `SKILL.md`, **Evidence**).
@@ -70,10 +70,10 @@ handles, required state, commands, and observable proof.
 
 ## Features
 
-- [CLI placeholder smoke](./cli-placeholder.md) covers the placeholder banner,
-  exit code, and clean stderr while `crabui-cli` remains at `0.0.1`.
+- [`crabui validate`](./cli-validate.md) covers file/stdin programs, custom
+  `--library` validation, warning-only success, and failing reports/errors.
 
-`crabui` and `crabui-channel-feishu` ship as `0.1.0` libraries; `crabui-cli`
-remains a `0.0.1` placeholder. Add a feature file here when a real user-facing
-CLI command, host-integrated surface, or A2UI/CLI editing flow lands; update
-this list and remove this note once real surfaces exist.
+`crabui` and `crabui-channel-feishu` ship as `0.1.0` libraries; `crabui-cli` is
+implemented and pre-release at `0.0.1` with installed binary `crabui`. Add a
+feature file here when another real user-facing CLI command, host-integrated
+surface, or A2UI/CLI editing flow lands; update this list as surfaces change.

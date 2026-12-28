@@ -1,6 +1,6 @@
 ---
 name: verify-crabui
-description: "Recipe map for verifying the real CrabUI workspace and `crabui-cli` binary in isolated local runs. Read and driven by the verifier sub-agent dispatched by CrabUI's verification orchestration; do not drive it directly in the orchestrating session."
+description: "Recipe map for verifying the real CrabUI workspace and `crabui` CLI binary in isolated local runs. Read and driven by the verifier sub-agent dispatched by CrabUI's verification orchestration; do not drive it directly in the orchestrating session."
 ---
 
 # Verify CrabUI
@@ -25,9 +25,9 @@ skill or its feature files.
   fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`). Always required for a PR that touches code; not a
   substitute for the tiers below.
-- **Tier 1 — local real binary.** Build the real `crabui-cli` binary and drive
-  a short-lived CLI command in an isolated `HOME`/XDG tree. No remote account,
-  network service, or model provider is needed.
+- **Tier 1 — local real binary.** Build the real `crabui` binary (package
+  `crabui-cli`) and drive a short-lived CLI command in an isolated `HOME`/XDG
+  tree. No remote account, network service, or model provider is needed.
 - **Tier 2 — real device or real service.** A user-facing path that needs a
   real host integration, desktop client, or browser. Use the host adapter named
   by the user's global host profile. If this host has no adapter or its health
@@ -43,11 +43,11 @@ before isolating the app; evidence must outlive the run directory.
 
 ```sh
 REAL_HOME="$HOME"
-BIN="$PWD/target/debug/crabui-cli"
+BIN="$PWD/target/debug/crabui"
 EVIDENCE="${CRABUI_VERIFY_EVIDENCE:-$REAL_HOME/.cache/crabui/verify}/$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crabui-verify.XXXXXX")"
 mkdir -p "$EVIDENCE"
-cargo build --locked --bin crabui-cli
+cargo build --locked --bin crabui
 ```
 
 Isolate every local command so it cannot touch the user's real config, state,
@@ -78,10 +78,11 @@ test -x "$BIN"
 test "$HOME" != "$REAL_HOME"
 ```
 
-If the binary is missing, run `cargo build --locked --bin crabui-cli` before
-proceeding. The `0.0.1` placeholder binary prints its version banner and exits
-`0` for any arguments; once `crabui-cli` gains real subcommands in P3, keep
-this preflight read-only.
+If the binary is missing, run `cargo build --locked --bin crabui` before
+proceeding. `"$BIN" --version` prints `crabui 0.0.1` (the pre-release CLI
+package version) to stdout and exits `0`; keep this preflight read-only. The
+`crabui-cli` package is implemented and pre-release at `0.0.1`; `crabui` and
+`crabui-channel-feishu` ship as `0.1.0` libraries.
 
 For Tier 2, first check the host adapter named by the user's global host
 profile (desktop control, browser control, or SSH) and stop with a reported
@@ -114,8 +115,8 @@ selector.
 Write evidence under `$EVIDENCE`, outside the repository, for example:
 
 ```sh
-"$BIN" > "$EVIDENCE/cli-placeholder.stdout" 2> "$EVIDENCE/cli-placeholder.stderr"
-echo $? > "$EVIDENCE/cli-placeholder.exit"
+"$BIN" --version > "$EVIDENCE/doctor.version" 2> "$EVIDENCE/doctor.stderr"
+echo $? > "$EVIDENCE/doctor.exit"
 ```
 
 Record the feature ID or `change-specific` scope, entry point, tier, command,
@@ -143,11 +144,11 @@ test -n "$(find "$EVIDENCE" -type f -print -quit)"
 
 ## Helpers
 
-This skill ships no script; the recipes are literal shell commands. The
-repository ships `crabui` and `crabui-channel-feishu` at `0.1.0`; `crabui-cli`
-remains a `0.0.1` placeholder, so the CLI placeholder smoke is still the only
-Tier 1 recipe until real CLI commands land. Workspace gates are Tier 0 commands
-in `AGENTS.md`.
+This skill ships no script; the recipes are literal shell commands.
+`crabui-cli` is implemented and pre-release at `0.0.1` (installed binary
+`crabui`), while `crabui` and `crabui-channel-feishu` ship as `0.1.0` libraries.
+The Tier 1 recipes cover `crabui validate`, `crabui render`, and `crabui
+prompt`. Workspace gates are Tier 0 commands in `AGENTS.md`.
 
 For keeping the feature map honest after code changes, use pstack's
 `/maintain-verification-skill` when available.
