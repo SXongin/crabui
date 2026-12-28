@@ -1,0 +1,8 @@
+[
+  {
+    "name": "search",
+    "inputSchema": {
+      "type": "object"
+    }
+  }
+]

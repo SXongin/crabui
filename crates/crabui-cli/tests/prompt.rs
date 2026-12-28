@@ -213,6 +213,115 @@ fn tools_json_maps_descriptors_and_enables_feishu_tool_rules() {
 }
 
 #[test]
+fn missing_or_unreadable_tools_file_reports_compiler_style_error() {
+    for path in [fixture_arg("does-not-exist-tools.json"), fixture_arg("")] {
+        let output = crabui(&["prompt", "--tools", &path]);
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("error[tools-error]"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains("failed to read tools file"),
+            "stderr was: {stderr}"
+        );
+        assert!(stderr.contains(&path), "stderr was: {stderr}");
+        assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+    }
+}
+
+#[test]
+fn malformed_or_non_array_tools_json_reports_compiler_style_error() {
+    for (name, fragment) in [
+        ("tools-malformed.json", "failed to parse tools JSON"),
+        (
+            "tools-not-array.json",
+            "tools JSON must be an array of objects",
+        ),
+    ] {
+        let path = fixture_arg(name);
+        let output = crabui(&["prompt", "--tools", &path]);
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("error[tools-error]"),
+            "stderr was: {stderr}"
+        );
+        assert!(stderr.contains(fragment), "stderr was: {stderr}");
+        assert!(stderr.contains(&path), "stderr was: {stderr}");
+        assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+    }
+}
+
+#[test]
+fn tools_unknown_fields_and_wrong_types_are_rejected() {
+    let unknown = fixture_arg("tools-unknown-field.json");
+    let output = crabui(&["prompt", "--tools", &unknown]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[tools-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("unknown field `inputSchema`"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{unknown}#/0")),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+
+    let wrong_type = fixture_arg("tools-wrong-type.json");
+    let output = crabui(&["prompt", "--tools", &wrong_type]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[tools-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("field `description` must be a string"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{wrong_type}#/0")),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn tools_missing_name_is_rejected_with_index_location() {
+    let path = fixture_arg("tools-missing-name.json");
+    let output = crabui(&["prompt", "--tools", &path]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[tools-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("missing required field `name`"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{path}#/0")),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
 fn option_flags_change_prompt_sections() {
     let default = prompt_stdout(&[]);
     assert!(!default.contains("## Queries and Mutations"));
