@@ -129,3 +129,25 @@ fn invalid_library_reports_spec_validation_error_with_pointer_location() {
     assert!(stderr.contains("/root"), "stderr was: {stderr}");
     assert!(stderr.contains("hint:"), "stderr was: {stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn missing_non_utf8_source_file_reports_lossy_location_without_panicking() {
+    use std::ffi::OsStr;
+
+    use common::{crabui_os, non_utf8_temp_path};
+
+    let missing = non_utf8_temp_path("missing-source", ".oui");
+    let output = crabui_os(&[OsStr::new("validate"), missing.as_os_str()]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[input-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("--> "), "stderr was: {stderr}");
+    assert!(stderr.contains('\u{FFFD}'), "stderr was: {stderr}");
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}

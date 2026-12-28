@@ -120,3 +120,21 @@ fn extra_source_argument_is_a_usage_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Usage:"), "stderr was: {stderr}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn help_fails_when_stdout_is_unwritable() {
+    let stdout = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for write");
+    let output = std::process::Command::new(common::CRABUI_BIN)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("failed to spawn crabui");
+
+    assert_eq!(output.status.code(), Some(1));
+}

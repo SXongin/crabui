@@ -14,6 +14,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -69,11 +70,11 @@ enum Command {
 struct PromptArgs {
     /// Path to a custom LibrarySpec JSON file (defaults to the built-in Feishu library).
     #[arg(long, value_name = "PATH")]
-    library: Option<String>,
+    library: Option<PathBuf>,
 
     /// Path to a strict JSON array of tool descriptor objects.
     #[arg(long, value_name = "FILE")]
-    tools: Option<String>,
+    tools: Option<PathBuf>,
 
     /// Force tool-call guidance on.
     #[arg(long, conflicts_with = "no_tool_calls")]
@@ -108,18 +109,18 @@ struct PromptArgs {
 struct ValidateArgs {
     /// Path to a raw OpenUI Lang source file, or `-` to read from stdin.
     #[arg(value_name = "SOURCE")]
-    source: String,
+    source: PathBuf,
 
     /// Path to a custom LibrarySpec JSON file (defaults to the built-in Feishu library).
     #[arg(long, value_name = "PATH")]
-    library: Option<String>,
+    library: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 struct RenderArgs {
     /// Path to a raw OpenUI Lang source file, or `-` to read from stdin.
     #[arg(value_name = "SOURCE")]
-    source: String,
+    source: PathBuf,
 
     /// Render the Streaming preview instead of the default Ready card.
     #[arg(long)]
@@ -138,8 +139,11 @@ where
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
-            let _ = error.print();
-            return ExitCode::from(error.exit_code() as u8);
+            let exit_code = error.exit_code();
+            if error.print().is_err() && exit_code == 0 {
+                return ExitCode::from(1);
+            }
+            return ExitCode::from(exit_code as u8);
         }
     };
     match cli.command {
@@ -226,11 +230,23 @@ fn run_render(args: RenderArgs) -> ExitCode {
         .with_hint("ensure stdout is writable")]);
         return ExitCode::from(1);
     }
-    let mut stderr = io::stderr().lock();
-    for diagnostic in &result.diagnostics {
-        let _ = writeln!(stderr, "{}", format_diagnostic(diagnostic));
+    if let Err(error) = write_render_diagnostics(&result.diagnostics) {
+        emit_errors(&[CliError::new(
+            OUTPUT_ERROR_CODE,
+            format!("failed to write diagnostics to stderr: {error}"),
+        )
+        .with_hint("ensure stderr is writable")]);
+        return ExitCode::from(1);
     }
     ExitCode::from(u8::from(has_error))
+}
+
+fn write_render_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
+    let mut stderr = io::stderr().lock();
+    for diagnostic in diagnostics {
+        writeln!(stderr, "{}", format_diagnostic(diagnostic))?;
+    }
+    stderr.flush()
 }
 
 fn run_prompt(args: PromptArgs) -> ExitCode {
@@ -283,13 +299,13 @@ fn prompt_options(args: &PromptArgs, tools: Vec<ToolDescriptor>) -> PromptOption
     options
 }
 
-fn load_tools(path: &str) -> Result<Vec<ToolDescriptor>, CliError> {
+fn load_tools(path: &Path) -> Result<Vec<ToolDescriptor>, CliError> {
     let text = fs::read_to_string(path).map_err(|error| {
         CliError::new(
             TOOLS_ERROR_CODE,
             format!("failed to read tools file: {error}"),
         )
-        .with_location(path)
+        .with_location(path.to_string_lossy())
         .with_hint(TOOLS_READ_HINT)
     })?;
     let value: Value = serde_json::from_str(&text).map_err(|error| {
@@ -297,12 +313,12 @@ fn load_tools(path: &str) -> Result<Vec<ToolDescriptor>, CliError> {
             TOOLS_ERROR_CODE,
             format!("failed to parse tools JSON: {error}"),
         )
-        .with_location(path)
+        .with_location(path.to_string_lossy())
         .with_hint(TOOLS_PARSE_HINT)
     })?;
     let items = value.as_array().ok_or_else(|| {
         CliError::new(TOOLS_ERROR_CODE, "tools JSON must be an array of objects")
-            .with_location(path)
+            .with_location(path.to_string_lossy())
             .with_hint(TOOLS_PARSE_HINT)
     })?;
     let mut tools = Vec::with_capacity(items.len());
@@ -312,8 +328,8 @@ fn load_tools(path: &str) -> Result<Vec<ToolDescriptor>, CliError> {
     Ok(tools)
 }
 
-fn parse_tool(path: &str, index: usize, value: &Value) -> Result<ToolDescriptor, CliError> {
-    let location = format!("{path}#/{index}");
+fn parse_tool(path: &Path, index: usize, value: &Value) -> Result<ToolDescriptor, CliError> {
+    let location = format!("{}#/{index}", path.display());
     let location_ref = location.as_str();
     let object = value.as_object().ok_or_else(|| {
         CliError::new(TOOLS_ERROR_CODE, "tool descriptor must be a JSON object")
@@ -406,8 +422,8 @@ fn paired_flag(enabled: bool, disabled: bool) -> Option<bool> {
     }
 }
 
-fn read_source(source: &str) -> Result<String, CliError> {
-    if source == "-" {
+fn read_source(source: &Path) -> Result<String, CliError> {
+    if source == Path::new("-") {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text).map_err(|error| {
             CliError::new(
@@ -424,13 +440,13 @@ fn read_source(source: &str) -> Result<String, CliError> {
                 INPUT_ERROR_CODE,
                 format!("failed to read source file: {error}"),
             )
-            .with_location(source)
+            .with_location(source.to_string_lossy())
             .with_hint(INPUT_HINT)
         })
     }
 }
 
-fn select_library(path: Option<&str>) -> Result<ValidatedLibrary, Vec<CliError>> {
+fn select_library(path: Option<&Path>) -> Result<ValidatedLibrary, Vec<CliError>> {
     match path {
         None => feishu_library()
             .validate()
@@ -442,7 +458,7 @@ fn select_library(path: Option<&str>) -> Result<ValidatedLibrary, Vec<CliError>>
                         LIBRARY_ERROR_CODE,
                         format!("failed to read library file: {error}"),
                     )
-                    .with_location(path)
+                    .with_location(path.to_string_lossy())
                     .with_hint(LIBRARY_HINT),
                 ]
             })?;
@@ -454,12 +470,13 @@ fn select_library(path: Option<&str>) -> Result<ValidatedLibrary, Vec<CliError>>
     }
 }
 
-fn spec_errors_to_cli(path: Option<&str>, errors: &SpecErrors, hint: &str) -> Vec<CliError> {
+fn spec_errors_to_cli(path: Option<&Path>, errors: &SpecErrors, hint: &str) -> Vec<CliError> {
+    let path = path.map(|path| path.to_string_lossy().into_owned());
     errors
         .iter()
         .map(|error| {
             let pointer = error.path();
-            let location = match (path, pointer.is_empty()) {
+            let location = match (path.as_deref(), pointer.is_empty()) {
                 (Some(path), false) => Some(format!("{path}#{pointer}")),
                 (Some(path), true) => Some(path.to_owned()),
                 (None, false) => Some(pointer.to_owned()),
