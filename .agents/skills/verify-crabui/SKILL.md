@@ -79,9 +79,9 @@ test "$HOME" != "$REAL_HOME"
 ```
 
 If the binary is missing, run `cargo build --locked --bin crabui-cli` before
-proceeding. The placeholder binary prints its version banner and exits `0` for
-any arguments; once P0 adds real CLI subcommands, keep this preflight
-read-only.
+proceeding. The `0.0.1` placeholder binary prints its version banner and exits
+`0` for any arguments; once `crabui-cli` gains real subcommands in P3, keep
+this preflight read-only.
 
 For Tier 2, first check the host adapter named by the user's global host
 profile (desktop control, browser control, or SSH) and stop with a reported
@@ -144,8 +144,10 @@ test -n "$(find "$EVIDENCE" -type f -print -quit)"
 ## Helpers
 
 This skill ships no script; the recipes are literal shell commands. The
-repository is at the `0.0.1` placeholder stage and has no CLI smoke harness
-yet; workspace gates are Tier 0 commands in `AGENTS.md`.
+repository ships `crabui` and `crabui-channel-feishu` at `0.1.0`; `crabui-cli`
+remains a `0.0.1` placeholder, so the CLI placeholder smoke is still the only
+Tier 1 recipe until real CLI commands land. Workspace gates are Tier 0 commands
+in `AGENTS.md`.
 
 For keeping the feature map honest after code changes, use pstack's
 `/maintain-verification-skill` when available.

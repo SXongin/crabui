@@ -71,8 +71,9 @@ handles, required state, commands, and observable proof.
 ## Features
 
 - [CLI placeholder smoke](./cli-placeholder.md) covers the placeholder banner,
-  exit code, and clean stderr while the workspace is at `0.0.1`.
+  exit code, and clean stderr while `crabui-cli` remains at `0.0.1`.
 
-The workspace is at the `0.0.1` placeholder stage. Add a feature file here when
-a user-facing CLI command, Feishu card surface, or A2UI/CLI editing flow lands;
-update this list and remove this note once real surfaces exist.
+`crabui` and `crabui-channel-feishu` ship as `0.1.0` libraries; `crabui-cli`
+remains a `0.0.1` placeholder. Add a feature file here when a real user-facing
+CLI command, host-integrated surface, or A2UI/CLI editing flow lands; update
+this list and remove this note once real surfaces exist.

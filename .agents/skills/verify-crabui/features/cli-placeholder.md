@@ -1,7 +1,7 @@
 # CLI placeholder smoke
 
 The `crabui-cli` binary prints a version and placeholder-status banner and
-exits successfully while the workspace is at `0.0.1`; this recipe proves the
+exits successfully while `crabui-cli` remains at `0.0.1`; this recipe proves the
 built binary runs and keeps stdout/stderr contracts intact.
 
 ## Sub-features
@@ -36,8 +36,8 @@ Preconditions:
 
 ## Gotchas
 
-- This is a temporary `0.0.1` placeholder surface; when P0 replaces the banner
-  with real subcommands, update this feature file instead of preserving old
+- This is a temporary `0.0.1` placeholder surface; when `crabui-cli` gains real
+  subcommands in P3, update this feature file instead of preserving old
   expectations forever.
 - The binary target is `crabui-cli`, not `crabui`; build and invoke
   `target/debug/crabui-cli`.
@@ -45,5 +45,6 @@ Preconditions:
   UTF-8 and do not locale-normalize it.
 - `cargo run` may print build output to stderr; drive `BIN` directly when
   asserting clean stderr.
-- The workspace version is `0.0.1`; a version bump requires updating the
-  expected banner in this recipe.
+- `crabui-cli` stays explicitly versioned `0.0.1`, independent of the workspace
+  `0.1.0` version; changing the CLI version requires updating the expected
+  banner in this recipe.

@@ -1,7 +1,8 @@
 # crabui-channel-feishu
 
 Feishu (Lark) Card JSON 2.0 channel compiler and callback normalizer for
-[CrabUI](../../README.md) / OpenUI Lang.
+[CrabUI](../../README.md) / OpenUI Lang. Version `0.1.0`; API documentation is
+on [docs.rs](https://docs.rs/crabui-channel-feishu).
 
 This crate implements the Feishu payload compiler, interaction normalizer, and
 per-message session API:
