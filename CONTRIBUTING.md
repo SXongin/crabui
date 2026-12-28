@@ -318,10 +318,15 @@ upgrade is breaking unless proven behavior-neutral. Crate names stay locked.
 
 v0.1.0 publishes only `crabui` and `crabui-channel-feishu` from a tag-triggered
 Trusted Publishing workflow after a release PR bumps the version and passes the
-gates. `crabui-a2ui` and `crabui-cli` remain `0.0.1` placeholders. There is no
-`CHANGELOG.md`, `release-plz`, or `xtask`: a release PR plus a pushed semver tag
-(no `v` prefix) is the release process. If a published version is bad, yank it
-and cut a patch release rather than mutating release history.
+gates. `crabui-cli` is implemented and pre-release at `0.0.1`; its unified
+`0.1.1` release bump/publish is tracked in
+[#74](https://github.com/SXongin/crabui/issues/74), and its deferred
+conformance fixture runner in
+[#73](https://github.com/SXongin/crabui/issues/73). `crabui-a2ui` remains a
+`0.0.1` placeholder. There is no `CHANGELOG.md`, `release-plz`, or `xtask`: a
+release PR plus a pushed semver tag (no `v` prefix) is the release process. If a
+published version is bad, yank it and cut a patch release rather than mutating
+release history.
 
 ## Local development
 

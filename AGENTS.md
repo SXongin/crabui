@@ -14,8 +14,9 @@ Read these before coding:
 ## Locked decisions
 
 - Crate names: `crabui` and `crabui-channel-feishu` (published as `0.1.0`),
-  plus `crabui-a2ui` and `crabui-cli` (remain `0.0.1` name-reservation
-  placeholders until P3). Do not rename.
+  plus `crabui-a2ui` (remains a `0.0.1` name-reservation placeholder until its
+  milestone) and `crabui-cli` (implemented and pre-release at `0.0.1`; unified
+  `0.1.1` release tracked in #74). Do not rename.
 - Repository: `https://github.com/SXongin/crabui`; license MIT; keep upstream
   attribution in `NOTICE` for anything derived from OpenUI (MIT, Thesys Inc.).
 - Contract = OpenUI spec (`language.md`, `prompt.md`, `overview.md`) +
@@ -48,7 +49,7 @@ Read these before coding:
 crates/crabui                  # core: library/prompt, parser/eval/runtime, effects
 crates/crabui-channel-feishu   # Feishu registry/channel runtime + Card JSON 2.0
 crates/crabui-a2ui             # 0.0.1 placeholder — later wire adapter
-crates/crabui-cli              # 0.0.1 placeholder — later CLI
+crates/crabui-cli              # stateless CLI (binary `crabui`) — validate/render/prompt
 docs/design.md, docs/feishu.md # agreed plan/reference
 ```
 
@@ -76,9 +77,11 @@ weakening the check. Tier 0 stays the workspace checks above.
 
 Release state: v0.1.0 ships `crabui` and `crabui-channel-feishu` against the
 vendored OpenUI 1.0 snapshot under `tests/fixtures/openui/1.0/` (with upstream
-MIT license and `UPSTREAM.md` provenance). `crabui-a2ui` and `crabui-cli` stay
-explicit `0.0.1` placeholders until P3; see ADR 0011 for the release process
-and pre-1.0 compatibility policy.
+MIT license and `UPSTREAM.md` provenance). `crabui-cli` ships implemented at
+`0.0.1` pre-release (see ADR 0012; conformance runner deferred to #73, unified
+`0.1.1` release/publish in #74). `crabui-a2ui` stays an explicit `0.0.1`
+placeholder until P3. See ADR 0011 for the release process and pre-1.0
+compatibility policy.
 
 ## Context / references
 
