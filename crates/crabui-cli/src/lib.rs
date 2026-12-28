@@ -61,7 +61,43 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
-struct PromptArgs {}
+struct PromptArgs {
+    /// Path to a custom LibrarySpec JSON file (defaults to the built-in Feishu library).
+    #[arg(long, value_name = "PATH")]
+    library: Option<String>,
+
+    /// Path to a strict JSON array of tool descriptor objects.
+    #[arg(long, value_name = "FILE")]
+    tools: Option<String>,
+
+    /// Force tool-call guidance on.
+    #[arg(long, conflicts_with = "no_tool_calls")]
+    tool_calls: bool,
+
+    /// Force tool-call guidance off.
+    #[arg(long, conflicts_with = "tool_calls")]
+    no_tool_calls: bool,
+
+    /// Force state-binding guidance on.
+    #[arg(long, conflicts_with = "no_bindings")]
+    bindings: bool,
+
+    /// Force state-binding guidance off.
+    #[arg(long, conflicts_with = "bindings")]
+    no_bindings: bool,
+
+    /// Include built-in function guidance even when tool calls and bindings are off.
+    #[arg(long)]
+    builtin_functions: bool,
+
+    /// Include edit-mode guidance.
+    #[arg(long)]
+    edit_mode: bool,
+
+    /// Include inline-mode guidance.
+    #[arg(long)]
+    inline_mode: bool,
+}
 
 #[derive(Debug, Args)]
 struct ValidateArgs {
@@ -192,8 +228,9 @@ fn run_render(args: RenderArgs) -> ExitCode {
     ExitCode::from(u8::from(has_error))
 }
 
-fn run_prompt(_args: PromptArgs) -> ExitCode {
-    let prompt = feishu_system_prompt(&PromptOptions::default());
+fn run_prompt(args: PromptArgs) -> ExitCode {
+    let options = prompt_options(&args);
+    let prompt = feishu_system_prompt(&options);
     let mut stdout = io::stdout().lock();
     let write_result = stdout
         .write_all(prompt.as_bytes())
@@ -207,6 +244,29 @@ fn run_prompt(_args: PromptArgs) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+fn prompt_options(args: &PromptArgs) -> PromptOptions {
+    let mut options = PromptOptions::default();
+    if let Some(value) = paired_flag(args.tool_calls, args.no_tool_calls) {
+        options = options.tool_calls(value);
+    }
+    if let Some(value) = paired_flag(args.bindings, args.no_bindings) {
+        options = options.bindings(value);
+    }
+    options = options
+        .builtin_functions(args.builtin_functions)
+        .edit_mode(args.edit_mode)
+        .inline_mode(args.inline_mode);
+    options
+}
+
+fn paired_flag(enabled: bool, disabled: bool) -> Option<bool> {
+    match (enabled, disabled) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
 }
 
 fn read_source(source: &str) -> Result<String, CliError> {
