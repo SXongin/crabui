@@ -369,16 +369,33 @@ fn parse_tool(path: &str, index: usize, value: &Value) -> Result<ToolDescriptor,
         })?;
         descriptor = descriptor.description(description);
     }
-    if let Some(schema) = object.get("input_schema") {
+    if let Some(schema) = non_null_field(object, "input_schema", location_ref)? {
         descriptor = descriptor.input_schema(schema.clone());
     }
-    if let Some(schema) = object.get("output_schema") {
+    if let Some(schema) = non_null_field(object, "output_schema", location_ref)? {
         descriptor = descriptor.output_schema(schema.clone());
     }
-    if let Some(annotations) = object.get("annotations") {
+    if let Some(annotations) = non_null_field(object, "annotations", location_ref)? {
         descriptor = descriptor.annotations(annotations.clone());
     }
     Ok(descriptor)
+}
+
+fn non_null_field<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    field: &str,
+    location: &str,
+) -> Result<Option<&'a Value>, CliError> {
+    match object.get(field) {
+        None => Ok(None),
+        Some(value) if value.is_null() => Err(CliError::new(
+            TOOLS_ERROR_CODE,
+            format!("tool descriptor field `{field}` must not be null"),
+        )
+        .with_location(location)
+        .with_hint(TOOLS_SCHEMA_HINT)),
+        Some(value) => Ok(Some(value)),
+    }
 }
 
 fn paired_flag(enabled: bool, disabled: bool) -> Option<bool> {
