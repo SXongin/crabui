@@ -18,8 +18,11 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use crabui::diagnostics::DiagnosticSeverity;
-use crabui::{LibrarySpec, Limits, ProgramSnapshot, SpecErrors, ValidatedLibrary, parse_with};
+use crabui::{
+    Diagnostic, LibrarySpec, Limits, ProgramSnapshot, SpecErrors, ValidatedLibrary, parse_with,
+};
 use crabui_channel_feishu::feishu_library;
+use crabui_channel_feishu::{FeishuChannel, FeishuConfig, MessageRecord};
 use serde_json::json;
 
 mod diagnostics;
@@ -50,6 +53,8 @@ struct Cli {
 enum Command {
     /// Validate an OpenUI Lang program against a component library.
     Validate(ValidateArgs),
+    /// Render an OpenUI Lang program as a Feishu Card JSON 2.0 document.
+    Render(RenderArgs),
 }
 
 #[derive(Debug, Args)]
@@ -61,6 +66,17 @@ struct ValidateArgs {
     /// Path to a custom LibrarySpec JSON file (defaults to the built-in Feishu library).
     #[arg(long, value_name = "PATH")]
     library: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RenderArgs {
+    /// Path to a raw OpenUI Lang source file, or `-` to read from stdin.
+    #[arg(value_name = "SOURCE")]
+    source: String,
+
+    /// Render the Streaming preview instead of the default Ready card.
+    #[arg(long)]
+    streaming: bool,
 }
 
 /// Runs the CLI with the supplied process arguments and returns the exit code.
@@ -81,6 +97,7 @@ where
     };
     match cli.command {
         Command::Validate(args) => run_validate(args),
+        Command::Render(args) => run_render(args),
     }
 }
 
@@ -119,6 +136,53 @@ fn run_validate(args: ValidateArgs) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::from(u8::from(!valid))
+}
+
+fn run_render(args: RenderArgs) -> ExitCode {
+    let source = match read_source(&args.source) {
+        Ok(source) => source,
+        Err(error) => {
+            emit_errors(std::slice::from_ref(&error));
+            return ExitCode::from(1);
+        }
+    };
+    let channel = match FeishuChannel::new(FeishuConfig::default()) {
+        Ok(channel) => channel,
+        Err(error) => {
+            emit_errors(&[CliError::new(
+                LIBRARY_ERROR_CODE,
+                format!("failed to construct Feishu channel: {error}"),
+            )
+            .with_hint("the built-in Feishu library must validate")]);
+            return ExitCode::from(1);
+        }
+    };
+    let result = if args.streaming {
+        let (mut session, _initial) = channel.open_streaming();
+        session.push_source(&source)
+    } else {
+        channel.open_ready(&MessageRecord::new(source)).1
+    };
+    let has_error = result
+        .diagnostics
+        .iter()
+        .any(|diagnostic| !is_warning_diagnostic(diagnostic));
+    let card = result.card.as_json();
+    let mut stdout = io::stdout().lock();
+    let write_result = writeln!(stdout, "{card}").and_then(|()| stdout.flush());
+    if let Err(error) = write_result {
+        emit_errors(&[CliError::new(
+            OUTPUT_ERROR_CODE,
+            format!("failed to write card JSON to stdout: {error}"),
+        )
+        .with_hint("ensure stdout is writable")]);
+        return ExitCode::from(1);
+    }
+    let mut stderr = io::stderr().lock();
+    for diagnostic in &result.diagnostics {
+        let _ = writeln!(stderr, "{}", format_diagnostic(diagnostic));
+    }
+    ExitCode::from(u8::from(has_error))
 }
 
 fn read_source(source: &str) -> Result<String, CliError> {
@@ -200,9 +264,13 @@ fn report_is_valid(snapshot: &ProgramSnapshot) -> bool {
     let has_failure_diagnostic = snapshot
         .diagnostics()
         .iter()
-        .any(|diagnostic| !matches!(diagnostic.severity(), Some(DiagnosticSeverity::Warning)));
+        .any(|diagnostic| !is_warning_diagnostic(diagnostic));
     !has_failure_diagnostic
         && snapshot.unresolved().is_empty()
         && snapshot.orphans().is_empty()
         && !snapshot.is_incomplete()
+}
+
+fn is_warning_diagnostic(diagnostic: &Diagnostic) -> bool {
+    matches!(diagnostic.severity(), Some(DiagnosticSeverity::Warning))
 }
