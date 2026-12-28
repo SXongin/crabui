@@ -18,13 +18,14 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use crabui::diagnostics::DiagnosticSeverity;
+use crabui::prompt::ToolDescriptor;
 use crabui::{
     Diagnostic, LibrarySpec, Limits, ProgramSnapshot, PromptOptions, SpecErrors, ValidatedLibrary,
     parse_with,
 };
 use crabui_channel_feishu::feishu_library;
 use crabui_channel_feishu::{FeishuChannel, FeishuConfig, MessageRecord, feishu_system_prompt};
-use serde_json::json;
+use serde_json::{Value, json};
 
 mod diagnostics;
 
@@ -33,7 +34,11 @@ pub use diagnostics::format_diagnostic;
 
 const INPUT_ERROR_CODE: &str = "input-error";
 const LIBRARY_ERROR_CODE: &str = "library-error";
+const TOOLS_ERROR_CODE: &str = "tools-error";
 const OUTPUT_ERROR_CODE: &str = "output-error";
+const TOOLS_READ_HINT: &str = "pass a readable JSON array of tool descriptors to `--tools`";
+const TOOLS_PARSE_HINT: &str = "provide a JSON array of tool descriptor objects";
+const TOOLS_SCHEMA_HINT: &str = "each tool object allows `name`, `description`, `input_schema`, `output_schema`, and `annotations`";
 const INPUT_HINT: &str = "pass an existing source file path or `-` to read from stdin";
 const LIBRARY_HINT: &str = "pass a readable LibrarySpec JSON file to `--library`";
 const LIBRARY_PARSE_HINT: &str = "provide a valid LibrarySpec JSON document";
@@ -229,7 +234,14 @@ fn run_render(args: RenderArgs) -> ExitCode {
 }
 
 fn run_prompt(args: PromptArgs) -> ExitCode {
-    let options = prompt_options(&args);
+    let tools = match args.tools.as_deref().map(load_tools).transpose() {
+        Ok(tools) => tools.unwrap_or_default(),
+        Err(error) => {
+            emit_errors(&[error]);
+            return ExitCode::from(1);
+        }
+    };
+    let options = prompt_options(&args, tools);
     let prompt = feishu_system_prompt(&options);
     let mut stdout = io::stdout().lock();
     let write_result = stdout
@@ -246,7 +258,7 @@ fn run_prompt(args: PromptArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn prompt_options(args: &PromptArgs) -> PromptOptions {
+fn prompt_options(args: &PromptArgs, tools: Vec<ToolDescriptor>) -> PromptOptions {
     let mut options = PromptOptions::default();
     if let Some(value) = paired_flag(args.tool_calls, args.no_tool_calls) {
         options = options.tool_calls(value);
@@ -257,8 +269,107 @@ fn prompt_options(args: &PromptArgs) -> PromptOptions {
     options = options
         .builtin_functions(args.builtin_functions)
         .edit_mode(args.edit_mode)
-        .inline_mode(args.inline_mode);
+        .inline_mode(args.inline_mode)
+        .tools(tools);
     options
+}
+
+fn load_tools(path: &str) -> Result<Vec<ToolDescriptor>, CliError> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        CliError::new(
+            TOOLS_ERROR_CODE,
+            format!("failed to read tools file: {error}"),
+        )
+        .with_location(path)
+        .with_hint(TOOLS_READ_HINT)
+    })?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        CliError::new(
+            TOOLS_ERROR_CODE,
+            format!("failed to parse tools JSON: {error}"),
+        )
+        .with_location(path)
+        .with_hint(TOOLS_PARSE_HINT)
+    })?;
+    let items = value.as_array().ok_or_else(|| {
+        CliError::new(TOOLS_ERROR_CODE, "tools JSON must be an array of objects")
+            .with_location(path)
+            .with_hint(TOOLS_PARSE_HINT)
+    })?;
+    let mut tools = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        tools.push(parse_tool(path, index, item)?);
+    }
+    Ok(tools)
+}
+
+fn parse_tool(path: &str, index: usize, value: &Value) -> Result<ToolDescriptor, CliError> {
+    let location = format!("{path}#/{index}");
+    let location_ref = location.as_str();
+    let object = value.as_object().ok_or_else(|| {
+        CliError::new(TOOLS_ERROR_CODE, "tool descriptor must be a JSON object")
+            .with_location(location_ref)
+            .with_hint(TOOLS_SCHEMA_HINT)
+    })?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "name" | "description" | "input_schema" | "output_schema" | "annotations"
+        ) {
+            return Err(CliError::new(
+                TOOLS_ERROR_CODE,
+                format!("unknown field `{key}` in tool descriptor"),
+            )
+            .with_location(location_ref)
+            .with_hint(TOOLS_SCHEMA_HINT));
+        }
+    }
+    let name = object.get("name").ok_or_else(|| {
+        CliError::new(
+            TOOLS_ERROR_CODE,
+            "tool descriptor is missing required field `name`",
+        )
+        .with_location(location_ref)
+        .with_hint(TOOLS_SCHEMA_HINT)
+    })?;
+    let name = name.as_str().ok_or_else(|| {
+        CliError::new(
+            TOOLS_ERROR_CODE,
+            "tool descriptor field `name` must be a string",
+        )
+        .with_location(location_ref)
+        .with_hint(TOOLS_SCHEMA_HINT)
+    })?;
+    if name.trim().is_empty() {
+        return Err(CliError::new(
+            TOOLS_ERROR_CODE,
+            "tool descriptor field `name` must not be empty",
+        )
+        .with_location(location_ref)
+        .with_hint(TOOLS_SCHEMA_HINT));
+    }
+    let mut descriptor = ToolDescriptor::new(name);
+    if let Some(description) = object.get("description") {
+        let description = description.as_str().ok_or_else(|| {
+            CliError::new(
+                TOOLS_ERROR_CODE,
+                "tool descriptor field `description` must be a string",
+            )
+            .with_location(location_ref)
+            .with_hint(TOOLS_SCHEMA_HINT)
+        })?;
+        descriptor = descriptor.description(description);
+    }
+    if let Some(schema) = object.get("input_schema") {
+        descriptor = descriptor.input_schema(schema.clone());
+    }
+    if let Some(schema) = object.get("output_schema") {
+        descriptor = descriptor.output_schema(schema.clone());
+    }
+    if let Some(annotations) = object.get("annotations") {
+        descriptor = descriptor.annotations(annotations.clone());
+    }
+    Ok(descriptor)
 }
 
 fn paired_flag(enabled: bool, disabled: bool) -> Option<bool> {

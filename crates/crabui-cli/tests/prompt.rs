@@ -2,9 +2,11 @@
 
 mod common;
 
-use common::crabui;
+use common::{crabui, fixture_arg};
 use crabui::PromptOptions;
+use crabui::prompt::ToolDescriptor;
 use crabui_channel_feishu::feishu_system_prompt;
+use serde_json::json;
 
 fn prompt_stdout(args: &[&str]) -> String {
     let mut all_args = vec!["prompt"];
@@ -134,6 +136,80 @@ fn prompt_rejects_unknown_flags_as_usage_errors_without_stdout() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--bogus"), "stderr was: {stderr}");
     assert!(stderr.contains("Usage:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn tools_json_maps_descriptors_and_enables_feishu_tool_rules() {
+    let tools = fixture_arg("tools.json");
+    let output = crabui(&["prompt", "--tools", &tools]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected_options = PromptOptions::default().tools([
+        ToolDescriptor::new("search").description("Search the catalog"),
+        ToolDescriptor::new("fetch_orders")
+            .description("Fetch orders")
+            .input_schema(json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string" }
+                },
+                "required": ["status"]
+            }))
+            .output_schema(json!({
+                "type": "object",
+                "properties": {
+                    "orders": { "type": "array" }
+                }
+            }))
+            .annotations(json!({ "readOnlyHint": true })),
+    ]);
+    let stdout = String::from_utf8(output.stdout).expect("prompt stdout must be UTF-8");
+    assert_eq!(stdout, feishu_system_prompt(&expected_options));
+    assert!(
+        stdout.contains("## Available Tools"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(stdout.contains("- search"), "stdout was:\n{stdout}");
+    assert!(
+        stdout.contains("Search the catalog"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(stdout.contains("fetch_orders"), "stdout was:\n{stdout}");
+    assert!(
+        stdout.contains("Annotations: {\"readOnlyHint\":true}"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "Reference Query results using the exact field names from each tool's output signature"
+        ),
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("When a Select feeds a Mutation argument that needs an id"),
+        "stdout was:\n{stdout}"
+    );
+
+    let disabled = crabui(&["prompt", "--tools", &tools, "--no-tool-calls"]);
+    assert_eq!(disabled.status.code(), Some(0));
+    assert!(disabled.stderr.is_empty());
+    let disabled_stdout = String::from_utf8(disabled.stdout).expect("prompt stdout must be UTF-8");
+    assert_eq!(
+        disabled_stdout,
+        feishu_system_prompt(&expected_options.clone().tool_calls(false))
+    );
+    assert!(!disabled_stdout.contains("## Available Tools"));
+    assert!(!disabled_stdout.contains("Reference Query results"));
 }
 
 #[test]

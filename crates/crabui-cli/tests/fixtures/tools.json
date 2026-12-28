@@ -1,0 +1,30 @@
+[
+  {
+    "name": "search",
+    "description": "Search the catalog"
+  },
+  {
+    "name": "fetch_orders",
+    "description": "Fetch orders",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": ["status"]
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "orders": {
+          "type": "array"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  }
+]
