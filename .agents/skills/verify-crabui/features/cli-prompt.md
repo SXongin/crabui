@@ -185,5 +185,4 @@ EOF
   optional fields fail with exit `1` and empty stdout.
 - Prompt sections and rule lines may evolve; assert the documented headers,
   rule lines, and absences rather than the full prompt byte-for-byte.
-- Build and invoke the binary as `crabui` (`target/debug/crabui`), not
-  `crabui-cli`.
+- Build and invoke the binary as `crabui` at `target/debug/crabui`.
