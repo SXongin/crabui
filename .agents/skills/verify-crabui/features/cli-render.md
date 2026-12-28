@@ -90,5 +90,4 @@ EOF
   different preview from Ready mode.
 - The fallback card contains the Unicode ellipsis `…` (U+2026); compare it in
   UTF-8 without locale normalization.
-- Build and invoke the binary as `crabui` (`target/debug/crabui`), not
-  `crabui-cli`.
+- Build and invoke the binary as `crabui` at `target/debug/crabui`.

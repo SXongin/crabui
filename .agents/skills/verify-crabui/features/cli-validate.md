@@ -129,5 +129,4 @@ EOF
 - `--library` is always a filesystem path (never stdin), and `-` is only stdin
   for `<SOURCE>`.
 - Raw `.oui` source only: message-protocol envelopes are not accepted.
-- Build and invoke the binary as `crabui` (`target/debug/crabui`), not
-  `crabui-cli`.
+- Build and invoke the binary as `crabui` at `target/debug/crabui`.
