@@ -25,6 +25,45 @@ fn missing_source_file_reports_compiler_style_input_error() {
 }
 
 #[test]
+fn missing_render_source_file_reports_compiler_style_input_error() {
+    let missing = fixture_arg("does-not-exist.oui");
+    let output = crabui(&["render", &missing]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[input-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&missing), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("failed to read source file"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn unreadable_render_source_directory_reports_compiler_style_input_error() {
+    let directory = fixture_arg("");
+    let output = crabui(&["render", &directory]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[input-error]"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("failed to read source file"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
 fn missing_library_file_reports_compiler_style_library_error() {
     let missing = fixture_arg("does-not-exist-library.json");
     let output = crabui(&["validate", &fixture_arg("valid.oui"), "--library", &missing]);
