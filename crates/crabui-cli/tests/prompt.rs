@@ -2,11 +2,21 @@
 
 mod common;
 
-use common::{crabui, fixture_arg};
-use crabui::PromptOptions;
+use std::fs;
+
+use common::{crabui, fixture, fixture_arg};
 use crabui::prompt::ToolDescriptor;
+use crabui::{LibrarySpec, PromptOptions, ValidatedLibrary, generate_system_prompt};
 use crabui_channel_feishu::feishu_system_prompt;
 use serde_json::json;
+
+fn custom_library() -> ValidatedLibrary {
+    let text = fs::read_to_string(fixture("custom-library.json")).expect("custom library fixture");
+    LibrarySpec::from_json_str(&text)
+        .expect("custom library must parse")
+        .validate()
+        .expect("custom library must validate")
+}
 
 fn prompt_stdout(args: &[&str]) -> String {
     let mut all_args = vec!["prompt"];
@@ -318,6 +328,164 @@ fn tools_missing_name_is_rejected_with_index_location() {
         stderr.contains(&format!("{path}#/0")),
         "stderr was: {stderr}"
     );
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn custom_library_prompt_matches_core_generation_without_feishu_rules() {
+    let library_path = fixture_arg("custom-library.json");
+    let output = crabui(&["prompt", "--library", &library_path]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = generate_system_prompt(&custom_library(), &PromptOptions::default());
+    let stdout = String::from_utf8(output.stdout).expect("prompt stdout must be UTF-8");
+    assert_eq!(stdout, expected);
+    assert!(
+        stdout.contains("Box(children: Label[])"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Label(text: string)"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Write every statement on its own top-level line"),
+        "custom library prompt must not include Feishu rules:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("## Additional Rules"),
+        "custom library prompt must not include Feishu rules:\n{stdout}"
+    );
+}
+
+#[test]
+fn custom_library_prompt_applies_tool_and_option_flags() {
+    let library_path = fixture_arg("custom-library.json");
+    let tools = fixture_arg("tools.json");
+    let output = crabui(&[
+        "prompt",
+        "--library",
+        &library_path,
+        "--tools",
+        &tools,
+        "--tool-calls",
+        "--no-bindings",
+        "--builtin-functions",
+        "--edit-mode",
+        "--inline-mode",
+    ]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let options = PromptOptions::default()
+        .tool_calls(true)
+        .bindings(false)
+        .builtin_functions(true)
+        .edit_mode(true)
+        .inline_mode(true)
+        .tools([
+            ToolDescriptor::new("search").description("Search the catalog"),
+            ToolDescriptor::new("fetch_orders")
+                .description("Fetch orders")
+                .input_schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "string" }
+                    },
+                    "required": ["status"]
+                }))
+                .output_schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "orders": { "type": "array" }
+                    }
+                }))
+                .annotations(json!({ "readOnlyHint": true })),
+        ]);
+    let expected = generate_system_prompt(&custom_library(), &options);
+    let stdout = String::from_utf8(output.stdout).expect("prompt stdout must be UTF-8");
+    assert_eq!(stdout, expected);
+    assert!(
+        stdout.contains("## Available Tools"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(stdout.contains("## Edit Mode"), "stdout was:\n{stdout}");
+    assert!(stdout.contains("## Inline Mode"), "stdout was:\n{stdout}");
+    assert!(
+        !stdout.contains("Write every statement on its own top-level line"),
+        "custom library prompt must not include Feishu rules:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Reference Query results using the exact field names"),
+        "custom library prompt must not include Feishu tool rules:\n{stdout}"
+    );
+}
+
+#[test]
+fn missing_or_unreadable_custom_library_reports_compiler_style_error() {
+    for path in [
+        fixture_arg("does-not-exist-library.json"),
+        fixture_arg(""),
+        "-".to_owned(),
+    ] {
+        let output = crabui(&["prompt", "--library", &path]);
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("error[library-error]"),
+            "stderr was: {stderr}"
+        );
+        assert!(
+            stderr.contains("failed to read library file"),
+            "stderr was: {stderr}"
+        );
+        assert!(stderr.contains(&path), "stderr was: {stderr}");
+        assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+    }
+}
+
+#[test]
+fn malformed_custom_library_reports_invalid_json_with_location() {
+    let path = fixture_arg("malformed-library.json");
+    let output = crabui(&["prompt", "--library", &path]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[invalid-json]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&path), "stderr was: {stderr}");
+    assert!(stderr.contains("hint:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn invalid_custom_library_reports_spec_error_with_pointer_location() {
+    let path = fixture_arg("invalid-library.json");
+    let output = crabui(&["prompt", "--library", &path]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[missing-component]"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains(&path), "stderr was: {stderr}");
+    assert!(stderr.contains("/root"), "stderr was: {stderr}");
     assert!(stderr.contains("hint:"), "stderr was: {stderr}");
 }
 
